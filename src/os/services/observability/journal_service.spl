@@ -1,0 +1,195 @@
+# Persistent Journal, Audit Log, Redacted Crash Export, Bounded Metrics & Watchdog (F08, S14)
+
+struct JournalRecord:
+    seq: u64
+    boot_id: u64
+    timestamp_ns: u64
+    severity: text
+    unit: text
+    message: text
+    is_audit: bool
+    boot_diag: bool
+
+struct MetricPoint:
+    name: text
+    label: text
+    value: i64
+
+struct _HeartbeatState:
+    unit: text
+    last_seen_ns: u64
+    alert_active: bool
+    alert_count: u64
+
+fn _redact_secrets(msg: text) -> text:
+    if msg.contains("password="):
+        return msg.split("password=")[0] + "password=[REDACTED]"
+    if msg.contains("token="):
+        return msg.split("token=")[0] + "token=[REDACTED]"
+    if msg.contains("secret="):
+        return msg.split("secret=")[0] + "secret=[REDACTED]"
+    msg
+
+class JournalObservabilityService:
+    max_entries: u64
+    max_label_cardinality: u64
+    next_seq: u64
+    rotated_count: u64
+    records: [JournalRecord]
+    metrics: [MetricPoint]
+    heartbeats: [_HeartbeatState]
+
+    me _rotate_if_needed():
+        while (self.records.len() as u64) >= self.max_entries:
+            # Prefer evicting oldest non-boot-diagnostic record so boot diagnostics survive.
+            var drop_idx: i64 = -1
+            var i: i64 = 0
+            while i < self.records.len():
+                if not self.records[i].boot_diag:
+                    drop_idx = i
+                    break
+                i = i + 1
+            if drop_idx < 0:
+                drop_idx = 0
+            var kept: [JournalRecord] = []
+            i = 0
+            while i < self.records.len():
+                if i != drop_idx:
+                    kept.push(self.records[i])
+                i = i + 1
+            self.records = kept
+            self.rotated_count = self.rotated_count + 1u64
+
+    me append(boot_id: u64, timestamp_ns: u64, severity: text, unit: text, message: text, is_audit: bool, boot_diag: bool) -> u64:
+        self._rotate_if_needed()
+        val seq = self.next_seq
+        self.next_seq = self.next_seq + 1u64
+        self.records.push(JournalRecord(
+            seq: seq,
+            boot_id: boot_id,
+            timestamp_ns: timestamp_ns,
+            severity: severity,
+            unit: unit,
+            message: message,
+            is_audit: is_audit,
+            boot_diag: boot_diag
+        ))
+        seq
+
+    fn query(unit_filter: text, severity_filter: text, audit_only: bool) -> [JournalRecord]:
+        var out: [JournalRecord] = []
+        var i: i64 = 0
+        while i < self.records.len():
+            val r = self.records[i]
+            val u_ok = (unit_filter == "" or r.unit == unit_filter)
+            val s_ok = (severity_filter == "" or r.severity == severity_filter)
+            val a_ok = (not audit_only or r.is_audit)
+            if u_ok and s_ok and a_ok:
+                out.push(r)
+            i = i + 1
+        out
+
+    fn export_redacted_crash_bundle(unit: text) -> text:
+        var out = "crash_bundle:{unit}\n"
+        var i: i64 = 0
+        while i < self.records.len():
+            val r = self.records[i]
+            if r.unit == unit or r.boot_diag:
+                out = out + "[{r.severity}] {r.unit}: {_redact_secrets(r.message)}\n"
+            i = i + 1
+        out
+
+    fn serialize_sdn() -> text:
+        var out = "journal_v1\n"
+        var i: i64 = 0
+        while i < self.records.len():
+            val r = self.records[i]
+            out = out + "{r.seq}|{r.boot_id}|{r.timestamp_ns}|{r.severity}|{r.unit}|{r.is_audit}|{r.boot_diag}|{r.message}\n"
+            i = i + 1
+        out
+
+    static fn restore_sdn(sdn: text, max_entries: u64, max_labels: u64) -> JournalObservabilityService:
+        var svc = JournalObservabilityService.create(max_entries, max_labels)
+        val lines = sdn.split("\n")
+        var i: i64 = 0
+        while i < lines.len():
+            val line = lines[i].trim()
+            if line != "" and line != "journal_v1":
+                val p = line.split("|")
+                if p.len() >= 8:
+                    val seq = p[0].to_i64() as u64
+                    svc.records.push(JournalRecord(
+                        seq: seq,
+                        boot_id: p[1].to_i64() as u64,
+                        timestamp_ns: p[2].to_i64() as u64,
+                        severity: p[3],
+                        unit: p[4],
+                        is_audit: (p[5] == "true"),
+                        boot_diag: (p[6] == "true"),
+                        message: p[7]
+                    ))
+                    if seq >= svc.next_seq:
+                        svc.next_seq = seq + 1u64
+            i = i + 1
+        svc
+
+    me record_metric(name: text, label: text, value: i64) -> Result<bool, text>:
+        var unique_labels_for_name: u64 = 0u64
+        var i: i64 = 0
+        while i < self.metrics.len():
+            val m = self.metrics[i]
+            if m.name == name:
+                if m.label == label:
+                    self.metrics[i] = MetricPoint(name: name, label: label, value: value)
+                    return Ok(true)
+                unique_labels_for_name = unique_labels_for_name + 1u64
+            i = i + 1
+        if unique_labels_for_name >= self.max_label_cardinality:
+            return Err("metric-label-cardinality-exceeded")
+        self.metrics.push(MetricPoint(name: name, label: label, value: value))
+        Ok(true)
+
+    me record_heartbeat(unit: text, now_ns: u64):
+        var i: i64 = 0
+        while i < self.heartbeats.len():
+            if self.heartbeats[i].unit == unit:
+                var hb = self.heartbeats[i]
+                hb.last_seen_ns = now_ns
+                hb.alert_active = false
+                self.heartbeats[i] = hb
+                return
+            i = i + 1
+        self.heartbeats.push(_HeartbeatState(unit: unit, last_seen_ns: now_ns, alert_active: false, alert_count: 0u64))
+
+    me check_watchdogs(now_ns: u64, timeout_ns: u64) -> [text]:
+        var newly_alerted: [text] = []
+        var i: i64 = 0
+        while i < self.heartbeats.len():
+            var hb = self.heartbeats[i]
+            if now_ns > hb.last_seen_ns and (now_ns - hb.last_seen_ns) > timeout_ns and not hb.alert_active:
+                hb.alert_active = true
+                hb.alert_count = hb.alert_count + 1u64
+                self.heartbeats[i] = hb
+                newly_alerted.push(hb.unit)
+            i = i + 1
+        newly_alerted
+
+    fn alert_count_for(unit: text) -> u64:
+        var i: i64 = 0
+        while i < self.heartbeats.len():
+            if self.heartbeats[i].unit == unit:
+                return self.heartbeats[i].alert_count
+            i = i + 1
+        0u64
+
+impl JournalObservabilityService:
+    static fn create(max_entries: u64, max_label_cardinality: u64) -> JournalObservabilityService:
+        JournalObservabilityService(
+            max_entries: max_entries,
+            max_label_cardinality: max_label_cardinality,
+            next_seq: 1u64,
+            rotated_count: 0u64,
+            records: [],
+            metrics: [],
+            heartbeats: []
+        )

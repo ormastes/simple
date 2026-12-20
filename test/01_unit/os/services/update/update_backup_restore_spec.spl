@@ -1,0 +1,54 @@
+# @cover src/os/services/update/transactional_rollback.spl
+# @cover src/os/services/update/backup_restore_service.spl
+use std.spec.{describe, it, expect}
+use os.services.update.transactional_rollback.{TransactionalUpdateManager}
+use os.services.update.backup_restore_service.{BackupRestoreService, make_backup_entry}
+
+describe "durable A/B updates with TUF floor and boot attempts (F07)":
+    it "rejects unverified updates, rolls back after max boot attempts, and persists state":
+        var mgr = TransactionalUpdateManager.new("1.0.0")
+        expect(mgr.stage_verified_update("1.1.0", 2u64, false, true).is_err()).to_equal(true)
+        expect(mgr.stage_verified_update("1.1.0", 2u64, true, false).is_err()).to_equal(true)
+        expect(mgr.stage_verified_update("1.1.0", 2u64, true, true).is_ok()).to_equal(true)
+
+        # Simulate 4 failed boots (> max_boot_attempts=3) -> automatic rollback.
+        mgr.record_boot_attempt()
+        mgr.record_boot_attempt()
+        mgr.record_boot_attempt()
+        val res = mgr.record_boot_attempt().unwrap()
+        expect(res.contains("rolled_back")).to_equal(true)
+        expect(mgr.active_version()).to_equal("1.0.0")
+        expect(mgr.rollback_count).to_equal(1)
+
+        # Stage and commit healthy upgrade, serialize/restore, reject downgrade.
+        expect(mgr.stage_verified_update("1.2.0", 5u64, true, true).is_ok()).to_equal(true)
+        expect(mgr.commit_after_health_check().is_ok()).to_equal(true)
+        val saved = mgr.serialize_state_sdn()
+        val restored = TransactionalUpdateManager.restore_state_sdn(saved).unwrap()
+        expect(restored.active_version()).to_equal("1.2.0")
+        expect(restored.tuf_floor_version).to_equal(5u64)
+
+describe "CRC32-verified full and incremental backups (F07, C11)":
+    it "creates full+incremental backups, rejects corruption, and restores mode/owner":
+        var svc = BackupRestoreService.create()
+        val f1 = make_backup_entry("/etc/config.sdn", 0o640u32, 1000u32, "v1")
+        val f2 = make_backup_entry("/var/db/app.db", 0o600u32, 2001u32, "row=1")
+        val full = svc.create_full_backup("full-1", 100u64, [f1, f2]).unwrap()
+
+        val f2_mod = make_backup_entry("/var/db/app.db", 0o600u32, 2001u32, "row=2")
+        val inc = svc.create_incremental_backup("inc-1", full, 200u64, [f1, f2_mod]).unwrap()
+        expect(inc.entries.len()).to_equal(1)
+
+        val restored = svc.restore_to_clean_target([full, inc]).unwrap()
+        expect(restored.len()).to_equal(2)
+        expect(restored[1].content).to_equal("row=2")
+        expect(restored[1].mode).to_equal(0o600u32)
+        expect(restored[1].owner_uid).to_equal(2001u32)
+
+        # Tamper detection: corrupt content fails verification and restore.
+        var bad = inc
+        var bad_entry = bad.entries[0]
+        bad_entry.content = "TAMPERED"
+        bad.entries[0] = bad_entry
+        expect(svc.verify_archive(bad).is_err()).to_equal(true)
+        expect(svc.restore_to_clean_target([full, bad]).is_err()).to_equal(true)

@@ -194,3 +194,110 @@ impl ClockService:
     fn clock_pending_count() -> i32:
         """Return the count of active (not yet cancelled) alarms."""
         self.world.deadlines.len()
+
+# ============================================================================
+# SNTP Trusted Time, Wall-Clock Calendar Timers & Timezones (F06, C12)
+# ============================================================================
+
+enum MissedRunPolicy:
+    Skip
+    RunOnce
+    CatchUp
+
+struct CalendarTimer:
+    id: u64
+    name: text
+    interval_sec: u64
+    next_run_unix: u64
+    policy: MissedRunPolicy
+    fired_count: u64
+    active: bool
+
+class SystemTimeService:
+    unix_sec: u64
+    synced: bool
+    stratum: u8
+    tz_name: text
+    tz_offset_sec: i64
+    next_timer_id: u64
+    timers: [CalendarTimer]
+
+    me sync_from_sntp(unix_sec: u64, stratum: u8) -> Result<bool, text>:
+        if unix_sec == 0u64 or stratum == 0u8 or stratum >= 16u8:
+            return Err("invalid-sntp-sample")
+        self.unix_sec = unix_sec
+        self.stratum = stratum
+        self.synced = true
+        Ok(true)
+
+    fn is_trusted_time_ready() -> bool:
+        self.synced and self.unix_sec > 0u64
+
+    me set_timezone(name: text, offset_sec: i64) -> Result<bool, text>:
+        if name == "" or offset_sec < -43200 or offset_sec > 50400:
+            return Err("invalid-timezone")
+        self.tz_name = name
+        self.tz_offset_sec = offset_sec
+        Ok(true)
+
+    fn local_unix_sec() -> i64:
+        (self.unix_sec as i64) + self.tz_offset_sec
+
+    me schedule_calendar_timer(
+        name: text,
+        interval_sec: u64,
+        first_run_unix: u64,
+        policy: MissedRunPolicy
+    ) -> Result<u64, text>:
+        if name == "" or interval_sec == 0u64:
+            return Err("invalid-calendar-timer")
+        val id = self.next_timer_id
+        self.next_timer_id = self.next_timer_id + 1u64
+        self.timers.push(CalendarTimer(
+            id: id,
+            name: name,
+            interval_sec: interval_sec,
+            next_run_unix: first_run_unix,
+            policy: policy,
+            fired_count: 0u64,
+            active: true
+        ))
+        Ok(id)
+
+    me advance_wall_clock(new_unix_sec: u64) -> [text]:
+        if new_unix_sec > self.unix_sec:
+            self.unix_sec = new_unix_sec
+        var fired: [text] = []
+        var i: i64 = 0
+        while i < self.timers.len():
+            var t = self.timers[i]
+            if t.active and self.unix_sec >= t.next_run_unix:
+                match t.policy:
+                    case MissedRunPolicy.Skip:
+                        while t.next_run_unix <= self.unix_sec:
+                            t.next_run_unix = t.next_run_unix + t.interval_sec
+                    case MissedRunPolicy.RunOnce:
+                        fired.push(t.name)
+                        t.fired_count = t.fired_count + 1u64
+                        while t.next_run_unix <= self.unix_sec:
+                            t.next_run_unix = t.next_run_unix + t.interval_sec
+                    case MissedRunPolicy.CatchUp:
+                        while t.next_run_unix <= self.unix_sec:
+                            fired.push(t.name)
+                            t.fired_count = t.fired_count + 1u64
+                            t.next_run_unix = t.next_run_unix + t.interval_sec
+                self.timers[i] = t
+            i = i + 1
+        fired
+
+impl SystemTimeService:
+    static fn create() -> SystemTimeService:
+        SystemTimeService(
+            unix_sec: 0u64,
+            synced: false,
+            stratum: 16u8,
+            tz_name: "UTC",
+            tz_offset_sec: 0,
+            next_timer_id: 1u64,
+            timers: []
+        )
