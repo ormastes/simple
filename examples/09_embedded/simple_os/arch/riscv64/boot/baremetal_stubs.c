@@ -2004,31 +2004,7 @@ int64_t rt_net_send_bytes(int64_t sock_fd, RuntimeValue data_rv)
     return ENCODE_INT((int64_t)sent);
 }
 
-RuntimeValue rt_net_recv_version_text(int64_t sock_fd)
-{
-    int fd = (int)sock_fd;
-    if (fd < 0 || fd >= RV_MAX_SOCKETS || !g_rv_sockets[fd].in_use) return rt_string_from_cstr("");
-    struct rv_tcp_socket *s = &g_rv_sockets[fd];
-    int timeout = 0;
-    while (rv_tcp_rx_available(fd) == 0U && s->state == RV_TCP_ESTABLISHED && timeout < 50000) {
-        rv_vnet_poll();
-        timeout++;
-        rv_vnet_delay();
-    }
-    uint32_t avail = rv_tcp_rx_available(fd);
-    if (avail == 0U) return rt_string_from_cstr("");
-    char line[256];
-    uint32_t copied = 0;
-    while (copied + 1U < sizeof(line) && s->rx_tail != s->rx_head) {
-        uint8_t byte = s->rxbuf[s->rx_tail];
-        s->rx_tail = (s->rx_tail + 1U) % RV_TCP_RXBUF_SIZE;
-        if (byte == '\n') break;
-        if (byte == '\r') continue;
-        line[copied++] = (char)byte;
-    }
-    line[copied] = 0;
-    return rt_string_from_cstr(line);
-}
+#include "rv64_tcp_version_recv.inc.h"
 
 #ifndef SIMPLE_RV64_EXTERNAL_CRT0
 #include "rv64_image_header.inc.h"
