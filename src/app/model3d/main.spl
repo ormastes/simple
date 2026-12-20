@@ -5,6 +5,7 @@
 #                                    mesh/vertex counts, materials, bounds.
 #   render <scene.sdn> --out <ppm>   Render the scene headless to a P3 PPM.
 #       [--width N] [--height N]     Default 256x192, range 8..1024.
+#       [--backend NAME]             cpu | directx | d3d11 | vulkan | auto
 #       [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]  Override scene camera.
 #   gen heightmap --seed N --w W --d D --out <scene.sdn>
 #       Sample seeded fbm2 per column, emit one box node per column
@@ -337,8 +338,13 @@ fn _submit_box(mut e: Engine3D, n: Node3):
     e.submit_triangle(vertex3d_pos_normal(x1,y0,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z1,1.0,0.0,0.0), vertex3d_pos_normal(x1,y0,z1,1.0,0.0,0.0), mat, m)
     e.submit_triangle(vertex3d_pos_normal(x1,y0,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z0,1.0,0.0,0.0), vertex3d_pos_normal(x1,y1,z1,1.0,0.0,0.0), mat, m)
 
-fn render_scene(scene: Scene3, w: i64, h: i64) -> [u32]:
-    var e = Engine3D.create(w as i32, h as i32)
+fn render_scene_with_backend(scene: Scene3, w: i64, h: i64, backend_name: text) -> ([u32], text, text):
+    val requested = backend_name.trim().lower()
+    var e = Engine3D.create_with_backend(w as i32, h as i32, requested)
+    if (requested == "directx" or requested == "d3d11" or requested == "dx11" or requested == "dx") and e.backend_name() != "directx3d":
+        val reason = e.directx_install_reason()
+        e.shutdown()
+        return ([], "", if reason != "": reason else: "directx3d backend unavailable")
     val fov_rad = scene.fov_deg * 3.141592653589793 / 180.0
     val proj = mat4_perspective(fov_rad as f32, (w as f32) / (h as f32), 0.1, 100.0)
     val view = mat4_look_at(
@@ -353,9 +359,23 @@ fn render_scene(scene: Scene3, w: i64, h: i64) -> [u32]:
     for n in scene.nodes:
         _submit_box(e, n)
     e.end_frame()
-    e.read_pixels()
+    val px = e.read_pixels()
+    val used = e.backend_name()
+    e.shutdown()
+    (px, used, "")
+
+fn render_scene(scene: Scene3, w: i64, h: i64) -> [u32]:
+    val res = render_scene_with_backend(scene, w, h, "cpu")
+    res.0
+
+fn _is_valid_backend_name(name: text) -> bool:
+    val n = name.trim().lower()
+    (n == "cpu" or n == "directx" or n == "d3d11" or n == "dx11" or n == "dx" or
+        n == "vulkan" or n == "vulkan-font" or n == "auto")
 
 fn ppm_text(pixels: [u32], w: i64, h: i64) -> text:
+    if w <= 0 or h <= 0 or pixels.len().to_i64() < w * h:
+        return ""
     var body = ""
     var y: i64 = 0
     while y < h:
@@ -706,6 +726,7 @@ fn print_usage():
     print "  inspect <scene.sdn>              Validate scene; print node tree, counts, materials, bounds"
     print "  render <scene.sdn> --out <ppm>   Render headless to a P3 PPM"
     print "      [--width N] [--height N]     Default 256x192, range {MIN_DIM}..{MAX_DIM}"
+    print "      [--backend NAME]             cpu | directx | d3d11 | vulkan | auto (default: cpu)"
     print "      [--eye X,Y,Z] [--target X,Y,Z] [--fov DEG]  Override scene camera"
     print "  gen heightmap --seed N --w W --d D --out <scene.sdn>   Seeded fbm2 heightmap -> box-node scene SDN"
     print "  gen tilemap --seed N --w W --h H --out <map.sdn>       Seeded CA cave (4-5 rule) -> [[i32]] tilemap SDN"
@@ -716,6 +737,7 @@ fn print_usage():
 fn cmd_render(args: [text]) -> i64:
     var scene_path = ""
     var out_path = ""
+    var backend_name = "cpu"
     var w: i64 = 256
     var h: i64 = 192
     var eye_override: Vec3? = None
@@ -724,13 +746,15 @@ fn cmd_render(args: [text]) -> i64:
     var i: i64 = 0
     while i < args.len():
         val a = args[i]
-        if (a == "--out" or a == "--width" or a == "--height" or a == "--eye" or a == "--target" or a == "--fov"):
+        if (a == "--out" or a == "--backend" or a == "--width" or a == "--height" or a == "--eye" or a == "--target" or a == "--fov"):
             if i + 1 >= args.len():
                 print "error: {a} requires a value"
                 return 2
             val v = args[i + 1]
             if a == "--out":
                 out_path = v
+            elif a == "--backend":
+                backend_name = v.trim().lower()
             elif (a == "--width" or a == "--height"):
                 if val Some(n) = _parse_int(v):
                     if a == "--width":
@@ -771,6 +795,9 @@ fn cmd_render(args: [text]) -> i64:
     if out_path == "":
         print "error: simple model3d render <scene.sdn> --out <file.ppm> — missing --out"
         return 2
+    if not _is_valid_backend_name(backend_name):
+        print "error: unknown backend \"{backend_name}\" (supported: cpu, directx, d3d11, vulkan, auto)"
+        return 2
     if (w < MIN_DIM or w > MAX_DIM or h < MIN_DIM or h > MAX_DIM):
         print "error: --width/--height must be in {MIN_DIM}..{MAX_DIM} (got {w}x{h})"
         return 2
@@ -790,11 +817,20 @@ fn cmd_render(args: [text]) -> i64:
             print "error: --fov must be in 10..170 (got {f})"
             return 2
         scene.fov_deg = f
-    val pixels = render_scene(scene, w, h)
-    if not write_file(out_path, ppm_text(pixels, w, h)):
+    val rendered = render_scene_with_backend(scene, w, h, backend_name)
+    if rendered.2 != "":
+        print "error: {rendered.2}"
+        return 1
+    val pixels = rendered.0
+    val used_backend = rendered.1
+    val ppm = ppm_text(pixels, w, h)
+    if ppm == "":
+        print "error: backend={used_backend} returned insufficient pixels ({pixels.len()} < {w * h})"
+        return 1
+    if not write_file(out_path, ppm):
         print "error: failed to write {out_path}"
         return 1
-    print "wrote {out_path} ({w}x{h}, {scene.nodes.len()} nodes)"
+    print "wrote {out_path} ({w}x{h}, {scene.nodes.len()} nodes, backend={used_backend})"
     0
 
 fn main() -> i64:

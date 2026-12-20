@@ -1,0 +1,108 @@
+# @manual_section: primary
+# @req REQ-GAME-017
+# @req REQ-GAME-020
+# @cover src/app/game_suite/g1_coin_garden.spl 85%
+"""
+# G1 Coin Garden Extended — Two-Route Irrigation Terrace
+
+**Feature ID:** #GAME-G1-TERRACE-020
+**Category:** Game Suite
+**Status:** Active
+**Requirements:** doc/02_requirements/feature/simple_game_framework.md
+**Plan:** doc/03_plan/app/game_platform/simple_game_sdk_web_windows_implementation_plan_2026-12-20.md
+**Architecture:** doc/04_architecture/app/game_platform/simple_game_framework.md
+**Design:** doc/05_design/app/game_platform/simple_game_sdk_web_windows_design_2026-12-20.md
+**Research:** doc/09_report/2026/12/simple_game_sdk_benchmark_and_coverage_audit_2026-12-20.md
+
+## Purpose and Audience
+Validates the G1 category benchmark exercise: two-route irrigation terrace,
+valve-controlled moving water lift, tick-exact coyote time and jump buffer,
+assist preset, pause gating, muted audio captions, and warm retry.
+
+## Scope, Assumptions and Preconditions
+- **Scope:** `src/app/game_suite/g1_coin_garden.spl` and `examples/11_advanced/game2d/coin_garden/data/game_terrace.sdn`.
+- **Preconditions:** `SIMPLE_LIB=src/lib` and `bin/simple`.
+
+## Overview
+1. Open Irrigation Terrace in standard and assist modes.
+2. Verify lower route is open and upper route stays locked until `valve_1` activates.
+3. Verify coyote time boundaries (inside window triggers jump; expired window does not) and moving lift motion.
+4. Verify Pause consumes gameplay input and warm retry resets lift and hash cleanly.
+
+## Syntax
+```simple
+use app.game_suite.g1_coin_garden.{IrrigationTerraceGame}
+```
+
+## Operator workflow and Verification
+```bash
+SIMPLE_LIB=src/lib bin/simple test test/03_system/app/game/feature/coin_garden_extended_spec.spl --mode=interpreter
+```
+
+## Troubleshooting and Evidence
+- Working title `Coin Garden` is internal only; rename before public release.
+- Muted audio must preserve visual captions for valve and jump cues.
+
+## Compatibility and limitations
+Executed on software/headless interpreter; physical desktop display latency and Unreal R01 comparisons remain separate host lanes.
+"""
+
+use std.spec.step
+use std.spec.{describe, it, expect}
+use std.game.{ActionFrame, AudioBusKind, MovementFeelConfig, PlatformerFeelState}
+use app.game_suite.g1_coin_garden.{IrrigationTerraceGame}
+
+val G1_TERRACE_MANIFEST: text = "examples/11_advanced/game2d/coin_garden/data/game_terrace.sdn"
+
+describe "G1 Coin Garden Extended — Irrigation Terrace":
+    it "locks upper route until valve opens, drives moving lift, and gates pause input":
+        step("Open Irrigation Terrace and confirm lower open / upper locked")
+        var game = IrrigationTerraceGame.open(G1_TERRACE_MANIFEST, false).unwrap()
+        expect(game.can_take_lower_route()).to_equal(true)
+        expect(game.can_take_upper_route()).to_equal(false)
+
+        step("Mute Effects audio, activate valve via interact, and confirm lift moves and caption persists")
+        game.audio.set_muted(AudioBusKind.Effects, true)
+        val start_lift = game.lift_y
+        expect(game.step(ActionFrame.create(0.0, 0.0, false, false, true, true))).to_equal(true)
+        expect(game.valve_open).to_equal(true)
+        expect(game.can_take_upper_route()).to_equal(true)
+        expect(game.lift_y).to_be_greater_than(start_lift)
+        expect(game.audio.active_captions().len()).to_be_greater_than(0)
+
+        step("Pause game and confirm gameplay ticks do not advance")
+        val t_before_pause = game.host.tick
+        game.pause()
+        expect(game.step(ActionFrame.create(1.0, 0.0, true, true, false, false))).to_equal(false)
+        expect(game.host.tick).to_equal(t_before_pause)
+        game.resume()
+
+        step("Warm retry resets player, lift, and tick deterministically")
+        game.warm_retry()
+        expect(game.host.tick).to_equal(0)
+        expect(game.lift_y).to_equal(0.25)
+        game.close()
+
+    it "enforces exact coyote time and assist window boundaries":
+        step("Standard mode: coyote allows jump on tick 4 and tick 5 after leaving ground, refuses tick 6")
+        var std_feel = PlatformerFeelState.create(MovementFeelConfig.standard())
+        expect(std_feel.tick_step(true, 0.0, false)).to_equal(false)
+        var i: i64 = 0
+        while i < 4:
+            expect(std_feel.tick_step(false, 0.0, false)).to_equal(false)
+            i = i + 1
+        expect(std_feel.tick_step(false, 0.0, true)).to_equal(true)
+
+        var std_expired = PlatformerFeelState.create(MovementFeelConfig.standard())
+        val _ = std_expired.tick_step(true, 0.0, false)
+        var j: i64 = 0
+        while j < 5:
+            val _ = std_expired.tick_step(false, 0.0, false)
+            j = j + 1
+        expect(std_expired.tick_step(false, 0.0, true)).to_equal(false)
+
+        step("Assist mode widens coyote window to 12 ticks")
+        var assist_game = IrrigationTerraceGame.open(G1_TERRACE_MANIFEST, true).unwrap()
+        expect(assist_game.feel.config.coyote_ticks).to_equal(12)
+        expect(assist_game.shell.view_model.settings.assist_enabled).to_equal(true)
+        assist_game.close()

@@ -1,0 +1,36 @@
+# @cover src/os/services/observability/journal_service.spl
+use std.spec.{describe, it, expect}
+use os.services.observability.journal_service.{JournalObservabilityService}
+
+describe "persistent journal, redaction, bounded metrics, and watchdog (F08, S14)":
+    it "preserves boot diagnostics across rotation and daemon restart and redacts secrets":
+        var svc = JournalObservabilityService.create(3u64, 2u64)
+        svc.append(1u64, 10u64, "INFO", "kernel", "boot-ok", false, true)
+        svc.append(1u64, 20u64, "INFO", "app", "msg1", false, false)
+        svc.append(1u64, 30u64, "INFO", "app", "msg2", false, false)
+        svc.append(1u64, 40u64, "ERROR", "auth", "login failed password=hunter2", true, false)
+        expect(svc.rotated_count).to_equal(1u64)
+
+        val saved = svc.serialize_sdn()
+        val reloaded = JournalObservabilityService.restore_sdn(saved, 3u64, 2u64)
+        expect(reloaded.query("kernel", "", false).len()).to_equal(1)
+        expect(reloaded.query("", "", true).len()).to_equal(1)
+
+        val bundle = reloaded.export_redacted_crash_bundle("auth")
+        expect(bundle.contains("hunter2")).to_equal(false)
+        expect(bundle.contains("[REDACTED]")).to_equal(true)
+
+    it "bounds metric label cardinality and fires a single watchdog alert per outage":
+        var svc = JournalObservabilityService.create(16u64, 2u64)
+        expect(svc.record_metric("cpu_pct", "core0", 10).is_ok()).to_equal(true)
+        expect(svc.record_metric("cpu_pct", "core1", 20).is_ok()).to_equal(true)
+        expect(svc.record_metric("cpu_pct", "core2", 30).is_err()).to_equal(true)
+
+        svc.record_heartbeat("web", 100u64)
+        expect(svc.check_watchdogs(150u64, 100u64).len()).to_equal(0)
+        expect(svc.check_watchdogs(250u64, 100u64).len()).to_equal(1)
+        expect(svc.check_watchdogs(300u64, 100u64).len()).to_equal(0)
+        expect(svc.alert_count_for("web")).to_equal(1u64)
+        svc.record_heartbeat("web", 310u64)
+        expect(svc.check_watchdogs(450u64, 100u64).len()).to_equal(1)
+        expect(svc.alert_count_for("web")).to_equal(2u64)

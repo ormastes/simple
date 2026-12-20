@@ -1,0 +1,100 @@
+# @cover src/os/security/identity_service.spl
+# @cover src/os/security/trust_root_store.spl
+# @cover src/os/services/init/init_service.spl
+# @cover src/os/services/netstack/net_profile_service.spl
+# @cover src/os/services/netstack/firewall_service.spl
+# @cover src/os/services/clock_service.spl
+# @cover src/os/services/update/transactional_rollback.spl
+# @cover src/os/services/update/backup_restore_service.spl
+# @cover src/os/services/observability/journal_service.spl
+
+"""
+SimpleOS P0–P1 Core Services Manual (Identity, Init, Net, Updates & Observability)
+
+Demonstrates Wave 3 core services delivered on `release/1.0.0`: OS identity and
+credential references, DAG cycle-detecting persistent init profiles, IPv6 live
+dispatch with server revert timers, firewall and trust-root validation gated on
+trusted SNTP time, TUF-verified A/B updates with boot-attempt rollback,
+CRC32-verified incremental backups, and persistent redacted journal/watchdog.
+"""
+
+use std.spec.{describe, it, expect, step}
+use os.security.identity_service.{IdentityService}
+use os.security.trust_root_store.{TrustRootCert, TrustRootStore}
+use os.services.init.init_service.{InitService, SystemProfile, services_for_profile}
+use os.services.netstack.net_profile_service.{SavedNetProfile, NetProfileService, classify_ethertype_live}
+use os.services.netstack.firewall_service.{FirewallProfile, FirewallService}
+use os.services.clock_service.{SystemTimeService}
+use os.services.update.transactional_rollback.{TransactionalUpdateManager}
+use os.services.update.backup_restore_service.{BackupRestoreService, make_backup_entry}
+use os.services.observability.journal_service.{JournalObservabilityService}
+
+describe "SimpleOS P0-P1 Core Services":
+    # @req REQ-SOS-012
+    # @manual_section Identity & Persistent Init
+    # @manual: show
+    it "provisions accounts and launches a headless server profile without GUI":
+        step("Bootstrap first admin and verify redacted account export")
+        var ids = IdentityService.create()
+        expect(ids.bootstrap_first_admin("admin", "s0", "adminpass99").is_ok()).to_equal(true)
+        expect(ids.export_accounts_sdn().contains("adminpass99")).to_equal(false)
+
+        step("Verify HeadlessServer profile contains no compositor or desktop and passes DAG check")
+        var init = InitService.new()
+        for svc in services_for_profile(SystemProfile.HeadlessServer):
+            expect(svc.name != "compositor").to_equal(true)
+            init.register(svc)
+        expect(init.resolve_start_order_checked().is_ok()).to_equal(true)
+
+    # @req REQ-SOS-013
+    # @req REQ-SOS-014
+    # @manual_section Connectivity, Firewall & Trusted Time
+    # @manual: show
+    it "gates TLS roots on SNTP trusted time and reverts unconfirmed server network edits":
+        step("Sync trusted wall-clock time via SNTP before validating a trust root")
+        var clock = SystemTimeService.create()
+        var store = TrustRootStore.create()
+        store.add_root(TrustRootCert(
+            cert_id: "ca-1", subject: "CN=SimpleOS CA", fingerprint_sha256: "f00d",
+            not_before_unix: 100u64, not_after_unix: 900u64, pinned: true, revoked: false
+        ))
+        expect(store.verify_trusted("ca-1", 500u64, clock.is_trusted_time_ready()).is_err()).to_equal(true)
+        expect(clock.sync_from_sntp(500u64, 2u8).is_ok()).to_equal(true)
+        expect(store.verify_trusted("ca-1", 500u64, clock.is_trusted_time_ready()).is_ok()).to_equal(true)
+
+        step("Verify firewall profile and automatic revert timer for unconfirmed network change")
+        var fw = FirewallService.create()
+        fw.apply_profile(FirewallProfile.ServerSshWeb)
+        expect(fw.evaluate_packet(true, "tcp", 22u16)).to_equal(true)
+        expect(fw.evaluate_packet(true, "tcp", 9999u16)).to_equal(false)
+
+        var net = NetProfileService.create()
+        net.save_profile(SavedNetProfile(iface: "eth0", ipv4_cidr: "10.0.2.15/24", ipv6_cidr: "", gateway: "10.0.2.2", dns_servers: [], dhcp_enabled: false))
+        net.stage_profile_change(SavedNetProfile(iface: "eth0", ipv4_cidr: "198.51.100.2/24", ipv6_cidr: "", gateway: "198.51.100.1", dns_servers: [], dhcp_enabled: false), 10u64, 50u64)
+        expect(net.tick_revert_timers(70u64).len()).to_equal(1)
+        expect(net.get_profile("eth0").unwrap().ipv4_cidr).to_equal("10.0.2.15/24")
+        expect(classify_ethertype_live(0x0800u16, []).unwrap()).to_equal("ipv4")
+
+    # @req REQ-SOS-015
+    # @req REQ-SOS-016
+    # @manual_section Updates, Backup & Observability
+    # @manual: show
+    it "commits verified A/B updates, restores incremental backups, and redacts crash logs":
+        step("Stage and commit a TUF/SLSA-verified update and verify backup restore")
+        var upd = TransactionalUpdateManager.new("1.0.0")
+        expect(upd.stage_verified_update("1.1.0", 2u64, true, true).is_ok()).to_equal(true)
+        expect(upd.commit_after_health_check().is_ok()).to_equal(true)
+        expect(upd.active_version()).to_equal("1.1.0")
+
+        var bk = BackupRestoreService.create()
+        val full = bk.create_full_backup("f1", 10u64, [make_backup_entry("/var/db/x", 0o600u32, 1001u32, "ok")]).unwrap()
+        val inc = bk.create_incremental_backup("i1", full, 20u64, [make_backup_entry("/var/db/x", 0o600u32, 1001u32, "updated")]).unwrap()
+        expect(bk.restore_to_clean_target([full, inc]).unwrap()[0].content).to_equal("updated")
+
+        step("Verify redacted crash bundle and single watchdog alert on stalled service")
+        var log = JournalObservabilityService.create(8u64, 4u64)
+        log.append(1u64, 1u64, "INFO", "kernel", "boot-ok", false, true)
+        log.append(1u64, 2u64, "ERROR", "web", "auth error token=xyz123", true, false)
+        expect(log.export_redacted_crash_bundle("web").contains("xyz123")).to_equal(false)
+        log.record_heartbeat("web", 100u64)
+        expect(log.check_watchdogs(250u64, 100u64).len()).to_equal(1)

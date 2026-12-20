@@ -1,0 +1,62 @@
+# Firewall Profile & Rule Evaluation Service (F06)
+
+enum FirewallProfile:
+    DefaultDenyInbound
+    ServerSshWeb
+    DesktopStandard
+
+struct FirewallRule:
+    inbound: bool
+    proto: text
+    port: u16
+    permit: bool
+
+class FirewallService:
+    profile: FirewallProfile
+    rules: [FirewallRule]
+    allowed_count: u64
+    denied_count: u64
+
+    me apply_profile(profile: FirewallProfile):
+        self.profile = profile
+        self.rules = []
+        match profile:
+            case FirewallProfile.DefaultDenyInbound:
+                pass_do_nothing
+            case FirewallProfile.ServerSshWeb:
+                self.rules.push(FirewallRule(inbound: true, proto: "tcp", port: 22u16, permit: true))
+                self.rules.push(FirewallRule(inbound: true, proto: "tcp", port: 80u16, permit: true))
+                self.rules.push(FirewallRule(inbound: true, proto: "tcp", port: 443u16, permit: true))
+            case FirewallProfile.DesktopStandard:
+                self.rules.push(FirewallRule(inbound: true, proto: "udp", port: 68u16, permit: true))
+
+    me add_rule(rule: FirewallRule):
+        self.rules.push(rule)
+
+    me evaluate_packet(inbound: bool, proto: text, port: u16) -> bool:
+        # Check explicit rules first (last-added wins only for exact matches -> scan forward).
+        var i: i64 = 0
+        while i < self.rules.len():
+            val r = self.rules[i]
+            if r.inbound == inbound and r.proto == proto and r.port == port:
+                if r.permit:
+                    self.allowed_count = self.allowed_count + 1u64
+                else:
+                    self.denied_count = self.denied_count + 1u64
+                return r.permit
+            i = i + 1
+        # Default policy: deny inbound, allow outbound.
+        if not inbound:
+            self.allowed_count = self.allowed_count + 1u64
+            return true
+        self.denied_count = self.denied_count + 1u64
+        false
+
+impl FirewallService:
+    static fn create() -> FirewallService:
+        FirewallService(
+            profile: FirewallProfile.DefaultDenyInbound,
+            rules: [],
+            allowed_count: 0u64,
+            denied_count: 0u64
+        )
