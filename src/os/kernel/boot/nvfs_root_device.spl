@@ -57,8 +57,21 @@ pub fn nvfs_root_device_has_superblock(dev: BlockDevice) -> bool:
         return true
     _nvfs_root_replica(dev, 1u64, 1u8).is_some()
 
+val _NVFS_ROOT_ARENA_START: u64 = 4u64
+val _NVFS_ROOT_MIN_ARENA_BLOCKS: u64 = 4u64
+val _NVFS_ROOT_MAX_ARENA_BLOCKS: u64 = 9223372036854775807u64 - _NVFS_ROOT_ARENA_START
+
+# The driver uses signed coordinates, including the exclusive arena end.
+fn _nvfs_root_arena_fits(available_blocks: u64, declared_blocks: u64) -> bool:
+    declared_blocks >= _NVFS_ROOT_MIN_ARENA_BLOCKS and
+        declared_blocks <= available_blocks and
+        declared_blocks <= _NVFS_ROOT_MAX_ARENA_BLOCKS
+
 pub fn nvfs_root_device_open(dev: BlockDevice) -> Result<NvfsDriver, text>:
     """Open and mount the nvfs-dbfs-backed-v1 root on `dev`; fail closed."""
+    val sectors = dev.sector_count()
+    if sectors < _NVFS_ROOT_ARENA_START + _NVFS_ROOT_MIN_ARENA_BLOCKS:
+        return Err("NVFS device capacity unavailable or too small for backing arena")
     if not nvfs_root_device_has_superblock(dev):
         return Err("no checksum-valid NVFS superblock replica")
     dbfs_superblock_set_device(dev)
@@ -67,10 +80,10 @@ pub fn nvfs_root_device_open(dev: BlockDevice) -> Result<NvfsDriver, text>:
     val backing = dbfs_superblock_read_from_disk()
     if not dbfs_superblock_validate(backing):
         return Err("NVFS DBFS backing superblock invalid")
-    if backing.block_count < 3u64:
-        return Err("NVFS DBFS backing block count invalid")
+    if not _nvfs_root_arena_fits(sectors - _NVFS_ROOT_ARENA_START, backing.block_count):
+        return Err("NVFS DBFS backing arena out of bounds")
     val opened = NvfsDriver.new_on_device(
-        "nvfs-dbfs-backed-v1", dev, 4, backing.block_count.to_i64())
+        "nvfs-dbfs-backed-v1", dev, _NVFS_ROOT_ARENA_START as i64, backing.block_count as i64)
     if opened.is_err():
         return Err("NVFS DBFS-backed provider open failed: " + nvfs_root_fs_error_text(opened.unwrap_err()))
     var driver = opened.unwrap()
