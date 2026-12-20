@@ -1,0 +1,24 @@
+#!/bin/sh
+# QEMU-only driver test. The loader skips firmware and the SimpleOS network stack.
+set -eu
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+clang --target=aarch64-none-elf -O2 -ffunction-sections -fdata-sections \
+    -ffreestanding -fno-builtin -nostdlib -fno-vectorize -fno-slp-vectorize \
+    -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start \
+    test/fixtures/os/arm64_virtio_net_dhcp.c \
+    examples/09_embedded/simple_os/arch/arm64/boot/baremetal_stubs.c \
+    -o "$work/net.elf"
+timeout 15 qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 256M \
+    -nographic -monitor none -nodefaults -serial stdio \
+    -global virtio-mmio.force-legacy=false -netdev user,id=net0,restrict=on \
+    -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
+    -device loader,file="$work/net.elf",cpu-num=0 >"$work/serial.log" || {
+        cat "$work/serial.log" >&2
+        exit 1
+    }
+cat "$work/serial.log"
+grep -Fxq 'DHCP OFFER 10.0.2.15' "$work/serial.log"
+grep -Fxq 'DHCP ACK 10.0.2.15' "$work/serial.log"
+echo 'PASS — ARM64 VirtIO-MMIO guest transmitted DISCOVER and REQUEST and received OFFER and ACK'
