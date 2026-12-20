@@ -417,15 +417,22 @@ impl ExtensionHost:
     # last 3 consecutive dispatches is short-circuited with a fixed error
     # instead of running its handler again (crash-loop containment).
     me dispatch_command(command_id: text, payload: text) -> Result<text, text>:
-        if not me.command_enabled(command_id):
-            return Err("command disabled by when clause: " + command_id)
         me.activate_command(command_id)
         if not me.commands.has(command_id):
+            if not me.command_enabled(command_id):
+                return Err("command disabled by when clause: " + command_id)
             return Err("no handler registered for command '" + command_id + "'")
         val owner = me.commands.owner_of(command_id)
         val entry = me.find_extension(owner)
         if entry.manifest.name != "" and not entry.active:
             return Err("extension not active: " + owner)
+        # The typed handler registry selects the owner. An identically named
+        # contribution from another package cannot authorize that handler.
+        for command in entry.manifest.contributes_commands:
+            if command.id == command_id:
+                if not context_when_eval(command.when, me.context_keys):
+                    return Err("command disabled by when clause: " + command_id)
+                break
         if runtime_crash_is_disabled(me.crash_state, owner):
             return Err("extension disabled after repeated failures: " + owner)
         if entry.manifest.host == "worker":
@@ -511,6 +518,14 @@ impl ExtensionHost:
                 command_id: command_id,
                 payload: payload,
                 status: "missing"
+            )
+        if not context_when_eval(entry.command.when, me.context_keys):
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: "disabled"
             )
         val payload_bytes = payload.byte_len()
         if (me.pending_invocation_items >= EXTENSION_PENDING_INVOCATION_LIMIT or
