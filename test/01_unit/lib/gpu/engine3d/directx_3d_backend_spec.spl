@@ -1,0 +1,436 @@
+# Purpose and audience: executable specification evidence for DirectX 11 3D engine integration.
+# @req REQ-SSPEC-UNIT
+# @cover src/lib/nogc_sync_mut/gpu/engine3d/sffi_directx3d.spl 80%
+# @cover src/lib/nogc_async_mut/engine/render/hlsl_emitter.spl 80%
+# @cover src/lib/nogc_async_mut/engine/render/directx_backend3d.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine3d/backend_directx.spl 80%
+# @tag: unit, gpu, engine3d, directx, hlsl
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.gpu.engine3d.sffi_directx3d.{
+    SPL_DX3D_BIND_VB, SPL_DX3D_BIND_IB, SPL_DX3D_BIND_CB,
+    SPL_DX3D_BIND_SRV, SPL_DX3D_BIND_UAV, SPL_DX3D_BIND_RTV, SPL_DX3D_BIND_DSV,
+    SPL_DX3D_FMT_RGBA8_UNORM, SPL_DX3D_FMT_BGRA8_UNORM,
+    SPL_DX3D_FMT_RGBA16_FLOAT, SPL_DX3D_FMT_R32_FLOAT,
+    SPL_DX3D_FMT_D24_UNORM_S8_UINT, SPL_DX3D_FMT_D32_FLOAT, SPL_DX3D_FMT_R8_UNORM,
+    SPL_DX3D_LAYOUT_NONE, SPL_DX3D_LAYOUT_POS3, SPL_DX3D_LAYOUT_POS3_COLOR4,
+    SPL_DX3D_LAYOUT_POS3_NORM3_UV2, SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4,
+    SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST,
+    SPL_DX3D_CULL_NONE, SPL_DX3D_CULL_BACK, SPL_DX3D_CULL_FRONT,
+    SPL_DX3D_DEPTH_OFF, SPL_DX3D_DEPTH_LESS_WRITE, SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE,
+    SPL_DX3D_DEPTH_LESSEQUAL_WRITE, SPL_DX3D_DEPTH_ALWAYS_NOWRITE,
+    SPL_DX3D_BLEND_OPAQUE, SPL_DX3D_BLEND_ALPHA, SPL_DX3D_BLEND_ADDITIVE,
+    SPL_DX3D_TOPO_TRIANGLE_LIST, SPL_DX3D_TOPO_TRIANGLE_STRIP,
+    SPL_DX3D_TOPO_LINE_LIST, SPL_DX3D_TOPO_POINT_LIST,
+    SPL_DX3D_OP_BEGIN_PASS, SPL_DX3D_OP_END_PASS, SPL_DX3D_OP_SET_VIEWPORT,
+    SPL_DX3D_OP_SET_SCISSOR, SPL_DX3D_OP_SET_PIPELINE, SPL_DX3D_OP_BIND_VB,
+    SPL_DX3D_OP_BIND_IB, SPL_DX3D_OP_BIND_CB, SPL_DX3D_OP_BIND_SRV,
+    SPL_DX3D_OP_BIND_SAMPLER, SPL_DX3D_OP_DRAW, SPL_DX3D_OP_DRAW_INDEXED,
+    SPL_DX3D_OP_DRAW_INDEXED_INSTANCED, SPL_DX3D_OP_DISPATCH_CS,
+    SPL_DX3D_CLEAR_COLOR, SPL_DX3D_CLEAR_DEPTH,
+    SPL_DX3D_STAGE_VS, SPL_DX3D_STAGE_PS, SPL_DX3D_STAGE_CS, SPL_DX3D_STAGE_VS_PS,
+    SPL_DX3D_IB_FMT_U32,
+    dx3d_vertex_layout_stride, dx3d_instance_stride, dx3d_format_bpp, dx3d_pad_cbuffer_bytes,
+    dx3d_validate_buffer_init_bytes, dx3d_validate_texture_init_bytes,
+    dx3d_sffi_symbol_count, dx3d_sffi_is_available,
+    Dx3dCommandStreamBuilder, DirectXFfi3D
+}
+use std.common.binary_io.{f32_to_bits}
+use std.nogc_sync_mut.gpu.engine3d.sffi_dispatch3d.{
+    GpuFfiMode3D, resolve_sffi_mode_3d, directx_3d_lib_name
+}
+use std.nogc_async_mut.engine.render.hlsl_emitter.{
+    HLSL_LIGHT_KIND_DIRECTIONAL, HLSL_LIGHT_KIND_POINT, HLSL_LIGHT_KIND_SPOT,
+    HLSL_CBUF_FRAME_BYTES, HLSL_CBUF_MATERIAL_BYTES, HLSL_CBUF_LIGHTS_BYTES, HLSL_CBUF_POST_BYTES,
+    hlsl_pad_cbuffer_bytes, hlsl_emit_vertex, hlsl_emit_fragment,
+    hlsl_basic_vs, hlsl_basic_ps,
+    hlsl_pbr_vs, hlsl_pbr_ps,
+    hlsl_shadow_depth_vs, hlsl_shadow_depth_ps, hlsl_shadow_pcf_ps,
+    hlsl_skybox_vs, hlsl_skybox_ps,
+    hlsl_instanced_vs, hlsl_instanced_ps,
+    hlsl_fullscreen_vs, hlsl_bloom_extract_ps, hlsl_bloom_blur_ps,
+    hlsl_aces_tonemap_ps, hlsl_fxaa_ps, hlsl_bloom_extract_cs,
+    hlsl_all_shader_pairs
+}
+use std.nogc_async_mut.engine.render.capability3d.{
+    RenderBackendKind3D, capability_directx_3d, detect_best_backend_3d
+}
+use std.nogc_async_mut.engine.render.backend3d.{RhiBackend3D}
+use std.nogc_async_mut.engine.render.directx_backend3d.{DirectXBackend3D, dx3d_map_vulkan_topology}
+use std.nogc_async_mut.engine.render.any_backend3d.{AnyRenderBackend3D}
+use std.gpu.engine3d.backend_directx.{
+    DirectXRenderBackend3D, DirectXErrorKind3D, directx3d_classify_error,
+    argb_u32_to_bgra8, bgra8_to_argb_u32, dx_convert_proj_gl_to_d3d11,
+    dx_pack_inst_frame_cb
+}
+use std.gpu.engine3d.backend_probe3d.{
+    Engine3DBackendProber, Engine3DBackendStatus, engine3d_strict_probe_backend
+}
+use std.gpu.engine3d.engine.{Engine3D}
+
+describe "DirectX 3D SFFI contract (spl_dx3d_*)":
+
+    it "matches all 18 spl_dx3d_* symbol counts and ABI constants":
+        step("verify spl_dx3d_* constant values match spl_directx.h")
+        expect(dx3d_sffi_symbol_count()).to_equal(18)
+        expect(SPL_DX3D_BIND_VB).to_equal(1)
+        expect(SPL_DX3D_BIND_IB).to_equal(2)
+        expect(SPL_DX3D_BIND_CB).to_equal(4)
+        expect(SPL_DX3D_BIND_SRV).to_equal(8)
+        expect(SPL_DX3D_BIND_UAV).to_equal(16)
+        expect(SPL_DX3D_BIND_RTV).to_equal(32)
+        expect(SPL_DX3D_BIND_DSV).to_equal(64)
+
+        expect(SPL_DX3D_FMT_RGBA8_UNORM).to_equal(0)
+        expect(SPL_DX3D_FMT_BGRA8_UNORM).to_equal(1)
+        expect(SPL_DX3D_FMT_RGBA16_FLOAT).to_equal(2)
+        expect(SPL_DX3D_FMT_R32_FLOAT).to_equal(3)
+        expect(SPL_DX3D_FMT_D24_UNORM_S8_UINT).to_equal(4)
+        expect(SPL_DX3D_FMT_D32_FLOAT).to_equal(5)
+        expect(SPL_DX3D_FMT_R8_UNORM).to_equal(6)
+
+        expect(SPL_DX3D_CULL_NONE).to_equal(0)
+        expect(SPL_DX3D_CULL_BACK).to_equal(1)
+        expect(SPL_DX3D_CULL_FRONT).to_equal(2)
+
+        expect(SPL_DX3D_DEPTH_OFF).to_equal(0)
+        expect(SPL_DX3D_DEPTH_LESS_WRITE).to_equal(1)
+        expect(SPL_DX3D_DEPTH_LESSEQUAL_NOWRITE).to_equal(2)
+        expect(SPL_DX3D_DEPTH_LESSEQUAL_WRITE).to_equal(3)
+        expect(SPL_DX3D_DEPTH_ALWAYS_NOWRITE).to_equal(4)
+
+        expect(SPL_DX3D_BLEND_OPAQUE).to_equal(0)
+        expect(SPL_DX3D_BLEND_ALPHA).to_equal(1)
+        expect(SPL_DX3D_BLEND_ADDITIVE).to_equal(2)
+
+        expect(SPL_DX3D_TOPO_TRIANGLE_LIST).to_equal(0)
+        expect(SPL_DX3D_TOPO_TRIANGLE_STRIP).to_equal(1)
+        expect(SPL_DX3D_TOPO_LINE_LIST).to_equal(2)
+        expect(SPL_DX3D_TOPO_POINT_LIST).to_equal(3)
+
+    it "computes exact vertex layout strides, instance strides, bpp, and 16B CB padding":
+        step("check layout byte strides matching spl_directx_3d_impl.h")
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_NONE)).to_equal(0)
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_POS3)).to_equal(12)
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_POS3_COLOR4)).to_equal(28)
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_POS3_NORM3_UV2)).to_equal(32)
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_POS3_NORM3_UV2_TAN4)).to_equal(48)
+        expect(dx3d_vertex_layout_stride(SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST)).to_equal(32)
+        expect(dx3d_instance_stride(SPL_DX3D_LAYOUT_POS3_NORM3_UV2_INST)).to_equal(64)
+        expect(dx3d_instance_stride(SPL_DX3D_LAYOUT_POS3_NORM3_UV2)).to_equal(0)
+
+        expect(dx3d_format_bpp(SPL_DX3D_FMT_RGBA16_FLOAT)).to_equal(8)
+        expect(dx3d_format_bpp(SPL_DX3D_FMT_R8_UNORM)).to_equal(1)
+        expect(dx3d_format_bpp(SPL_DX3D_FMT_RGBA8_UNORM)).to_equal(4)
+        expect(dx3d_format_bpp(SPL_DX3D_FMT_BGRA8_UNORM)).to_equal(4)
+
+        expect(dx3d_pad_cbuffer_bytes(0)).to_equal(16)
+        expect(dx3d_pad_cbuffer_bytes(1)).to_equal(16)
+        expect(dx3d_pad_cbuffer_bytes(16)).to_equal(16)
+        expect(dx3d_pad_cbuffer_bytes(20)).to_equal(32)
+        expect(dx3d_pad_cbuffer_bytes(520)).to_equal(528)
+
+    it "packs all 14 command-stream opcodes with exact word layout":
+        step("encode opcodes 1..14 into Dx3dCommandStreamBuilder")
+        var cb = Dx3dCommandStreamBuilder.create()
+        cb.begin_pass(10, SPL_DX3D_CLEAR_COLOR | SPL_DX3D_CLEAR_DEPTH, 0.1, 0.2, 0.3, 1.0, 1.0)
+        cb.set_viewport(0.0, 0.0, 64.0, 64.0, 0.0, 1.0)
+        cb.set_scissor(0, 0, 64, 64)
+        cb.set_pipeline(20)
+        cb.bind_vb(0, 30, 32, 0)
+        cb.bind_ib(40, SPL_DX3D_IB_FMT_U32, 0)
+        cb.bind_cb(SPL_DX3D_STAGE_VS_PS, 0, 50)
+        cb.bind_srv(SPL_DX3D_STAGE_PS, 0, 60)
+        cb.bind_sampler(SPL_DX3D_STAGE_PS, 0, 70)
+        cb.draw(3, 0)
+        cb.draw_indexed(6, 0, 0)
+        cb.draw_indexed_instanced(6, 4, 0, 0, 0)
+        cb.dispatch_cs(80, 8, 8, 1)
+        cb.end_pass()
+
+        val words = cb.build()
+        # 9 + 7 + 5 + 3 + 6 + 5 + 5 + 5 + 5 + 3 + 4 + 6 + 6 + 1 = 70 words
+        expect(cb.ops()).to_equal(14)
+        expect(cb.word_count()).to_equal(70)
+        expect(words[0]).to_equal(SPL_DX3D_OP_BEGIN_PASS)
+        expect(words[9]).to_equal(SPL_DX3D_OP_SET_VIEWPORT)
+        expect(words[16]).to_equal(SPL_DX3D_OP_SET_SCISSOR)
+        expect(words[21]).to_equal(SPL_DX3D_OP_SET_PIPELINE)
+        expect(words[24]).to_equal(SPL_DX3D_OP_BIND_VB)
+        expect(words[30]).to_equal(SPL_DX3D_OP_BIND_IB)
+        expect(words[35]).to_equal(SPL_DX3D_OP_BIND_CB)
+        expect(words[40]).to_equal(SPL_DX3D_OP_BIND_SRV)
+        expect(words[45]).to_equal(SPL_DX3D_OP_BIND_SAMPLER)
+        expect(words[50]).to_equal(SPL_DX3D_OP_DRAW)
+        expect(words[53]).to_equal(SPL_DX3D_OP_DRAW_INDEXED)
+        expect(words[57]).to_equal(SPL_DX3D_OP_DRAW_INDEXED_INSTANCED)
+        expect(words[63]).to_equal(SPL_DX3D_OP_DISPATCH_CS)
+        expect(words[69]).to_equal(SPL_DX3D_OP_END_PASS)
+
+    it "guards live DLL calls in interpreter runtime and resolves dynamic dispatch":
+        step("verify DirectXFfi3D mode and interpreter guard")
+        expect(dx3d_sffi_is_available()).to_equal(false)
+        expect(resolve_sffi_mode_3d("directx")).to_equal(GpuFfiMode3D.Dynamic)
+        expect(resolve_sffi_mode_3d("d3d11")).to_equal(GpuFfiMode3D.Dynamic)
+        expect(resolve_sffi_mode_3d("dx11")).to_equal(GpuFfiMode3D.Dynamic)
+        expect(resolve_sffi_mode_3d("dx")).to_equal(GpuFfiMode3D.Dynamic)
+        expect(directx_3d_lib_name().contains("spl_directx")).to_equal(true)
+        var ffi = DirectXFfi3D.create_auto()
+        expect(ffi.is_available()).to_equal(false)
+        expect(ffi.init()).to_equal(false)
+        expect(ffi.device_handle()).to_equal(0)
+        var ffi_static = DirectXFfi3D.create(GpuFfiMode3D.Static)
+        expect(ffi_static.init()).to_equal(false)
+
+    it "validates buffer and texture init data bounds safely":
+        step("reject undersized init payloads and out-of-range texture dimensions")
+        expect(dx3d_validate_buffer_init_bytes(64, 0)).to_equal(true)
+        expect(dx3d_validate_buffer_init_bytes(64, 64)).to_equal(true)
+        expect(dx3d_validate_buffer_init_bytes(64, 63)).to_equal(false)
+        expect(dx3d_validate_buffer_init_bytes(0, 0)).to_equal(false)
+
+        expect(dx3d_validate_texture_init_bytes(4, 4, SPL_DX3D_FMT_BGRA8_UNORM, 0)).to_equal(true)
+        expect(dx3d_validate_texture_init_bytes(4, 4, SPL_DX3D_FMT_BGRA8_UNORM, 64)).to_equal(true)
+        expect(dx3d_validate_texture_init_bytes(4, 4, SPL_DX3D_FMT_BGRA8_UNORM, 63)).to_equal(false)
+        expect(dx3d_validate_texture_init_bytes(0, 4, SPL_DX3D_FMT_BGRA8_UNORM, 0)).to_equal(false)
+        expect(dx3d_validate_texture_init_bytes(16385, 4, SPL_DX3D_FMT_BGRA8_UNORM, 0)).to_equal(false)
+
+    it "encodes 64-bit hi/lo handles, f32 bits, negative scissor/base_vertex, and instanced arg order":
+        step("verify command-stream payload words")
+        var cb = Dx3dCommandStreamBuilder.create()
+        val big_rt: i64 = (0x00000002 << 32) | 0x00000005
+        cb.begin_pass(big_rt, SPL_DX3D_CLEAR_COLOR, 0.5, 0.25, 1.0, 1.0, 1.0)
+        cb.set_scissor(-10, -20, 100, 200)
+        cb.draw_indexed_instanced(36, 12, 3, -4, 7)
+        val w = cb.build()
+        # begin_pass: [op, rt_lo, rt_hi, clear, r, g, b, a, depth]
+        expect(w[1]).to_equal(5u32)
+        expect(w[2]).to_equal(2u32)
+        expect(w[4]).to_equal(f32_to_bits(0.5))
+        expect(w[5]).to_equal(f32_to_bits(0.25))
+        expect(w[6]).to_equal(f32_to_bits(1.0))
+        # set_scissor at word 9: [op, -10, -20, 100, 200]
+        expect(w[10]).to_equal(0xFFFFFFF6u32)
+        expect(w[11]).to_equal(0xFFFFFFECu32)
+        expect(w[12]).to_equal(100u32)
+        expect(w[13]).to_equal(200u32)
+        # draw_indexed_instanced at word 14: [op, idx=36, inst=12, start_idx=3, base_vert=-4, start_inst=7]
+        expect(w[14]).to_equal(SPL_DX3D_OP_DRAW_INDEXED_INSTANCED)
+        expect(w[15]).to_equal(36u32)
+        expect(w[16]).to_equal(12u32)
+        expect(w[17]).to_equal(3u32)
+        expect(w[18]).to_equal(0xFFFFFFFCu32)
+        expect(w[19]).to_equal(7u32)
+
+describe "HLSL 5.0 shader emitter":
+
+    it "uses canonical light kind constants and 16-byte aligned cbuffer sizes":
+        step("check light kind constants and cbuffer alignment")
+        expect(HLSL_LIGHT_KIND_DIRECTIONAL).to_equal(0)
+        expect(HLSL_LIGHT_KIND_POINT).to_equal(1)
+        expect(HLSL_LIGHT_KIND_SPOT).to_equal(2)
+        expect(HLSL_CBUF_FRAME_BYTES % 16).to_equal(0)
+        expect(HLSL_CBUF_MATERIAL_BYTES % 16).to_equal(0)
+        expect(HLSL_CBUF_LIGHTS_BYTES % 16).to_equal(0)
+        expect(HLSL_CBUF_POST_BYTES % 16).to_equal(0)
+        expect(hlsl_pad_cbuffer_bytes(24)).to_equal(32)
+
+    it "transpiles GLSL vertex and fragment shaders to HLSL 5.0":
+        step("transpile minimal GLSL VS/PS snippets")
+        val vs = hlsl_emit_vertex("#version 450\nvoid main() {\n    gl_Position = vec4(1.0);\n}\n")
+        val ps = hlsl_emit_fragment("#version 450\nuniform sampler2D u_tex;\nvoid main() {\n    gl_FragColor = texture(u_tex, vec2(0.5, 0.5));\n}\n")
+        expect(vs).to_contain("VSIn")
+        expect(vs).to_contain("SV_POSITION")
+        expect(vs).to_contain("float4")
+        expect(vs).to_contain("vs_main")
+        expect(vs).to_contain("return output;")
+        expect(ps).to_contain("PSIn")
+        expect(ps).to_contain("SV_TARGET")
+        expect(ps).to_contain("Texture2D")
+        expect(ps).to_contain(".Sample(")
+        expect(ps).to_contain("return output_color;")
+
+        val nested = hlsl_emit_vertex("#version 450\nvoid main() {\n    if (true) {\n        gl_Position = vec4(1.0);\n    }\n}\n")
+        val parts = nested.split("return output;")
+        expect(parts.len()).to_equal(2)
+
+    it "emits all 10 VS/PS shader pairs plus CS 5.0 bloom kernel":
+        step("inspect emitted HLSL 5.0 shader manifest")
+        val pairs = hlsl_all_shader_pairs()
+        expect(pairs.len()).to_equal(10)
+        expect(hlsl_basic_vs()).to_contain("POSITION")
+        expect(hlsl_basic_ps()).to_contain("SV_TARGET")
+        expect(hlsl_pbr_vs()).to_contain("NORMAL")
+        expect(hlsl_pbr_ps()).to_contain("LIGHT_KIND_DIRECTIONAL = 0u")
+        expect(hlsl_pbr_ps()).to_contain("LIGHT_KIND_POINT = 1u")
+        expect(hlsl_pbr_ps()).to_contain("LIGHT_KIND_SPOT = 2u")
+        expect(hlsl_pbr_ps()).to_contain("u_mat_flags.y < 0.5")
+        expect(hlsl_shadow_depth_vs()).to_contain("u_light_vp")
+        expect(hlsl_shadow_depth_ps()).to_contain("SV_TARGET")
+        expect(hlsl_shadow_pcf_ps()).to_contain("SampleCmpLevelZero")
+        expect(hlsl_shadow_pcf_ps()).to_contain("ShadowRecvCB : register(b1)")
+        expect(hlsl_shadow_pcf_ps()).to_contain("proj.z < 0.0 || proj.z > 1.0")
+        expect(hlsl_skybox_vs()).to_contain("xyww")
+        expect(hlsl_skybox_ps()).to_contain("TextureCube")
+        expect(hlsl_instanced_vs()).to_contain("SV_InstanceID")
+        expect(hlsl_instanced_vs()).to_contain("WORLD0")
+        expect(hlsl_instanced_vs()).to_contain("transpose(float4x4(v.w0, v.w1, v.w2, v.w3))")
+        expect(hlsl_instanced_ps()).to_contain("inst_id")
+        expect(hlsl_fullscreen_vs()).to_contain("SV_VertexID")
+        expect(hlsl_bloom_extract_ps()).to_contain("threshold")
+        expect(hlsl_bloom_blur_ps()).to_contain("0.227027")
+        expect(hlsl_aces_tonemap_ps()).to_contain("aces_film")
+        expect(hlsl_fxaa_ps()).to_contain("rcpDirMin")
+        expect(hlsl_bloom_extract_cs()).to_contain("[numthreads(8, 8, 1)]")
+
+describe "Stack A DirectXBackend3D & AnyRenderBackend3D":
+
+    it "reports DirectX capability flags accurately":
+        step("verify capability_directx_3d and detect_best_backend_3d in interpreter")
+        val cap = capability_directx_3d()
+        val is_dx = cap.backend == RenderBackendKind3D.DirectX
+        expect(is_dx).to_equal(true)
+        expect(cap.supports_compute_shaders).to_equal(true)
+        expect(cap.supports_msaa).to_equal(true)
+        expect(cap.supports_mip_maps).to_equal(true)
+        expect(cap.max_texture_size).to_equal(16384)
+        expect(cap.max_color_attachments).to_equal(8)
+        expect(cap.supports_wgsl).to_equal(false)
+
+        val best = detect_best_backend_3d()
+        val is_sw = best == RenderBackendKind3D.Software
+        expect(is_sw).to_equal(true)
+
+    it "maps Vulkan VkPrimitiveTopology values to D3D11 topology constants":
+        step("verify topology mapping 0..4")
+        expect(dx3d_map_vulkan_topology(0)).to_equal(SPL_DX3D_TOPO_POINT_LIST)
+        expect(dx3d_map_vulkan_topology(1)).to_equal(SPL_DX3D_TOPO_LINE_LIST)
+        expect(dx3d_map_vulkan_topology(2)).to_equal(SPL_DX3D_TOPO_LINE_LIST)
+        expect(dx3d_map_vulkan_topology(3)).to_equal(SPL_DX3D_TOPO_TRIANGLE_LIST)
+        expect(dx3d_map_vulkan_topology(4)).to_equal(SPL_DX3D_TOPO_TRIANGLE_STRIP)
+
+    it "fails closed without silent CPU fallback when runtime is unavailable":
+        step("verify DirectXBackend3D init returns false with honest error and rejects bad dims")
+        var dx = DirectXBackend3D.create()
+        expect(dx.init(0, 64)).to_equal(false)
+        expect(dx.init(-1, 64)).to_equal(false)
+        expect(dx.init(16385, 64)).to_equal(false)
+        expect(dx.last_error()).to_contain("dimensions")
+        val ok = dx.init(64, 64)
+        expect(ok).to_equal(false)
+        expect(dx.is_initialized()).to_equal(false)
+        expect(dx.last_error()).to_contain("unavailable")
+        expect(dx.resize(128, 128)).to_equal(true)
+        expect(dx.resize(0, 128)).to_equal(false)
+        expect(dx.resize(16385, 128)).to_equal(false)
+        expect(dx.flush()).to_equal(false)
+        expect(dx.read_pixels().len()).to_equal(0)
+
+        val any = AnyRenderBackend3D.DirectX(dx)
+        val any_cap = any.capabilities()
+        val any_is_dx = any_cap.backend == RenderBackendKind3D.DirectX
+        expect(any_is_dx).to_equal(true)
+        dx.shutdown()
+
+describe "Stack B DirectXRenderBackend3D, BackendProbe3D & Engine3D":
+
+    it "classifies DirectX 3D errors and fails closed in interpreter mode":
+        step("verify DirectXRenderBackend3D name, error classification, and honest init")
+        var b = DirectXRenderBackend3D.create()
+        expect(b.name()).to_equal("directx3d")
+        expect(b.init(128, 128)).to_equal(false)
+        expect(b.hardware_active).to_equal(false)
+        expect(b.last_error).to_contain("unavailable")
+        expect(directx3d_classify_error("")).to_equal(DirectXErrorKind3D.None)
+        expect(directx3d_classify_error("DEVICE_REMOVED")).to_equal(DirectXErrorKind3D.DeviceLost)
+        expect(directx3d_classify_error("HLSL compile failed")).to_equal(DirectXErrorKind3D.ShaderCompile)
+        expect(directx3d_classify_error("runtime unavailable")).to_equal(DirectXErrorKind3D.NotAvailable)
+        expect(directx3d_classify_error("invalid adapter handle")).to_equal(DirectXErrorKind3D.NoDevice)
+        expect(directx3d_classify_error("invalid dimensions")).to_equal(DirectXErrorKind3D.InvalidDimensions)
+        expect(directx3d_classify_error("unexpected error")).to_equal(DirectXErrorKind3D.Other)
+        b.shutdown()
+
+    it "round-trips ARGB u32 <-> BGRA8 without swapping R and B":
+        step("verify asymmetric R/B color conversion")
+        val src: [u32] = [0xFF112233u32]
+        val bgra = argb_u32_to_bgra8(src)
+        expect(bgra.len()).to_equal(4)
+        expect(bgra[0]).to_equal(0x33u8)
+        expect(bgra[1]).to_equal(0x22u8)
+        expect(bgra[2]).to_equal(0x11u8)
+        expect(bgra[3]).to_equal(0xFFu8)
+        val back = bgra8_to_argb_u32(bgra)
+        expect(back.len()).to_equal(1)
+        expect(back[0]).to_equal(0xFF112233u32)
+
+    it "converts OpenGL [-1, 1] projection matrix Z range to D3D11 [0, 1]":
+        step("verify row 2 becomes 0.5*row2 + 0.5*row3")
+        val gl: [f32] = [
+            1.0, 0.0,  0.0,  0.0,
+            0.0, 1.0,  0.0,  0.0,
+            0.0, 0.0, -1.0, -1.0,
+            0.0, 0.0, -2.0,  0.0
+        ]
+        val d3d = dx_convert_proj_gl_to_d3d11(gl)
+        expect(d3d.len()).to_equal(16)
+        expect(d3d[2]).to_equal(0.0)
+        expect(d3d[6]).to_equal(0.0)
+        expect(d3d[10]).to_equal(-1.0)
+        expect(d3d[14]).to_equal(-1.0)
+        expect(d3d[11]).to_equal(-1.0)
+        expect(d3d[15]).to_equal(0.0)
+
+    it "packs InstFrameCB to exact 128-byte HLSL layout":
+        step("verify dx_pack_inst_frame_cb returns 128 bytes with vp + tint + params + pad")
+        val id: [f32] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0
+        ]
+        val packed = dx_pack_inst_frame_cb(id, 0xFFFF0000u32, 0.5)
+        expect(packed.len()).to_equal(128)
+        # First float (m[0]) = 1.0f32 = 0x3F800000 LE -> [0x00, 0x00, 0x80, 0x3F]
+        expect(packed[2]).to_equal(0x80u8)
+        expect(packed[3]).to_equal(0x3Fu8)
+        # tint.r at offset 64 = 1.0f32; tint.g at offset 68 = 0.0f32
+        expect(packed[66]).to_equal(0x80u8)
+        expect(packed[67]).to_equal(0x3Fu8)
+        expect(packed[71]).to_equal(0x00u8)
+        # inst_params.x at offset 80 = 0.5f32 = 0x3F000000 LE -> [0x00, 0x00, 0x00, 0x3F]
+        expect(packed[83]).to_equal(0x3Fu8)
+
+    it "probes directx / d3d11 / dx11 / dx aliases strictly without fallback":
+        step("verify Engine3DBackendProber directx probe")
+        val prober = Engine3DBackendProber.create()
+        val p1 = prober.probe_backend("directx")
+        val p2 = prober.probe_backend("d3d11")
+        val p3 = prober.probe_backend("dx11")
+        val p4 = prober.probe_backend("dx")
+        expect(p1.shader_format).to_equal("hlsl")
+        expect(p1.status).to_equal(Engine3DBackendStatus.Unavailable)
+        expect(p1.strict_failure_without_fallback()).to_equal(true)
+        expect(p2.api_name).to_equal("directx")
+        expect(p3.api_name).to_equal("directx")
+        expect(p4.api_name).to_equal("directx")
+        expect(prober.probe_all_summary()).to_contain("requested=directx")
+
+    it "Engine3D does not misreport directx3d when DirectX runtime is unavailable":
+        step("verify Engine3D.create_with_backend directx/d3d11/dx11/dx/auto honest reporting")
+        var e = Engine3D.create_with_backend(32, 32, "DirectX")
+        expect(e.backend_name()).to_equal("cpu")
+        expect(e.directx_install_reason()).to_contain("unavailable")
+        e.shutdown()
+        var e2 = Engine3D.create_with_backend(32, 32, "d3d11")
+        expect(e2.backend_name()).to_equal("cpu")
+        expect(e2.directx_install_reason()).to_contain("unavailable")
+        e2.shutdown()
+        var e3 = Engine3D.create_with_backend(32, 32, "dx11")
+        expect(e3.backend_name()).to_equal("cpu")
+        e3.shutdown()
+        var e4 = Engine3D.create_with_backend(32, 32, "dx")
+        expect(e4.backend_name()).to_equal("cpu")
+        e4.shutdown()
+        var e5 = Engine3D.create_with_backend(32, 32, "auto")
+        expect(e5.backend_name()).to_equal("cpu")
+        e5.shutdown()
