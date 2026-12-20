@@ -1,0 +1,397 @@
+#![allow(primitive_api)] # SimpleOS P3 6-state VM migration ownership state machine (S35)
+
+# SimpleOS P3 VM Migration Service (S35, §7.3)
+#
+# Implements the 6-state migration state machine:
+#   Prepare -> Copy -> StopAndSeal -> TransferOwnership -> ResumeAndVerify -> Retire
+# Enforces a single running owner invariant, pre-commit abort vs post-commit
+# fenced recovery, blocking unsupported passthrough, and authoritative state
+# reconciliation for ambiguous commits before either host may run.
+
+use os.services.extension_job_journal.{
+    DurableJobJournal, JobKey, JobPrecondition, JobEffect
+}
+
+enum MigrationState:
+    Prepare
+    Copy
+    StopAndSeal
+    TransferOwnership
+    ResumeAndVerify
+    Retire
+    Aborted
+    FencedRecovery
+
+enum MigrationOwner:
+    NoOwner
+    Source
+    Destination
+
+struct HostCompatibilityProfile:
+    host_id: text
+    cpu_model: text
+    firmware: text
+    page_size_bytes: u64
+    storage_generation: u64
+    device_state_version: u32
+    network_id: text
+    free_memory_mb: u64
+    supports_passthrough_migration: bool
+
+struct MigrationRecord:
+    migration_id: text
+    vm_id: text
+    job_id: u64
+    source_host: text
+    dest_host: text
+    state: MigrationState
+    running_owner: MigrationOwner
+    committed_owner: MigrationOwner
+    epoch: u64
+    has_passthrough: bool
+    dirty_rounds: u32
+    max_dirty_rounds: u32
+    bytes_copied: u64
+    seal_persisted: bool
+    old_writer_fenced: bool
+    commit_crossed: bool
+    ambiguous_commit: bool
+    post_move_verified: bool
+    old_reservations_released: bool
+    error_reason: text
+
+fn _owner_matches(a: MigrationOwner, b: MigrationOwner) -> bool:
+    match a:
+        case MigrationOwner.NoOwner:
+            match b:
+                case MigrationOwner.NoOwner: true
+                case _: false
+        case MigrationOwner.Source:
+            match b:
+                case MigrationOwner.Source: true
+                case _: false
+        case MigrationOwner.Destination:
+            match b:
+                case MigrationOwner.Destination: true
+                case _: false
+
+class VmMigrationService:
+    migrations: [MigrationRecord]
+    journal: DurableJobJournal
+    next_epoch: u64
+
+impl VmMigrationService:
+    static fn new() -> VmMigrationService:
+        VmMigrationService(
+            migrations: [],
+            journal: DurableJobJournal.new(),
+            next_epoch: 1u64
+        )
+
+    fn _find_idx(migration_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.migrations.len().to_i64():
+            if self.migrations[i].migration_id == migration_id:
+                return i
+            i = i + 1
+        -1
+
+    fn get_migration(migration_id: text) -> Option<MigrationRecord>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return None
+        Some(self.migrations[idx])
+
+    me begin_prepare(
+        migration_id: text,
+        vm_id: text,
+        owner_id: text,
+        source: HostCompatibilityProfile,
+        dest: HostCompatibilityProfile,
+        vm_memory_mb: u64,
+        has_passthrough: bool,
+        max_dirty_rounds: u32
+    ) -> Result<MigrationRecord, text>:
+        if migration_id == "" or vm_id == "":
+            return Err("invalid_migration_identity")
+        if self._find_idx(migration_id) >= 0:
+            return Err("migration_already_exists")
+        if has_passthrough and not dest.supports_passthrough_migration:
+            return Err("unsupported_passthrough_migration_blocked")
+        if source.cpu_model != dest.cpu_model:
+            return Err("incompatible_cpu_model")
+        if source.firmware != dest.firmware:
+            return Err("incompatible_firmware")
+        if source.page_size_bytes != dest.page_size_bytes:
+            return Err("incompatible_page_size")
+        if source.storage_generation != dest.storage_generation:
+            return Err("incompatible_storage_generation")
+        if source.device_state_version != dest.device_state_version:
+            return Err("incompatible_device_state_version")
+        if source.network_id != dest.network_id:
+            return Err("incompatible_network_identity")
+        if dest.free_memory_mb < vm_memory_mb:
+            return Err("insufficient_destination_capacity")
+        val epoch = self.next_epoch
+        self.next_epoch = self.next_epoch + 1u64
+        val key = JobKey(
+            target_id: vm_id,
+            owner_id: owner_id,
+            operation_id: "virt.migrate",
+            request_id: migration_id
+        )
+        val pre = JobPrecondition(
+            resource_id: vm_id,
+            generation: epoch,
+            data_revision: source.storage_generation,
+            policy_revision: 1u64
+        )
+        val sub = self.journal.submit(
+            key, source.host_id + "->" + dest.host_id, pre,
+            "virt.migration", "pkg:virt.native",
+            120000u64, epoch, source.storage_generation, 1u64
+        )
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val rec = MigrationRecord(
+            migration_id: migration_id,
+            vm_id: vm_id,
+            job_id: sub.job_id,
+            source_host: source.host_id,
+            dest_host: dest.host_id,
+            state: MigrationState.Prepare,
+            running_owner: MigrationOwner.Source,
+            committed_owner: MigrationOwner.Source,
+            epoch: epoch,
+            has_passthrough: has_passthrough,
+            dirty_rounds: 0u32,
+            max_dirty_rounds: if max_dirty_rounds > 0u32: max_dirty_rounds else: 3u32,
+            bytes_copied: 0u64,
+            seal_persisted: false,
+            old_writer_fenced: false,
+            commit_crossed: false,
+            ambiguous_commit: false,
+            post_move_verified: false,
+            old_reservations_released: false,
+            error_reason: ""
+        )
+        self.migrations.push(rec)
+        Ok(rec)
+
+    me advance_copy(
+        migration_id: text,
+        bytes_transferred: u64,
+        dirty_remaining_bytes: u64
+    ) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        match rec.state:
+            case MigrationState.Prepare:
+                rec.state = MigrationState.Copy
+            case MigrationState.Copy:
+                pass_do_nothing
+            case _:
+                return Err("invalid_state_for_copy")
+        rec.dirty_rounds = rec.dirty_rounds + 1u32
+        rec.bytes_copied = rec.bytes_copied + bytes_transferred
+        if dirty_remaining_bytes > 0u64 and rec.dirty_rounds >= rec.max_dirty_rounds:
+            rec.error_reason = "dirty_rate_failed_to_converge"
+            self.migrations[idx] = rec
+            return Err("dirty_rate_failed_to_converge")
+        self.journal.advance_progress(
+            rec.job_id, "copy", rec.dirty_rounds.to_u64(),
+            rec.bytes_copied, rec.bytes_copied + dirty_remaining_bytes, true
+        )
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me stop_and_seal(migration_id: text) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        match rec.state:
+            case MigrationState.Copy:
+                pass_do_nothing
+            case _:
+                return Err("invalid_state_for_stop_and_seal")
+        rec.state = MigrationState.StopAndSeal
+        rec.running_owner = MigrationOwner.NoOwner
+        rec.seal_persisted = true
+        self.journal.advance_progress(
+            rec.job_id, "stop_and_seal", rec.dirty_rounds.to_u64() + 1u64,
+            rec.bytes_copied, rec.bytes_copied, false
+        )
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me transfer_ownership(
+        migration_id: text,
+        old_writer_fenced: bool,
+        simulate_ambiguous_reply: bool
+    ) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        match rec.state:
+            case MigrationState.StopAndSeal:
+                pass_do_nothing
+            case _:
+                return Err("invalid_state_for_transfer_ownership")
+        if not rec.seal_persisted:
+            return Err("seal_not_persisted")
+        if not old_writer_fenced:
+            return Err("old_writer_not_fenced")
+        rec.state = MigrationState.TransferOwnership
+        rec.old_writer_fenced = true
+        rec.running_owner = MigrationOwner.NoOwner
+        if simulate_ambiguous_reply:
+            rec.ambiguous_commit = true
+            rec.error_reason = "ambiguous_commit_requires_authoritative_read"
+            self.journal.mark_lost_reply(rec.job_id, "ambiguous_ownership_transfer")
+            self.migrations[idx] = rec
+            return Err("ambiguous_commit_requires_authoritative_read")
+        val new_epoch = self.next_epoch
+        self.next_epoch = self.next_epoch + 1u64
+        rec.epoch = new_epoch
+        rec.committed_owner = MigrationOwner.Destination
+        rec.commit_crossed = true
+        rec.ambiguous_commit = false
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me resolve_authoritative_state(
+        migration_id: text,
+        observed_owner: MigrationOwner,
+        observed_epoch: u64
+    ) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        if not rec.ambiguous_commit:
+            return Err("no_ambiguous_commit_to_resolve")
+        if observed_epoch < rec.epoch:
+            return Err("stale_authoritative_epoch")
+        rec.ambiguous_commit = false
+        rec.epoch = observed_epoch
+        rec.committed_owner = observed_owner
+        rec.running_owner = MigrationOwner.NoOwner
+        match observed_owner:
+            case MigrationOwner.Destination:
+                rec.commit_crossed = true
+                rec.error_reason = "resolved_destination_owner"
+                self.journal.reconcile(rec.job_id, JobEffect.Confirmed, observed_epoch, rec.dest_host)
+            case MigrationOwner.Source:
+                rec.commit_crossed = false
+                rec.error_reason = "resolved_source_owner"
+                self.journal.reconcile(rec.job_id, JobEffect.NoneEffect, observed_epoch, rec.source_host)
+            case MigrationOwner.NoOwner:
+                rec.ambiguous_commit = true
+                rec.error_reason = "authoritative_owner_still_unknown"
+                self.migrations[idx] = rec
+                return Err("authoritative_owner_still_unknown")
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me resume_and_verify(
+        migration_id: text,
+        app_healthy: bool,
+        single_net_owner: bool,
+        durable_write_ok: bool
+    ) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        if rec.ambiguous_commit:
+            return Err("blocked_ambiguous_commit_unreconciled")
+        if not rec.commit_crossed or not _owner_matches(rec.committed_owner, MigrationOwner.Destination):
+            return Err("destination_does_not_own_committed_epoch")
+        if not app_healthy or not single_net_owner or not durable_write_ok:
+            rec.error_reason = "post_move_verification_failed"
+            self.migrations[idx] = rec
+            return Err("post_move_verification_failed")
+        rec.state = MigrationState.ResumeAndVerify
+        rec.running_owner = MigrationOwner.Destination
+        rec.post_move_verified = true
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me retire_source(migration_id: text) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        match rec.state:
+            case MigrationState.ResumeAndVerify:
+                pass_do_nothing
+            case _:
+                return Err("invalid_state_for_retire")
+        if not rec.post_move_verified:
+            return Err("post_move_not_verified")
+        rec.state = MigrationState.Retire
+        rec.old_reservations_released = true
+        self.journal.mark_committed(rec.job_id, rec.dest_host + ":epoch:" + rec.epoch.to_string(), rec.epoch)
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me abort_migration(migration_id: text) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        if rec.ambiguous_commit:
+            rec.running_owner = MigrationOwner.NoOwner
+            self.migrations[idx] = rec
+            return Err("cannot_abort_while_commit_ambiguous")
+        if rec.commit_crossed:
+            rec.state = MigrationState.FencedRecovery
+            rec.running_owner = MigrationOwner.Destination
+            rec.error_reason = "post_commit_cannot_resume_source_recover_destination"
+            self.migrations[idx] = rec
+            return Ok(rec)
+        rec.state = MigrationState.Aborted
+        rec.running_owner = MigrationOwner.Source
+        rec.committed_owner = MigrationOwner.Source
+        rec.error_reason = "pre_commit_aborted_source_retained"
+        self.journal.cancel(rec.job_id)
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    me fenced_reverse_transfer(migration_id: text, dest_fenced: bool) -> Result<MigrationRecord, text>:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return Err("migration_not_found")
+        var rec = self.migrations[idx]
+        if rec.ambiguous_commit:
+            return Err("blocked_ambiguous_commit_unreconciled")
+        if not dest_fenced:
+            return Err("destination_must_be_fenced_before_reverse_transfer")
+        val new_epoch = self.next_epoch
+        self.next_epoch = self.next_epoch + 1u64
+        rec.epoch = new_epoch
+        rec.committed_owner = MigrationOwner.Source
+        rec.running_owner = MigrationOwner.Source
+        rec.state = MigrationState.FencedRecovery
+        rec.error_reason = "fenced_reverse_transfer_to_source"
+        self.migrations[idx] = rec
+        Ok(rec)
+
+    fn can_host_run(migration_id: text, host_id: text) -> bool:
+        val idx = self._find_idx(migration_id)
+        if idx < 0:
+            return false
+        val rec = self.migrations[idx]
+        if rec.ambiguous_commit:
+            return false
+        match rec.running_owner:
+            case MigrationOwner.Source: host_id == rec.source_host
+            case MigrationOwner.Destination: host_id == rec.dest_host
+            case MigrationOwner.NoOwner: false
+
+export MigrationState, MigrationOwner
+export HostCompatibilityProfile, MigrationRecord, VmMigrationService
