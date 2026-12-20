@@ -18,8 +18,17 @@ use std.common.contracts.execution.simple_ring_async_v1.{
 use std.nogc_async_mut.async_ring.simple_ring.{
     SimpleRing, SimpleRingError, RingReservation, RingSubmission,
     RingBatchPolicy, RingBatchCommitReceipt, RingCancelOutcome,
-    RingResetReceipt, RingTelemetry
+    RingResetReceipt, RingTelemetry, SIMPLE_RING_SLOT_ENVELOPE_BYTES
 }
+
+const MISSION_RING_U64_MAX: u64 = 18446744073709551615u64
+
+fn _mission_checked_mul_u64(left: u64, right: u64) -> u64?:
+    if left == 0u64 or right == 0u64:
+        return 0u64
+    if left > MISSION_RING_U64_MAX / right:
+        return nil
+    left * right
 
 pub enum MissionRingLifecycle:
     Configuring
@@ -53,6 +62,10 @@ pub struct MissionRingAdmissionReceipt:
     ring_id: u64
     capacity: u64
     evidence_level: MissionRingEvidenceLevel
+    hosted_preallocated_proven: bool
+    steady_state_no_growth_proven: bool
+    task_frame_upper_bound_bytes: u64
+    ring_slot_upper_bound_bytes: u64
     link_time_static_proven: bool
     allocation_free_proven: bool
 
@@ -89,6 +102,8 @@ pub enum MissionRingAdapterError:
     JoinCancelCapacityInsufficient
     FrameBoundRequired
     FrameBoundExceeded
+    MemoryBoundOverflow
+    PreallocatedStorageCorrupted
     RingRejected(SimpleRingError)
 
 class MissionSimpleRingAdapter<Op, Cpl>:
@@ -99,6 +114,8 @@ class MissionSimpleRingAdapter<Op, Cpl>:
     ring_value: SimpleRing<Op, Cpl>
     profile_value: AsyncProfile?
     fingerprint_value: text
+    task_frame_upper_bound_value: u64
+    ring_slot_upper_bound_value: u64
 
 impl MissionSimpleRingAdapter<Op, Cpl>:
     static fn create(
@@ -113,11 +130,15 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
         val ring = match SimpleRing<Op, Cpl>.create(ring_id, owner_id, capacity):
             case Ok(value): value
             case Err(error): return Err(MissionRingAdapterError.RingRejected(error))
+        if not ring.storage_contract_holds():
+            return Err(MissionRingAdapterError.PreallocatedStorageCorrupted)
         Ok(MissionSimpleRingAdapter(
             owner_id_value: owner_id, ring_id_value: ring_id,
             capacity_value_field: capacity,
             lifecycle_value: MissionRingLifecycle.Configuring,
-            ring_value: ring, profile_value: None, fingerprint_value: ""))
+            ring_value: ring, profile_value: None, fingerprint_value: "",
+            task_frame_upper_bound_value: 0u64,
+            ring_slot_upper_bound_value: 0u64))
 
     me configure(
         owner_id: u64, profile: AsyncProfile, evidence: MissionRingEvidence
@@ -127,11 +148,22 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
             return Err(error)
         if self.lifecycle_value != MissionRingLifecycle.Configuring:
             return Err(MissionRingAdapterError.NotConfiguring)
+        if not self.ring_value.storage_contract_holds():
+            return Err(MissionRingAdapterError.PreallocatedStorageCorrupted)
         match async_profile_validate_v1(profile):
             case Err(error): return Err(MissionRingAdapterError.ProfileRejected(error))
             case Ok(_): ()
         if profile.assurance != AsyncAssurance.Mission:
             return Err(MissionRingAdapterError.NonMissionProfile)
+        if not profile.single_owner_mutable_queues_required:
+            return Err(MissionRingAdapterError.ProfileRejected(
+                AsyncProfileError.SingleOwnerQueueRequired))
+        if profile.allocation_after_admission_allowed:
+            return Err(MissionRingAdapterError.ProfileRejected(
+                AsyncProfileError.AllocationForbidden))
+        if profile.blocking_allowed:
+            return Err(MissionRingAdapterError.ProfileRejected(
+                AsyncProfileError.BlockingForbidden))
         if profile.preset != AsyncProfilePreset.MissionAlloc and
            profile.preset != AsyncProfilePreset.MissionPool:
             return Err(MissionRingAdapterError.UnsupportedMissionPreset)
@@ -140,7 +172,8 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
             return Err(MissionRingAdapterError.DirectMappingRequired)
         if profile.fallback_allowed or evidence.fallback_selected:
             return Err(MissionRingAdapterError.FallbackForbidden)
-        if self.capacity_value_field.to_u64() > profile.bounds.max_operations:
+        val ring_capacity = self.capacity_value_field.to_u64()
+        if ring_capacity > profile.bounds.max_operations:
             return Err(MissionRingAdapterError.CapacityExceedsProfile)
         if evidence.task_slots < profile.bounds.max_tasks:
             return Err(MissionRingAdapterError.TaskCapacityInsufficient)
@@ -161,30 +194,48 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
             return Err(MissionRingAdapterError.FrameBoundRequired)
         if evidence.compiler_known_frame_bytes > evidence.maximum_frame_bytes:
             return Err(MissionRingAdapterError.FrameBoundExceeded)
+        if _mission_checked_mul_u64(evidence.task_slots, evidence.maximum_frame_bytes) == nil:
+            return Err(MissionRingAdapterError.MemoryBoundOverflow)
+        val task_frame_bound = match _mission_checked_mul_u64(
+            evidence.task_slots, evidence.compiler_known_frame_bytes):
+            case Some(bytes): bytes
+            case nil: return Err(MissionRingAdapterError.MemoryBoundOverflow)
+        val ring_slot_bound = match _mission_checked_mul_u64(
+            ring_capacity, SIMPLE_RING_SLOT_ENVELOPE_BYTES):
+            case Some(bytes): bytes
+            case nil: return Err(MissionRingAdapterError.MemoryBoundOverflow)
+        if task_frame_bound > MISSION_RING_U64_MAX - ring_slot_bound:
+            return Err(MissionRingAdapterError.MemoryBoundOverflow)
         match profile.preset:
             case AsyncProfilePreset.MissionAlloc:
                 if profile.memory != AsyncMemory.Arena or not evidence.sealed_arena:
                     return Err(MissionRingAdapterError.SealedArenaRequired)
-                if evidence.arena_capacity < self.capacity_value_field.to_u64():
+                if evidence.arena_capacity < ring_capacity:
                     return Err(MissionRingAdapterError.ArenaCapacityInsufficient)
             case AsyncProfilePreset.MissionPool:
                 if (profile.memory != AsyncMemory.Pool and
                     profile.memory != AsyncMemory.Static) or
                    not evidence.static_pool_ready:
                     return Err(MissionRingAdapterError.StaticPoolRequired)
-                if evidence.static_pool_capacity < self.capacity_value_field.to_u64():
+                if evidence.static_pool_capacity < ring_capacity:
                     return Err(MissionRingAdapterError.StaticPoolCapacityInsufficient)
             case _:
                 return Err(MissionRingAdapterError.UnsupportedMissionPreset)
         val fingerprint = async_profile_fingerprint_v1(profile)
         self.profile_value = profile
         self.fingerprint_value = fingerprint
+        self.task_frame_upper_bound_value = task_frame_bound
+        self.ring_slot_upper_bound_value = ring_slot_bound
         self.lifecycle_value = MissionRingLifecycle.Ready
         Ok(MissionRingAdmissionReceipt(
             profile_id: profile.profile_id, profile_fingerprint: fingerprint,
             owner_id: self.owner_id_value, ring_id: self.ring_id_value,
-            capacity: self.capacity_value_field.to_u64(),
+            capacity: ring_capacity,
             evidence_level: MissionRingEvidenceLevel.HostedPreallocatedV1,
+            hosted_preallocated_proven: true,
+            steady_state_no_growth_proven: self.ring_value.storage_contract_holds(),
+            task_frame_upper_bound_bytes: task_frame_bound,
+            ring_slot_upper_bound_bytes: ring_slot_bound,
             link_time_static_proven: false, allocation_free_proven: false))
 
     me quiesce(owner_id: u64) -> Result<(), MissionRingAdapterError>:
@@ -195,6 +246,8 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
             return Err(MissionRingAdapterError.AlreadyQuiesced)
         if self.lifecycle_value != MissionRingLifecycle.Ready:
             return Err(MissionRingAdapterError.NotReady)
+        if not self.ring_value.storage_contract_holds():
+            return Err(MissionRingAdapterError.PreallocatedStorageCorrupted)
         if self.ring_value.occupancy() != 0u64:
             return Err(MissionRingAdapterError.RingNotDrained)
         self.lifecycle_value = MissionRingLifecycle.Quiesced
@@ -309,6 +362,9 @@ impl MissionSimpleRingAdapter<Op, Cpl>:
     fn profile_fingerprint() -> text: self.fingerprint_value
     fn occupancy() -> u64: self.ring_value.occupancy()
     fn telemetry() -> RingTelemetry: self.ring_value.telemetry()
+    fn verify_storage_contract() -> bool: self.ring_value.storage_contract_holds()
+    fn task_frame_upper_bound_bytes() -> u64: self.task_frame_upper_bound_value
+    fn ring_slot_upper_bound_bytes() -> u64: self.ring_slot_upper_bound_value
 
     fn _owner_check(owner_id: u64) -> MissionRingAdapterError?:
         if owner_id != self.owner_id_value:

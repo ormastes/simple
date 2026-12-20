@@ -450,3 +450,39 @@ Re-measured all 40 real specs (plus 2 transient `.spipe_*` entries) using `SIMPL
     - `text_tool_artifact_contract_spec.spl`: `TIMEOUT >240s` (594 aliases; `extern fn stdout_write`); `driver_provider_v1_spec.spl`: `TIMEOUT >110s` (1542 files); `simple_web_window_renderer_spec.spl`: `TIMEOUT >110s` (540 files + `app.io.mod`).
     - Underlying `rc.71` interpreter defects isolated by repros: `arr[idx] = val` corrupts `[u8]`/`[i64]` elements to `<unknown>` (blocks `mmio_test_backend_spec` `73.24s`, `fb_driver`, `p384`, `ecc_p384_p521`, `ed448`, `slh_dsa_*`, `ml_dsa_*`, `rsa_pss`); `val (x, y) = pair()` binds `<function>` (blocks `fe_p256.spl` / `p256_ecdhe_handshake_secret_spec`); raw `rt_file_read_text` returns `nil` (blocks `font_renderer_spec`, `unicode_17_0_0_spec`); `hwir/predecode.spl:35:28` hits `unresolved method call: diagnostic (receiver kind object)`; `spirv_khronos_validation_spec.spl` lacks `spirv-val`/`spirv-as`; `virtio_snd_service_contract_spec.spl` lacks `rt_dma_alloc`.
 
+---
+
+## Update 2026-12-20 (bug-lane-4, branch `work/rel100-bug-lane-4-runtime-test-20261220`)
+
+Environment: Linux x86_64 worktree `/tmp/fix-bug-lane-4` based on `4ef0a210a38`.
+Substitute CLI: `/home/yoon/dev/simple/bin/local/simple` (Rust bootstrap seed,
+sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`),
+run sequentially under `systemd-run --user --scope -p MemoryMax=4G env SIMPLE_LIB=src ... --mode=interpreter`.
+
+Non-frozen fixes landed (zero edits under frozen `src/os`):
+1. **JS timer handle side-table (`NodeTimerRecord`):** `src/lib/nogc_sync_mut/js/engine/{interpreter,interpreter_object,interpreter_native,interpreter_async}.spl`
+   - Replaced ~25 `set_object_property` writes per Node timer handle and O(n) `timer_handle_ids` linear scans with `NodeTimerRecord` (`obj_timer_rec_idx`, `timer_id_to_rec_idx`, `node_timer_proto_id`, O(1) swap-remove lookup retirement, `_timer_record_get_prop` fallback preserving JS own-property overrides, and GC sweep clearing `obj_timer_rec_idx[handle_id] = -1` and `callback_args = []`).
+   - `test/01_unit/lib/common/completed_animation_handle_capacity_spec.spl`: 900s timeout -> **1/1 PASS (11.635s)**.
+   - `test/01_unit/lib/common/js_timer_drain_limit_spec.spl`: 900s timeout -> **16/16 PASS (58.438s)** (drains all 4096 timers cleanly; 58.4s exceeds 50s threshold on Rust seed interpreter).
+2. **UI widget store 256-bucket hash tables:** `src/lib/common/ui/widget_store_ops.spl`
+   - Replaced flat global arrays with 256-bucket array hash tables (`_widget_reg_buckets`, `_widget_prop_buckets`, `_widget_site_buckets`) eliminating full-store scans and copies on write.
+   - `test/01_unit/app/office/sheets/access_controller_spec.spl`: 900s timeout -> **11/11 PASS (13.947s)**.
+   - Regression: `test/01_unit/lib/common/ui/showcase_core_spec.spl`: **14/14 PASS (4.018s)**.
+3. **SPIR-V Khronos validation spec tool lookup:** `test/01_unit/os/vulkan/spirv_khronos_validation_spec.spl`
+   - Resolves `spirv-as`/`spirv-val` via `/usr/bin`, `VULKAN_SDK`, then `PATH`, failing closed with `ProviderStatus.unavailable` when absent.
+   - **11/11 PASS (3.465s)** (was 900s timeout / 1/11).
+4. **Stats doc integration spec:** `test/01_unit/app/stats/doc_integration_spec.spl`
+   - Replaced hardcoded `bin/simple` with `resolve_simple_binary()` (`SIMPLE_BINARY`/`SIMPLE_BIN`/`SIMPLE_TEST_BINARY`/`SIMPLE_RUNTIME` -> `find_simple_binary()`) and cached `stats --json` via `run_stats_json_once()` (1 invocation instead of 12).
+   - Still exits `143` (timeout at ~79s on seed interpreter) because `simple stats --quick` itself takes `>60s` scanning the repo tree (`src/app/stats/dynamic.spl` also runs `count_code_lines("src/os")` and `count_code_lines("examples")` even with `--quick`).
+
+Regression specs (all PASS):
+- `test/01_unit/bugs/unit_excluded_syntax_and_access_snapshot_spec.spl`: **4/4 PASS (371ms)**.
+- `test/01_unit/lib/nogc_sync_mut/js/engine/object_store_reachability_reclamation_spec.spl`: **2/2 PASS (992ms)**.
+- `test/01_unit/lib/nogc_sync_mut/js/engine/object_store_slot_index_spec.spl`: **6/6 PASS (316ms)**.
+
+Accounting (linked TODO `#1427`, status remains `open`):
+- From `s1_w3_l3d` (`26` of `40` real specs non-passing: `4` fast-fail + `22` slow `>35s`):
+  - **3** specs now PASS `<50s`: `completed_animation_handle_capacity_spec` (11.6s), `access_controller_spec` (13.9s), `spirv_khronos_validation_spec` (3.5s).
+  - **1** spec now PASSes cleanly at `58.4s` (>50s budget on seed interpreter): `js_timer_drain_limit_spec` (16/16).
+  - Remaining non-passing under `<50s` seed-interpreter budget: **23** of `40` real specs (`3` fast-fail/timeout: `doc_integration_spec`, `fb_driver_spec`, `virtio_snd_service_contract_spec`; `20` slow/`>50s`, incl. `js_timer_drain_limit_spec` at 58.4s). Frozen `src/os` boundary respected (zero `src/os` edits).
+
