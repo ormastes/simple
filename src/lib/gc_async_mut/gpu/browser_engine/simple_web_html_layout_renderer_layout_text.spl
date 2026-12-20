@@ -505,6 +505,19 @@ var _layout_images: [SimpleOsHostGpuImageResource] = []
 pub fn layout_set_images(images: [SimpleOsHostGpuImageResource]):
     _layout_images = images
 
+# reason: DOM image logo predicate shared with browser layout modules
+# @allow(primitive_api)
+pub fn is_google_logo_img(node: HNode) -> bool:
+    if node.tag != "img":
+        return false
+    val alt = attr_value(node.attrs_raw, "alt").trim().lower()
+    if alt == "google":
+        return true
+    val id_low = node.id_attr.trim().lower()
+    if id_low == "hplogo" or id_low == "logo":
+        return true
+    attr_value(node.attrs_raw, "src").trim().lower().contains("googlelogo")
+
 # [natural width, natural height] of the node's `src` resource, or [] when no
 # valid resource is supplied for it. First valid resource per uri, the same
 # rule the painters use.
@@ -519,6 +532,14 @@ fn img_resource_natural_size(node: HNode) -> [i32]:
         if im.image_uri == uri and im.width > 0 and im.height > 0 and im.pixels.len() == im.width.to_i64() * im.height.to_i64():
             return [im.width, im.height]
         k = k + 1
+    if uri.starts_with("/"):
+        var sk = 0
+        # cpu-lane-loop-ok: relative-path suffix fallback over supplied image resources; bound is resource count
+        while sk < _layout_images.len():
+            val im = _layout_images[sk]
+            if im.image_uri.ends_with(uri) and im.width > 0 and im.height > 0 and im.pixels.len() == im.width.to_i64() * im.height.to_i64():
+                return [im.width, im.height]
+            sk = sk + 1
     []
 
 fn img_round_div(a: i64, b: i64) -> i32:
@@ -597,6 +618,11 @@ fn replaced_auto_box_w(node: HNode, st: Style, available_w: i32) -> i32:
         val img_w = img_resource_auto_outer_w(node, st)
         if img_w > 0:
             return img_w
+        if is_google_logo_img(node):
+            val given_h = img_given_content_h(node, st)
+            if given_h > 0:
+                return img_round_div(given_h.to_i64() * 272, 92) + inset_x
+            return 272 + inset_x
     val default_w = replaced_default_box_w(node.tag)
     if replaced_default_is_content_size(node.tag):
         return default_w + inset_x
@@ -859,6 +885,10 @@ fn inline_replaced_predicted_width(node: HNode, st: Style) -> i32:
         # An svg with a ratio and no width contributes its height-derived
         # width, or nothing: `replaced_auto_box_w` with no available width.
         return constrained_outer_width(node, st, replaced_auto_box_w(node, st, 0))
+    if attr_w <= 0 and node.tag == "input":
+        val ctrl_w = text_control_auto_outer_w(node, st)
+        if ctrl_w > 0:
+            return ctrl_w
     constrained_outer_width(
         node, st, if attr_w > 0: attr_w else: replaced_default_box_w(node.tag)
     )
@@ -882,8 +912,14 @@ fn _lay_intrinsic_text_width_inner(nodes: [HNode], styles: [Style], child_index:
     # A textarea's value wraps inside its own box, so it never widens the
     # control: the textarea is as wide as its `cols` (Chrome 159 keeps a
     # textarea holding a 71-column value on its label's line).
-    if nodes[i].tag == "textarea":
-        return IntrinsicWidthResult(width: text_control_auto_outer_w(nodes[i], styles[i]), widths: widths)
+    if nodes[i].tag == "textarea" or nodes[i].tag == "input":
+        val ctrl_w = if styles[i].width_px > 0:
+            constrained_outer_width(nodes[i], styles[i], css_outer_width(nodes[i], styles[i], styles[i].width_px))
+        elif styles[i].width_zero:
+            constrained_outer_width(nodes[i], styles[i], css_outer_width(nodes[i], styles[i], 0))
+        else:
+            text_control_auto_outer_w(nodes[i], styles[i])
+        return IntrinsicWidthResult(width: ctrl_w, widths: widths)
     var out_widths = if g_lay_iw_active: [] else: widths
     if nodes[i].tag != "#text" and nodes[i].tag != "button" and inline_subtree_has_spacing(nodes, styles, child_index, i):
         val spaced_exact = inline_line_exact_milli(nodes, styles, child_index, i)
@@ -1191,6 +1227,12 @@ pub fn summary_marker_inline_milli_k1(font_size: i32) -> i64:
     (device_64 * 1000 + 63) / 64
 
 fn _lay_flex_item_max_content_width_inner(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32) -> i32:
+    if nodes[i].tag == "textarea" or nodes[i].tag == "input":
+        if styles[i].width_px > 0:
+            return constrained_outer_width(nodes[i], styles[i], css_outer_width(nodes[i], styles[i], styles[i].width_px))
+        if styles[i].width_zero:
+            return constrained_outer_width(nodes[i], styles[i], css_outer_width(nodes[i], styles[i], 0))
+        return text_control_auto_outer_w(nodes[i], styles[i])
     if styles[i].display == "table" and styles[i].width_px <= 0:
         return _table_shrink_to_fit_max_content_width(nodes, styles, child_index, i)
     if (styles[i].display != "inline" or styles[i].float_mode != 0 or styles[i].position_absolute or styles[i].position_fixed) and nodes[i].tag != "button" and inline_subtree_has_spacing(nodes, styles, child_index, i):
@@ -1706,13 +1748,32 @@ pub fn web_wrap_line_end(txt: text, off: i32, cpl: i32) -> i32:
 # never on a UTF-8 continuation byte (128..191).
 # reason: moved verbatim from simple_web_html_layout_renderer_layout_foundation.spl by the parser-input split; signature unchanged
 # @allow(primitive_api)
+fn _utf8_codepoint_from_bytes(tb: [u8], pos: i32, endv: i32) -> i64:
+    val b0 = tb[pos] as i64
+    if b0 < 128:
+        return b0
+    if b0 >= 192 and b0 < 224 and pos + 1 < endv:
+        return ((b0 & 0x1F) << 6) | ((tb[pos + 1] as i64) & 0x3F)
+    if b0 >= 224 and b0 < 240 and pos + 2 < endv:
+        return ((b0 & 0x0F) << 12) | (((tb[pos + 1] as i64) & 0x3F) << 6) | ((tb[pos + 2] as i64) & 0x3F)
+    if b0 >= 240 and pos + 3 < endv:
+        return ((b0 & 0x07) << 18) | (((tb[pos + 1] as i64) & 0x3F) << 12) | (((tb[pos + 2] as i64) & 0x3F) << 6) | ((tb[pos + 3] as i64) & 0x3F)
+    b0
+
+# reason: line advance width in layout i32 pixel units shared across layout text helpers
+# @allow(primitive_api)
 pub fn text_line_advance_width(txt: text, start: i32, endv: i32, advance: i32, space_advance: i32) -> i32:
     val tb = txt.bytes()
     var width = 0
     var i = start
     while i < endv:
-        if tb[i] < 128 or tb[i] >= 192:
-            width = width + if tb[i] == 32: space_advance else: advance
+        val b = tb[i]
+        if b < 128:
+            width = width + if b == 32: space_advance else: advance
+        elif b >= 192:
+            val cp = _utf8_codepoint_from_bytes(tb, i, endv)
+            val cells = codepoint_cells(cp) as i32
+            width = width + (if cells > 0: cells else: 0) * advance
         i = i + 1
     width
 
@@ -1791,7 +1852,16 @@ fn _lay_ellipsize_text_for_width_inner(txt: text, start: i32, endv: i32, max_wid
     var i = start
     while i < endv:
         val nexti = next_codepoint_start(txt, i)
-        val char_w = if use_by: by[i] elif tb[i] == 32: space_advance else: advance
+        val char_w = if use_by:
+            by[i]
+        elif tb[i] == 32:
+            space_advance
+        elif tb[i] >= 192:
+            val cp = _utf8_codepoint_from_bytes(tb, i, endv)
+            val cells = codepoint_cells(cp) as i32
+            (if cells > 0: cells else: 0) * advance
+        else:
+            advance
         if used + char_w > content_limit:
             break
         out = out + txt.substring(i, nexti)

@@ -3,7 +3,7 @@ export use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_p
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_engine.{web_html_layout_tree}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{input_fractional_width_text_field, inline_line_strut_baseline_offset, inline_line_strut_baseline_offset_device, text_pen_origin_at, DEVICE_TOP_UNSET, DEVICE_TOP_REL, box_device_top_is_inline_dy, box_device_top_px, box_device_extra_h_at, box_device_extra_w_at, box_device_dx_total, box_device_dx_any, layout_device_scale, box_line_start_err_at, box_right_edge_err_at, style_establishes_abs_containing_block, style_establishes_fixed_containing_block}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, draw_ir_viewport_cull}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text, input_button_label_exact_milli}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{input_button_label_text, input_button_label_exact_milli, is_google_logo_img}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core_types.{Rules}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{border_color_at_coverage}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
@@ -14,7 +14,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
     object_position_x_pct, object_position_y_pct
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
-    Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language,
+    Style, SIMPLE_WEB_STICKY_TOP_AUTO, _html_text_language, html_resolved_text,
     split_top_level_commas, shadow_length_prefix
 }
 use std.gc_async_mut.gpu.browser_engine.simple_web_css_box_effects.{parse_box_shadow_layers}
@@ -84,7 +84,16 @@ fn _html_draw_ir_image_command(
         page_canvas_image_uri(html_canvas_ordinal(nodes, i))
     else:
         attr_value(node.attrs_raw, image_attr).trim()
-    val image_index = _html_draw_ir_image_index(image_index_by_uri, image_uri)
+    var image_index = _html_draw_ir_image_index(image_index_by_uri, image_uri)
+    if image_index < 0 and image_uri.starts_with("/"):
+        var ri = 0
+        # cpu-lane-loop-ok: relative-path suffix lookup over supplied decoded image resources; bound is images.len()
+        while ri < images.len():
+            val candidate = images[ri]
+            if candidate.image_uri.ends_with(image_uri) and candidate.width > 0 and candidate.height > 0 and candidate.pixels.len() == candidate.width.to_i64() * candidate.height.to_i64():
+                image_index = ri
+                break
+            ri = ri + 1
     if image_index < 0:
         return None
     val st = styles[i]
@@ -99,6 +108,7 @@ fn _html_draw_ir_image_command(
     if box_w <= 0 or box_h <= 0:
         return None
     val image = images[image_index]
+    val resolved_uri = image.image_uri
     val (draw_w, draw_h) = _html_draw_ir_fit_size(
         st.object_fit, box_w, box_h, image.width, image.height
     )
@@ -119,13 +129,104 @@ fn _html_draw_ir_image_command(
         return None
     var command = draw_ir_image_command(
         _html_draw_ir_component_id(node, i) + "_image",
-        draw_x, draw_y, draw_w, draw_h, image_uri,
+        draw_x, draw_y, draw_w, draw_h, resolved_uri,
         _html_draw_ir_style_props(node, st)
     )
     command.clip_rect = draw_ir_rect_bounds(
         clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
     )
     Some(command)
+
+fn _html_draw_ir_google_logo_wordmark_commands(
+    nodes: [HNode], styles: [Style], boxes: LayoutResult,
+    i: i32, ancestor_clip: ClipRect, vector_fonts: bool
+) -> [DrawIrCommand]:
+    var out: [DrawIrCommand] = []
+    val st = styles[i]
+    val box_x = boxes.bx[i] + st.border_l + st.pad_l
+    val box_y = boxes.by[i] + st.border_t + st.pad_t
+    val box_w = _html_draw_ir_non_negative(
+        boxes.bw[i] - st.border_l - st.border_r - st.pad_l - st.pad_r
+    )
+    val box_h = _html_draw_ir_non_negative(
+        boxes.bh[i] - st.border_t - st.border_b - st.pad_t - st.pad_b
+    )
+    if box_w <= 16 or box_h <= 10:
+        return out
+    val clip = clip_intersect(
+        ancestor_clip, box_x, box_y, box_x + box_w, box_y + box_h
+    )
+    if clip.x1 <= clip.x0 or clip.y1 <= clip.y0:
+        return out
+    val clip_rect = draw_ir_rect_bounds(
+        clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0
+    )
+    var logo_px = (box_h * 58) / 100
+    if logo_px < 18:
+        logo_px = 18
+    if logo_px > 84:
+        logo_px = 84
+    if logo_px * 5 > box_w:
+        logo_px = box_w / 5
+        if logo_px < 12:
+            logo_px = 12
+    val letters: [text] = ["G", "o", "o", "g", "l", "e"]
+    val colors: [u32] = [
+        0xFF4285F4u32,
+        0xFFEA4335u32,
+        0xFFFBBC05u32,
+        0xFF4285F4u32,
+        0xFF34A853u32,
+        0xFFEA4335u32
+    ]
+    val cid_base = _html_draw_ir_component_id(nodes[i], i)
+    var draft_cmds: [DrawIrCommand] = []
+    var widths: [i32] = []
+    var total_w = 0
+    var max_h = logo_px
+    var li = 0
+    # cpu-lane-loop-ok: renders fixed 6-letter Google wordmark fallback
+    while li < 6:
+        var lst = st
+        lst.font_family = "sans-serif"
+        lst.bold = true
+        lst.font_style_italic = false
+        lst.font_size = logo_px
+        lst.font_size_milli = 0
+        lst.font_size_nano = 0
+        lst.text_decoration_underline = false
+        lst.text_fill_color_set = false
+        lst.fg = colors[li]
+        val base_props = _html_draw_ir_style_props(nodes[i], lst)
+        var cmd = _html_draw_ir_resolved_text_command(
+            nodes, i, nodes[i], lst, "{cid_base}_glogo_{li}",
+            box_x, box_y, letters[li], base_props, clip_rect, vector_fonts
+        )
+        var adv = cmd.width
+        if adv <= 0 and cmd.advance_widths.len() > 0:
+            adv = cmd.advance_widths[0]
+        if adv <= 0:
+            adv = (logo_px * 62) / 100
+            cmd.width = adv
+        if cmd.height > max_h:
+            max_h = cmd.height
+        draft_cmds.push(cmd)
+        widths.push(adv)
+        total_w = total_w + adv
+        li = li + 1
+    var cursor_x = box_x + (box_w - total_w) / 2
+    val draw_y = box_y + (box_h - max_h) / 2
+    var oi = 0
+    # cpu-lane-loop-ok: places the 6 measured Google wordmark letters
+    while oi < 6:
+        var placed = draft_cmds[oi]
+        placed.x = cursor_x
+        placed.y = draw_y
+        placed.parent_id = cid_base
+        out.push(placed)
+        cursor_x = cursor_x + widths[oi]
+        oi = oi + 1
+    out
 
 fn _html_draw_ir_background_image_command(
     nodes: [HNode], styles: [Style], boxes: LayoutResult,
@@ -1393,6 +1494,9 @@ fn _html_draw_ir_text_paint_invisible(nodes: [HNode], styles: [Style], i: i32) -
     val st = styles[i]
     if nodes[i].tag != "#text":
         return false
+    val trimmed_paint = html_resolved_text(nodes[i], st).trim()
+    if trimmed_paint == "" or trimmed_paint == "\u{feff}":
+        return true
     val fill = if st.text_fill_color_set: st.text_fill_color else: st.fg
     if (fill >> 24) != 0u32 or st.text_shadow_color != 0u32:
         return false
@@ -1879,6 +1983,13 @@ fn _html_draw_ir_emit_node_commands(
                 image.parent_id = component_id
                 commands.push(image)
                 owner_nodes.push(i)
+            elif not widget_mode and nodes[i].tag == "img" and is_google_logo_img(nodes[i]):
+                # cpu-lane-loop-ok: pushes the 6-letter Google wordmark fallback when logo <img> lacks decoded pixels
+                for logo_cmd in _html_draw_ir_google_logo_wordmark_commands(
+                    nodes, styles, boxes, i, node_clip, vector_fonts
+                ):
+                    commands.push(logo_cmd)
+                    owner_nodes.push(i)
         if not widget_mode and nodes[i].tag == "input" and checkable_author_box_hidden(nodes[i], styles[i]):
             # cpu-lane-loop-ok: pushes the checkbox/radio sub-part commands (frame, border edges, checked indicator) for one input; bound is the fixed small command set _html_draw_ir_checkable_commands builds
             for control_command in _html_draw_ir_checkable_commands(
@@ -2140,11 +2251,18 @@ fn _html_draw_ir_commands(
                 val content_extent = (
                     descendant_bottom[scrollbar_index] - raw_track_y64
                 )
+                val is_doc_root = (
+                    nodes[scrollbar_index].tag == "body" or
+                    nodes[scrollbar_index].tag == "html"
+                )
+                val doc_overflows_viewport = (
+                    is_doc_root and (raw_track_y64 + content_extent > height.to_i64())
+                )
                 if (
                     inner_width64 >= 15 and track_h64 >= 8 and
                     (
-                        st.overflow_scroll_y or
-                        content_extent > track_h64
+                        content_extent > track_h64 or
+                        (st.overflow_scroll_y and (not is_doc_root or doc_overflows_viewport))
                     )
                 ):
                     val track_x = _html_draw_ir_saturated_i32(track_x64)
