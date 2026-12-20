@@ -36,6 +36,10 @@ if [ -z "$PREBUILT_FW_ELF" ] && { [ ! -f "$FW_OBJ" ] || [ ! -f "$START_OBJ" ]; }
 fi
 
 mkdir -p "$WORK_DIR"
+SIM_LOG="$WORK_DIR/sim.log"
+SIM_STATUS_FILE="$WORK_DIR/sim.status"
+# These paths describe this invocation even if analysis or elaboration fails.
+rm -f "$SIM_LOG" "$SIM_STATUS_FILE"
 echo "=== GHDL RV32 NVMe firmware SoC-sim ==="
 
 # 1. Relink firmware into the single 64 KB BRAM window, or admit an already
@@ -74,36 +78,57 @@ echo "  Firmware image: $(wc -l < "$WORK_DIR/rv32_payload.mem") words (rv32_payl
 
 # 3. Analyse + elaborate (core is self-contained; TB drives it directly).
 printf "  Analysing core + testbench ... "
+STAGE_STATUS=0
 out="$(ghdl -a --std=08 --workdir="$WORK_DIR" \
   "$RTL_DIR/rv32_exec_core.vhd" \
-  "$RTL_DIR/tb_rv32_nvme_fw_smoke.vhd" 2>&1)" || true
-if echo "$out" | grep -q ":error:"; then
-  echo "FAIL"; echo "$out" | tail -40; exit 1
+  "$RTL_DIR/tb_rv32_nvme_fw_smoke.vhd" 2>&1)" || STAGE_STATUS=$?
+if [ "$STAGE_STATUS" -ne 0 ] || printf '%s\n' "$out" | grep -q ":error:"; then
+  echo "FAIL (ghdl exit=$STAGE_STATUS)"
+  echo "$out" | tail -40
+  [ "$STAGE_STATUS" -ne 0 ] || STAGE_STATUS=1
+  exit "$STAGE_STATUS"
 fi
 echo "OK"
 
 printf "  Elaborating ... "
-out="$(cd "$WORK_DIR" && ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_fw_smoke 2>&1)" || true
-if echo "$out" | grep -qi "error"; then
-  echo "FAIL"; echo "$out" | tail -40; exit 1
+STAGE_STATUS=0
+out="$(cd "$WORK_DIR" && ghdl -e --std=08 --workdir="$WORK_DIR" tb_rv32_nvme_fw_smoke 2>&1)" ||
+  STAGE_STATUS=$?
+if [ "$STAGE_STATUS" -ne 0 ] || printf '%s\n' "$out" | grep -qi "error"; then
+  echo "FAIL (ghdl exit=$STAGE_STATUS)"
+  echo "$out" | tail -40
+  [ "$STAGE_STATUS" -ne 0 ] || STAGE_STATUS=1
+  exit "$STAGE_STATUS"
 fi
 echo "OK"
 
 # 4. Run from WORK_DIR so the core's relative init_rom open finds rv32_payload.mem.
-printf "  Running simulation ... "
-sim="$(cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" \
-  tb_rv32_nvme_fw_smoke --stop-time=18ms 2>&1)" || true
-echo
-echo "$sim" | grep -E "RV32_NVME_FW_(PASS|FAIL_MARKER|STUCK|TIMEOUT)" | tail -8
-if echo "$sim" | grep -q "RV32_NVME_FW_PASS" &&
-   ! echo "$sim" | grep -q "RV32_NVME_FW_TIMEOUT"; then
-  echo "STATUS: PASS ghdl-rv32-nvme-fw (firmware ran on soft-core, marker matches QEMU)"
-  exit 0
+printf "  Running simulation (log: %s) ...\n" "$SIM_LOG"
+SIM_STATUS=0
+(cd "$WORK_DIR" && ghdl -r --std=08 --workdir="$WORK_DIR" \
+  tb_rv32_nvme_fw_smoke --stop-time=18ms) > "$SIM_LOG" 2>&1 || SIM_STATUS=$?
+printf '%s\n' "$SIM_STATUS" > "$SIM_STATUS_FILE"
+if [ "$SIM_STATUS" -ne 0 ]; then
+  echo "STATUS: FAIL ghdl-rv32-nvme-fw simulator-exit=$SIM_STATUS (see $SIM_LOG)"
+  exit "$SIM_STATUS"
 fi
-if echo "$sim" | grep -q "RV32_NVME_FW_FAIL_MARKER"; then
+grep -E "RV32_NVME_FW_(PASS|FAIL_MARKER|STUCK|TIMEOUT)" "$SIM_LOG" | tail -8
+if grep -q "RV32_NVME_FW_PASS" "$SIM_LOG"; then
+  TIMEOUT_SCAN_STATUS=0
+  grep -q "RV32_NVME_FW_TIMEOUT" "$SIM_LOG" || TIMEOUT_SCAN_STATUS=$?
+  if [ "$TIMEOUT_SCAN_STATUS" -eq 1 ]; then
+    echo "STATUS: PASS ghdl-rv32-nvme-fw (firmware ran on soft-core, marker matches QEMU)"
+    exit 0
+  fi
+  if [ "$TIMEOUT_SCAN_STATUS" -ne 0 ]; then
+    echo "STATUS: FAIL ghdl-rv32-nvme-fw (could not scan timeout marker — see $SIM_LOG)"
+    exit 1
+  fi
+fi
+if grep -q "RV32_NVME_FW_FAIL_MARKER" "$SIM_LOG"; then
   echo "STATUS: DIVERGENCE ghdl-rv32-nvme-fw (fw ran but selftest returned nonzero on"
   echo "        the soft-core while QEMU returns 0 — real core computation divergence)"
   exit 2
 fi
-echo "STATUS: FAIL ghdl-rv32-nvme-fw (fw did not reach a marker — see sim log above)"
+echo "STATUS: FAIL ghdl-rv32-nvme-fw (fw did not reach a marker — see $SIM_LOG)"
 exit 1
