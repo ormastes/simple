@@ -1,0 +1,113 @@
+"""
+## Purpose and audience
+Contract and behavior tests for the four phase-build / platform-blocked TODOs
+that previously had zero recorded acceptance receipts (#862, #958, #1223, #1322).
+Each scenario verifies real in-tree contracts or library behavior on this host
+without claiming off-host Windows, Linux x86-64, or Stage-3/4 execution.
+"""
+# @manual_section: todo-acceptance-phase-build-contracts
+# @tag:in-development
+use std.spec.{describe, it, expect, step}
+use std.io_runtime.{file_exists, read_file_text, process_run}
+use std.common.mcdc.model.{
+    mcdc_authored_path_v1,
+    mcdc_semantic_decision_id_v1,
+    mcdc_runtime_decision_id_v1,
+    McdcSyntheticDecisionKeyV1,
+    mcdc_synthetic_runtime_decision_id_v1,
+}
+
+fn read_text_if_present(path: text) -> text:
+    if file_exists(path):
+        read_file_text(path)
+    else:
+        ""
+
+describe "Phase-build blocked TODO contract and behavior tests (#862, #958, #1223, #1322)":
+    it "862: defines Windows Phase 3a/3b/4 --p2-bin and provider DLL qualification contract":
+        # @req TODO-862
+        step("Verify the bootstrap qualification plan and Windows bootstrap scripts exist")
+        val plan_path = "doc/03_plan/compiler/data/node_attributes_release_bootstrap_2026-11-29.md"
+        expect(file_exists(plan_path)).to_equal(true)
+        expect(file_exists("scripts/bootstrap/bootstrap-windows.sh")).to_equal(true)
+        expect(file_exists("scripts/bootstrap/bootstrap-windows-cl-mode.shs")).to_equal(true)
+        val plan = read_text_if_present(plan_path)
+        expect(plan).to_contain("Phase 3a")
+        expect(plan).to_contain("Phase 3b")
+        expect(plan).to_contain("Phase 4")
+        expect(plan).to_contain("--p2-bin")
+        expect(plan).to_contain("provider DLL")
+
+    it "958: Linux Self-Hosted Runtime Smoke workflow references existing CI scripts":
+        # @req TODO-958
+        step("Verify workflow triggers and referenced script paths exist")
+        val wf_path = ".github/workflows/linux-selfhosted-runtime-smoke.yml"
+        expect(file_exists(wf_path)).to_equal(true)
+        val wf = read_text_if_present(wf_path)
+        expect(wf).to_contain("name: Linux Self-Hosted Runtime Smoke")
+        expect(wf).to_contain("release/**")
+        expect(wf).to_contain("workflow_dispatch")
+        val script_paths = [
+            "scripts/ci/provision-cache-writer-runtime.shs",
+            "scripts/ci/report-linux-smoke-stage2.py",
+            "scripts/ci/install-selfhost-linux-llvm.shs",
+        ]
+        for sp in script_paths:
+            expect(wf).to_contain(sp)
+            expect(file_exists(sp)).to_equal(true)
+
+    it "1223: admit-built-stage2-compiler-tests.shs declares contract and fails closed without args":
+        # @req TODO-1223
+        step("Check script options and host library sourcing")
+        val script_path = "scripts/bootstrap/admit-built-stage2-compiler-tests.shs"
+        expect(file_exists(script_path)).to_equal(true)
+        val script = read_text_if_present(script_path)
+        expect(script).to_contain("--source-root=")
+        expect(script).to_contain("--output=")
+        expect(script).to_contain("--platform=")
+        expect(script).to_contain("--backend=")
+        expect(script).to_contain("scripts/lib/host.shs")
+        step("Verify POSIX syntax check passes and missing required arguments exit 64")
+        val (_, _, syntax_rc) = process_run("sh", ["-n", script_path])
+        expect(syntax_rc).to_equal(0)
+        val (_, stderr_out, missing_rc) = process_run("sh", [script_path])
+        expect(missing_rc).to_equal(64)
+        expect(stderr_out).to_contain("--source-root=")
+
+    it "1322: mcdc model normalizes paths and assigns non-colliding positive decision IDs":
+        # @req TODO-1322
+        step("Verify authored path normalization and fallback for empty path")
+        expect(mcdc_authored_path_v1("")).to_equal("source.spl")
+        expect(mcdc_authored_path_v1("src\\lib//common//mcdc/model.spl")).to_equal("src/lib/common/mcdc/model.spl")
+        step("Verify distinct authored paths with the same basename do not collide")
+        val foo_sem = mcdc_semantic_decision_id_v1("foo/main.spl", 42)
+        val bar_sem = mcdc_semantic_decision_id_v1("bar/main.spl", 42)
+        expect(foo_sem).to_equal("12:foo/main.spl:42")
+        expect(bar_sem).to_equal("12:bar/main.spl:42")
+        val foo_id = mcdc_runtime_decision_id_v1("foo/main.spl", 42)
+        val bar_id = mcdc_runtime_decision_id_v1("bar/main.spl", 42)
+        expect(foo_id).to_be_greater_than(0)
+        expect(bar_id).to_be_greater_than(0)
+        expect(foo_id == bar_id).to_equal(false)
+        step("Verify synthetic runtime decision IDs are positive, deterministic, and ordinal-sensitive")
+        val key1 = McdcSyntheticDecisionKeyV1(
+            authored_path: "src\\app//demo.spl",
+            owner_module: "app.demo",
+            ordinal: 1
+        )
+        val key2 = McdcSyntheticDecisionKeyV1(
+            authored_path: "src/app/demo.spl",
+            owner_module: "app.demo",
+            ordinal: 1
+        )
+        val key3 = McdcSyntheticDecisionKeyV1(
+            authored_path: "src/app/demo.spl",
+            owner_module: "app.demo",
+            ordinal: 2
+        )
+        val syn1 = mcdc_synthetic_runtime_decision_id_v1(key1)
+        val syn2 = mcdc_synthetic_runtime_decision_id_v1(key2)
+        val syn3 = mcdc_synthetic_runtime_decision_id_v1(key3)
+        expect(syn1).to_be_greater_than(0)
+        expect(syn1).to_equal(syn2)
+        expect(syn1 == syn3).to_equal(false)
