@@ -694,22 +694,29 @@ Traps:
   (`src/app/ui.web/wm_bridge.spl`), fed by the `/ui` `host_wm_pointer` frame in
   `src/app/ui.web/ui_routes.spl` (payload `x,y,button,kind,width,height,delta_x,delta_y`).
   `handle_host_wm_pointer_loop_step` is the zero-delta wrapper.
-- Chrome dispatch (`shared_wm_dispatch_pointer`) stays button-down only. After
-  it, `deliver_host_wm_content_pointer` sends `move`/`up`/`wheel` and body-click
+- Chrome dispatch (`shared_wm_dispatch_pointer`) stays button-down only (it
+  now returns `ignored` before building chrome). After it,
+  `deliver_host_wm_content_pointer` sends `move`/`up`/`wheel` and body-click
   `down` (command `window_focus`) to the content of the topmost window under
   the pointer, as `UIEvent.MouseEvent` / `UIEvent.ScrollEvent` in
   content-local coords (titlebar excluded). Titlebar, CSD buttons, resize
-  edges and the desktop are never delivered (`content=none` in the marker).
-- `shared_wm_route_content_pointer` (`common/ui/window_scene.spl`) is a plain
-  z-ordered rect scan on purpose: going through the Draw IR hit forest cost
-  ~11 ms per hover event in the interpreter.
+  edges, taskbar, command lane and desktop are never delivered
+  (`content=none`). SimpleWeb/Legacy surfaces are skipped (`content=dom-lane`):
+  the web client DOM already sends their input as `input_event` frames.
+- `wm.js` `_sendHostWmPointer` only emits `down`; hover/up/wheel on this path
+  come from non-DOM producers (Headless surfaces, MCP/host loops).
+- `shared_wm_route_content_pointer` (`common/ui/window_scene.spl`) takes the
+  chrome `content_area` and is a plain z-ordered rect scan on purpose: going
+  through the Draw IR hit forest cost ~11 ms per hover event in the interpreter.
 - `UISession.dispatch_to_surface` delivers to a background surface without a
-  focus change or `surface_focus` access event; hover/wheel use it.
+  focus change or `surface_focus` access event, and re-syncs the access store.
 - Spec: `test/01_unit/app/ui/host_wm_content_event_routing_spec.spl`.
-- Measured (Windows host, lazyjit seed interpreter, 200 events): hover 7.3 ms
-  dropped -> 19-21 ms delivered; ~11 ms of that is `UISession.dispatch`
-  itself (tree diff + access snapshot sync), which is over a 16.7 ms frame for
-  hover. Coalescing hover per frame or cheapening `dispatch` is the next step.
+- Measured (Windows host, lazyjit seed interpreter, 200 events, Headless):
+  hover 6.7-7.0 ms dropped -> 18.1-18.7 ms delivered; body down 46 -> 64 ms.
+  ~11 ms is `UISession.dispatch` itself:
+  `doc/08_tracking/bug/ui_session_dispatch_cost_per_pointer_event_2026-12-21.md`.
 - Still open on this host: no key routing in the host loop (keys only via the
-  web `handle_input` lane); window open/close/move/resize animation exists only
-  in frozen `src/os/compositor/animation_controller.spl`.
+  web `handle_input` lane); `_host_wm_scene_from_session` derives z-order from
+  binding order, so "topmost" does not follow focus; window
+  open/close/move/resize animation exists only in frozen
+  `src/os/compositor/animation_controller.spl`.

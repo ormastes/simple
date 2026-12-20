@@ -7,21 +7,23 @@
 # the window without delivering the click to its content. These examples pin
 # that pointer events now reach the content of the topmost window under the
 # pointer, in content-local coordinates (titlebar excluded), without stealing
-# focus for hover/wheel.
+# focus for hover/wheel. Windows are bound as Headless surfaces: SimpleWeb /
+# Legacy surfaces live in the web client DOM and get content input through
+# input_event frames, so the host loop must not deliver to them a second time.
 use std.spec
 use app.ui.web.wm_bridge.{WmBridge}
 use app.ui.web.taskbar_runtime.{host_taskbar_runtime_reset, host_taskbar_runtime_enable}
 use common.ui.builder.{column, label, build_tree_with_title}
 use common.ui.access_types.{UiAccessEvent}
 use nogc_sync_mut.ui.session.{UISession, new_session}
-use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB}
+use common.ui.window_surface_registry.{UI_SURFACE_KIND_SIMPLE_WEB, UI_SURFACE_KIND_HEADLESS}
 
 fn _tree(title: text):
     build_tree_with_title(column("{title}_root", [label("{title}_label", title)]), title, "glass_dark")
 
 # win1: x=10 y=40 300x200 (opened first, lower z)
 # win2: x=80 y=120 300x200 (opened second, topmost); titlebar is 28px tall.
-fn _session_with_two_windows() -> UISession:
+fn _session_with_two_windows(kind: text, win2_y: text) -> UISession:
     var session = new_session(_tree("main"))
     val one = session.open_surface("surf1", _tree("one"))
     val two = session.open_surface("surf2", _tree("two"))
@@ -30,11 +32,11 @@ fn _session_with_two_windows() -> UISession:
     val _w1 = session.set_surface_widget_prop("surf1", "one_root", "width", "300")
     val _h1 = session.set_surface_widget_prop("surf1", "one_root", "height", "200")
     val _x2 = session.set_surface_widget_prop("surf2", "two_root", "x", "80")
-    val _y2 = session.set_surface_widget_prop("surf2", "two_root", "y", "120")
+    val _y2 = session.set_surface_widget_prop("surf2", "two_root", "y", win2_y)
     val _w2 = session.set_surface_widget_prop("surf2", "two_root", "width", "300")
     val _h2 = session.set_surface_widget_prop("surf2", "two_root", "height", "200")
-    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", UI_SURFACE_KIND_SIMPLE_WEB)
-    session.bind_window_surface_with_kind("win2", "surf2", 43u64, "demo.two", "Window Two", UI_SURFACE_KIND_SIMPLE_WEB)
+    session.bind_window_surface_with_kind("win1", "surf1", 42u64, "demo.one", "Window One", kind)
+    session.bind_window_surface_with_kind("win2", "surf2", 43u64, "demo.two", "Window Two", kind)
     session.set_active_surface("surf1")
     session
 
@@ -45,10 +47,13 @@ fn _content_events(session: UISession, surface_id: text, kind: text) -> [UiAcces
             out.push(event)
     out
 
-fn _fresh_bridge() -> WmBridge:
+fn _bridge_for(kind: text, win2_y: text) -> WmBridge:
     host_taskbar_runtime_reset()
     host_taskbar_runtime_enable("embedded", false)
-    WmBridge.new(_session_with_two_windows())
+    WmBridge.new(_session_with_two_windows(kind, win2_y))
+
+fn _fresh_bridge() -> WmBridge:
+    _bridge_for(UI_SURFACE_KIND_HEADLESS, "120")
 
 describe "host WM content event routing":
     it "routes hover to the topmost window's content without changing focus":
@@ -68,6 +73,7 @@ describe "host WM content event routing":
         expect(moves[0].payload).to_start_with("120")
         expect(_content_events(bridge.session, "surf1", "mouse_move").len()).to_equal(0)
         expect(bridge.session.active_surface()).to_equal("surf1")
+        expect(bridge.session.access_snapshot().active_surface).to_equal("surf1")
 
     it "routes the wheel to the window under the pointer with its deltas":
         val bridge = _fresh_bridge()
@@ -85,6 +91,7 @@ describe "host WM content event routing":
         expect(scrolls[0].payload).to_contain(":0")
         expect(scrolls[0].payload).to_contain("-3")
         expect(bridge.session.active_surface()).to_equal("surf1")
+        expect(bridge.session.access_snapshot().active_surface).to_equal("surf1")
 
     it "focuses on a body click and delivers the click to that window's content":
         val bridge = _fresh_bridge()
@@ -123,3 +130,25 @@ describe "host WM content event routing":
         expect(_content_events(bridge.session, "surf2", "mouse_move").len()).to_equal(0)
         expect(_content_events(bridge.session, "surf1", "scroll").len()).to_equal(0)
         expect(_content_events(bridge.session, "surf2", "scroll").len()).to_equal(0)
+
+    it "keeps the taskbar's pixels even where a window extends under it":
+        # win2 at y=400 reaches y=600; the 800x600 desktop's taskbar is y>=552.
+        val bridge = _bridge_for(UI_SURFACE_KIND_HEADLESS, "400")
+        val result = bridge.handle_host_wm_pointer_event(200, 570, "", "wheel", 800, 600, 0, 1)
+        match result:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("content=none")
+        expect(_content_events(bridge.session, "surf2", "scroll").len()).to_equal(0)
+
+    it "leaves DOM-embedded web surfaces to the input_event lane":
+        val bridge = _bridge_for(UI_SURFACE_KIND_SIMPLE_WEB, "120")
+        val result = bridge.handle_host_wm_pointer_event(200, 250, "left", "down", 800, 600, 0, 0)
+        match result:
+            Err(_):
+                expect(false).to_equal(true)
+            Ok(marker):
+                expect(marker).to_contain("command=window_focus")
+                expect(marker).to_contain("content=dom-lane")
+        expect(_content_events(bridge.session, "surf2", "mouse_down").len()).to_equal(0)
