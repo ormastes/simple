@@ -466,14 +466,20 @@ user?.name ?? "Unknown"               # Combined
 
 ### Arrays
 
-```simple
-val nums = [1, 2, 3]                 # Array<i64>
-val empty: [i64] = []                # Empty array with type
+This interpreter SDoctest shows zero-based indexing.
+
+```sdoctest:tag=example-array-literals
+>>> val nums = [1, 2, 3]                 # Array<i64>
+>>> val empty: [i64] = []                # Empty array with type
+>>> print nums[1]
+2
 ```
 
 ### Dictionaries
 
-```simple
+This illustrative literal shows dictionary syntax with mixed value types.
+
+```text
 val data = {"key": "value", "count": 42}
 ```
 

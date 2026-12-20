@@ -279,6 +279,21 @@ clang -pthread driver-load-check.o -o driver-load-check.exe
 The full authenticated Windows C provider fixture still failed to link against
 its runtime dependencies. Provider acceptance and CUDA throughput remain open.
 
+### Linux ARM64 NVIDIA GB10 Vulkan evidence
+
+The Wave D1 run used an NVIDIA GB10 on Linux ARM64, Vulkan 1.4.312 and NVIDIA driver 580.173.02.
+At source `f8399692f43b7a53a9e9dddefcd3b8fb5c85f9c8`, the C Vulkan provider probe selected the physical GB10,
+passed synchronous and asynchronous compute, and checked strided and region readback. The recorded provider
+SHA-256 is `d7b1f2aa7a2c585c5d56537122f146b7900bef51035e6fdf1bee7c2b01e8319e`. The exact C compiler version
+and a downloadable copy of the scratch provider and raw traces remain unavailable.
+[Wave D1 commands and recorded outputs](../../08_tracking/evidence/wave_d1_gpu_vulkan_gb10_2026-12-21.md)
+
+The Wave D1 Simple specs used the Rust seed in interpreter mode. The parity suite compares CPU and software
+output, and its Vulkan scenario constructs a backend. The drawing and batching totals lack branch-level
+device receipts. Release qualification of rendered Vulkan parity still needs the admitted compiler and a
+physical Linux Vulkan device. The existing gate takes an absolute compiled worker, an absolute Skia provider,
+and a fresh output directory. [Vulkan 2D qualification gate](../../../scripts/check/check-vulkan-2d-qualification.shs)
+
 ## Order and completion
 
 | Wave | Owners and exit evidence |
