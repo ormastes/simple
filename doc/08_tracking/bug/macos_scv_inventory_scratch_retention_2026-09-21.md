@@ -1,6 +1,6 @@
 # macOS SCV cold inventory scratch retention
 
-Status: OPEN — source correction implemented; native correctness, memory, and
+Status: VERIFICATION_PENDING (2026-12-20 mac-vp-sync: source fixes + PR #18688/#18730/#18757 merged; awaiting macOS aarch64 Stage-3 `jobs=8` `< 1,000,000,000` B RSS qualification in Wave 2) — source correction implemented; native correctness, memory, and
 performance qualification remain blocked. Scope: `aarch64-apple-darwin` only.
 Related: compiler TODO 319 and `stage3_macos_compile_peak_rss_2026-09-21.md`.
 

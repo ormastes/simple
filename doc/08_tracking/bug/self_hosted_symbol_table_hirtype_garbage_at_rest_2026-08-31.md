@@ -1,7 +1,7 @@
 # Self-hosted Stage-2 reads a garbage `HirType` from the symbol table — three reader fixes were all treating a symptom
 
 - **Filed:** 2026-08-31
-- **Status:** blocked — root cause localised, blocked on macOS-aarch64 Stage-2 bootstrap (2026-12-08 ARM64 audit)
+- **Status:** VERIFICATION_PENDING (2026-12-20 mac-vp-sync: producer fix `2c89727c11c` + PR #18688/#18757 merged; awaiting macOS aarch64 Stage-2 `SIMPLE_MIR_TAG_PROBE=1` + Stage-3 `ZeroKind=0` receipt in Wave 2; previously: blocked — root cause localised, blocked on macOS-aarch64 Stage-2 bootstrap)
 - **Blocks:** Stage-2 admission (`bootstrap_stage2_positional_stage3_route`), therefore Stages 3/4/5
 - **Platform:** aarch64-apple-darwin. NOT shown to be macOS-specific.
 

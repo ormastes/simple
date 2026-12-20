@@ -36,14 +36,14 @@ use std.nogc_sync_mut.io.file_ops.{
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1,
-    compiler_inventory_file_event_cached_cost_v1}
+    compiler_inventory_file_event_candidate_cost_v1}
 use app.compiler_entrypoint.inventory_root_cache.{
-    CompilerInventoryRootCacheSessionV1,
     compiler_inventory_root_cache_record_scan_v1,
-    compiler_inventory_root_cache_session_open_v1,
-    compiler_inventory_root_cache_session_bucket_v1,
-    compiler_inventory_root_cache_session_put_v1,
-    compiler_inventory_root_cache_session_flush_v1,
+    compiler_inventory_root_cache_active_begin_v1,
+    compiler_inventory_root_cache_active_abort_v1,
+    compiler_inventory_root_cache_active_lookup_v1,
+    compiler_inventory_root_cache_active_put_v1,
+    compiler_inventory_root_cache_active_flush_and_clear_v1,
     compiler_inventory_subscope_valid_v1,
     compiler_inventory_subscope_selected_v1,
     compiler_inventory_subscopes_simplify_v1,
@@ -364,26 +364,25 @@ fn _compiler_inventory_event_for_path_cost_v1(
         return Err("file-event-failed:" + normalized)
     Ok(Some(event!))
 
-fn _compiler_inventory_event_for_path_cached_cost_v1(
+fn _compiler_inventory_event_for_path_active_cost_v1(
     root: text, operation: text, path: text, cost: ScvCompileCostV1?,
-    mut root_session: CompilerInventoryRootCacheSessionV1,
-    checkpoint: Dict<text, CompileSourceEventV1>? = None
-) -> Result<(CompilerInventoryRootCacheSessionV1, CompileSourceEventV1?), text>:
+    checkpoint_candidate: CompileSourceEventV1? = None
+) -> Result<CompileSourceEventV1?, text>:
     if path.starts_with("\""):
         return Err("quoted-path:" + path)
     val normalized = if path.contains("\\"): path.replace("\\", "/") else: path
     if normalized == "" or normalized.starts_with("build/scv/") or
             normalized.starts_with(".simple/scv/"):
-        return Ok((root_session, None))
+        return Ok(None)
     if not compile_source_inventory_path_valid_v1(normalized):
-        return Ok((root_session, None))
+        return Ok(None)
     if compiler_inventory_family_v1(normalized) == "":
         return Err("family-invalid:" + normalized)
     if operation == "delete":
         val started = scv_cost_now_v1(cost)
         val deleted = compile_source_inventory_git_event_cost_v1("delete", normalized, "", cost)
         if cost.is_some(): cost!.record_event(scv_cost_elapsed_v1(cost, started))
-        return Ok((root_session, Some(deleted)))
+        return Ok(Some(deleted))
     val absolute = root + "/" + normalized
     val exists_started = scv_cost_now_v1(cost)
     val exists = file_exists(absolute)
@@ -392,18 +391,16 @@ fn _compiler_inventory_event_for_path_cached_cost_v1(
         val started = scv_cost_now_v1(cost)
         val deleted = compile_source_inventory_git_event_cost_v1("delete", normalized, "", cost)
         if cost.is_some(): cost!.record_event(scv_cost_elapsed_v1(cost, started))
-        return Ok((root_session, Some(deleted)))
-    val (next_session, bucket_name, bucket_map) = compiler_inventory_root_cache_session_bucket_v1(
-        root_session, normalized)
-    root_session = next_session
-    val (event, hit) = compiler_inventory_file_event_cached_cost_v1(
-        operation, normalized, absolute, cost, bucket_map, checkpoint)
+        return Ok(Some(deleted))
+    val (bucket_name, root_candidate) = compiler_inventory_root_cache_active_lookup_v1(normalized)
+    val (event, hit) = compiler_inventory_file_event_candidate_cost_v1(
+        operation, normalized, absolute, cost, root_candidate, checkpoint_candidate)
     if event.is_none():
         return Err("file-event-failed:" + normalized)
     val ev = event!
     compiler_inventory_root_cache_record_scan_v1(hit)
-    root_session = compiler_inventory_root_cache_session_put_v1(root_session, bucket_name, ev)
-    Ok((root_session, Some(ev)))
+    compiler_inventory_root_cache_active_put_v1(bucket_name, ev)
+    Ok(Some(ev))
 
 fn compiler_inventory_event_push_cost_v1(
     mut events: [CompileSourceEventV1], root: text, operation: text, path: text,
@@ -641,14 +638,18 @@ fn _compiler_inventory_git_events_traced_cost_v1(
         # persistent per-root cold digest cache (bug native_build_cold_init_admission_wall_386s):
         # reuse byte-identical rows across killed runs, partial->wide scope
         # expansions, and explicit cold re-inits without weakening content checks.
+        # Hoist known_rows as a plain Dict (never Option-wrapped or passed to a
+        # callee) and keep root-cache buckets in flat module-level state so the
+        # seed copy planner emits zero rt_dict_copy calls per file during scan.
         val checkpoint_producer = if checkpoint_root != "": cold_checkpoint_producer_v1() else: ""
-        val checkpoint: Dict<text, CompileSourceEventV1>? = if checkpoint_producer != "":
-            Some(cold_checkpoint_read_v1(checkpoint_root, checkpoint_producer))
+        val checkpoint_enabled = checkpoint_producer != ""
+        val known_rows: Dict<text, CompileSourceEventV1> = if checkpoint_enabled:
+            cold_checkpoint_read_v1(checkpoint_root, checkpoint_producer)
         else:
-            None
-        var root_session = compiler_inventory_root_cache_session_open_v1(checkpoint_root)
-        if log_listed_progress and checkpoint.is_some():
-            stderr_write("[scv] cold-init checkpoint rows={checkpoint!.len()}\n")
+            {}
+        compiler_inventory_root_cache_active_begin_v1(checkpoint_root)
+        if log_listed_progress and checkpoint_enabled:
+            stderr_write("[scv] cold-init checkpoint rows={known_rows.len()}\n")
         var pending: [CompileSourceEventV1] = []
         var listed_idx = 0
         for line in listed_lines:
@@ -659,6 +660,7 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 continue
             val row_refusal = compiler_inventory_listed_row_refusal_v1(line)
             if row_refusal != "":
+                compiler_inventory_root_cache_active_abort_v1()
                 return Err(row_refusal)
             val tag = line.substring(0, 1)
             val path = line.substring(2)
@@ -670,12 +672,19 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                 continue
             if tag == "?":
                 untracked_paths.push(path)
-            match _compiler_inventory_event_for_path_cached_cost_v1(
-                    root, "create", path, cost, root_session, checkpoint):
-                case Err(why): return Err(why)
-                case Ok(pair):
-                    root_session = pair.0
-                    val item = pair.1
+            val norm_key = if path.contains("\\"): path.replace("\\", "/") else: path
+            var ckpt_prior: CompileSourceEventV1? = None
+            if checkpoint_enabled and known_rows.has(norm_key):
+                # Typed local: the seed cannot infer the row type of
+                # `Option<Dict>[k].field` (struct 'ANY').
+                val row: CompileSourceEventV1 = known_rows[norm_key]
+                ckpt_prior = Some(row)
+            match _compiler_inventory_event_for_path_active_cost_v1(
+                    root, "create", path, cost, ckpt_prior):
+                case Err(why):
+                    compiler_inventory_root_cache_active_abort_v1()
+                    return Err(why)
+                case Ok(item):
                     # Not `Ok(Some(ev))` / `Ok(None)` arms: under the JIT'd
                     # coordinator the nested-Option patterns matched neither
                     # for a skipped non-source path (examples/.../README.md)
@@ -683,23 +692,19 @@ fn _compiler_inventory_git_events_traced_cost_v1(
                     if item.is_some():
                         val ev = item!
                         events.push(ev)
-                        if checkpoint.is_some():
-                            # Typed locals: the seed cannot infer the row type of
-                            # `checkpoint![k].field` (struct 'ANY'), which failed the
-                            # Stage 2 build (seed_unwrapped_optional_dict_index_field_type_any_2026-12-16).
-                            val known_rows: Dict<text, CompileSourceEventV1> = checkpoint!
+                        if checkpoint_enabled:
                             var known = false
-                            if known_rows.has(ev.source_identity):
-                                val prior: CompileSourceEventV1 = known_rows[ev.source_identity]
+                            if ckpt_prior.is_some():
+                                val prior: CompileSourceEventV1 = ckpt_prior!
                                 known = prior.content_digest == ev.content_digest
                             if not known:
                                 pending.push(ev)
                                 if pending.len() >= COLD_CHECKPOINT_CHUNK_ROWS_V1:
                                     val _ok = cold_checkpoint_write_chunk_v1(checkpoint_root, checkpoint_producer, pending)
                                     pending = []
-        if checkpoint.is_some() and pending.len() > 0:
+        if checkpoint_enabled and pending.len() > 0:
             val _ok = cold_checkpoint_write_chunk_v1(checkpoint_root, checkpoint_producer, pending)
-        compiler_inventory_root_cache_session_flush_v1(root_session)
+        compiler_inventory_root_cache_active_flush_and_clear_v1()
         if log_listed_progress:
             stderr_write("[scv] cold-init scan done events={events.len()}\n")
         val digests = compiler_inventory_untracked_digests_v1(
