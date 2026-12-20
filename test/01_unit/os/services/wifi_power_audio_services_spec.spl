@@ -1,0 +1,81 @@
+use std.spec.{describe, it, expect}
+use os.services.wireless.wifi_manager.{WifiManager, WifiChipsetInfo, WifiNetwork, WifiRadioState}
+use os.services.power.power_service.{PowerService, BatteryReading, ThermalReading}
+use os.services.audio.audio_mixer_service.{AudioMixerService, AudioOutputDevice, CaptureKind}
+
+describe "WifiManager (D03)":
+    it "reports honest Unsupported when no physical chipset is attached":
+        var wifi = WifiManager.new_absent()
+        val scan_res = wifi.scan()
+        expect(scan_res.is_err()).to_equal(true)
+        expect(wifi.last_error).to_equal("Unsupported(no-physical-wifi-chipset)")
+
+    it "handles scan, wrong credentials, AP loss, and wake reconnect on a fixture chipset":
+        var wifi = WifiManager.new_with_chipset(WifiChipsetInfo(
+            driver_name: "fixture_wifi",
+            device_id: "sim:0",
+            backend_kind: "replay",
+            supported: true,
+            unsupported_reason: ""
+        ))
+        wifi.inject_scan_results([WifiNetwork(ssid: "LabNet", bssid: "aa:bb:cc:00:00:01", signal_dbm: -48, security: "WPA2", frequency_mhz: 5180)])
+        expect(wifi.scan().unwrap().len()).to_equal(1)
+
+        expect(wifi.connect("LabNet", "cred-1", false, "10.0.0.5", "10.0.0.1", "1.1.1.1").is_err()).to_equal(true)
+        expect(wifi.state).to_equal(WifiRadioState.AuthFailed)
+
+        val ok_conn = wifi.connect("LabNet", "cred-1", true, "10.0.0.5", "10.0.0.1", "1.1.1.1").unwrap()
+        expect(ok_conn.ipv4_addr).to_equal("10.0.0.5")
+        expect(wifi.on_ap_lost()).to_equal(true)
+        expect(wifi.state).to_equal(WifiRadioState.ApLost)
+
+        val wake_conn = wifi.on_wake_reconnect(true, true, "10.0.0.6", "10.0.0.1", "1.1.1.1").unwrap()
+        expect(wake_conn.ipv4_addr).to_equal("10.0.0.6")
+        expect(wake_conn.reconnect_count).to_equal(1)
+
+describe "PowerService (D13)":
+    it "distinguishes missing battery from zero, runs 50 suspend cycles, and blocks unverified hibernate":
+        var pwr = PowerService.new()
+        expect(pwr.battery_percent_if_valid() == nil).to_equal(true)
+        pwr.update_battery(BatteryReading(present: true, percent: 0, charging: false, mv: 3500, temp_deci_c: 290, valid: true))
+        expect(pwr.battery_percent_if_valid().unwrap()).to_equal(0)
+
+        pwr.update_thermal(ThermalReading(zone: "cpu", temp_deci_c: 980, critical_deci_c: 950, valid: true))
+        expect(pwr.is_thermal_critical()).to_equal(true)
+
+        expect(pwr.request_hibernate().is_err()).to_equal(true)
+
+        pwr.register_device_grant("nvme0", 1u64)
+        pwr.register_device_grant("nic0", 1u64)
+        var i = 0
+        while i < 50:
+            val rec = pwr.run_suspend_resume_cycle()
+            expect(rec.succeeded).to_equal(true)
+            expect(rec.stale_grants_remaining).to_equal(0)
+            i = i + 1
+        expect(pwr.cycle_count).to_equal(50u64)
+
+describe "AudioMixerService & Capture Consent (D13, D14)":
+    it "switches active streams across outputs under load and enforces capture consent and revocation":
+        var mixer = AudioMixerService.new()
+        mixer.add_output(AudioOutputDevice(id: "spkr", name: "Speakers", kind: "hda", sample_rate_hz: 48000u32, connected: true))
+        mixer.add_output(AudioOutputDevice(id: "bt-hd", name: "Headset", kind: "bt", sample_rate_hz: 48000u32, connected: true))
+
+        val st = mixer.open_stream("music", "f32le", 1024u32)
+        expect(st.active_output_id).to_equal("spkr")
+        expect(mixer.set_default_output("bt-hd").is_ok()).to_equal(true)
+        val mixed = mixer.mix_period(st.stream_id, 50000u64, true).unwrap()
+        expect(mixed.active_output_id).to_equal("bt-hd")
+        expect(mixed.underrun_count).to_equal(1u64)
+
+        expect(mixer.remove_output("bt-hd")).to_equal("spkr")
+        expect(mixer.mix_period(st.stream_id, 60000u64, false).unwrap().active_output_id).to_equal("spkr")
+
+        expect(mixer.request_capture(CaptureKind.Camera, "call", "DP-1", false).is_err()).to_equal(true)
+        val cap = mixer.request_capture(CaptureKind.Screen, "call", "DP-2", true).unwrap()
+        expect(mixer.visible_capture_indicators().len()).to_equal(1)
+        expect(mixer.emit_capture_frame(cap.session_id).unwrap()).to_equal(1u64)
+
+        expect(mixer.revoke_captures_for_target("DP-2")).to_equal(1)
+        expect(mixer.visible_capture_indicators().len()).to_equal(0)
+        expect(mixer.emit_capture_frame(cap.session_id).is_err()).to_equal(true)
