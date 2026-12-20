@@ -42,6 +42,10 @@ on:
         description: "Publish the reached phases as the next RC"
         type: boolean
         default: true
+      retain_handoff:
+        description: "Retain a private Linux x86_64 Phase 3+ bundle (requires fresh=true and publish=false)"
+        type: boolean
+        default: false
       rc_tag:
         description: "Optional exact next numbered RC tag (must equal the next available tag)"
         type: string
@@ -112,9 +116,89 @@ jobs:
     uses: ./.github/workflows/phase-ladder-rung.yml
     with: { rung: 4, lanes: darwin-x86_64, build_jobs: "${{ fromJSON(format('{0}', github.event_name == 'workflow_dispatch' && inputs.build_jobs || 0)) }}", fresh: "${{ inputs.fresh == true }}", commit: "${{ inputs.commit || '' }}", windows_crash_capture: "${{ inputs.windows_crash_capture == true }}" }
 
+  handoff:
+    name: Retain private Linux x86_64 producer handoff
+    needs: [rung4, slow-rung4]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.retain_handoff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check private handoff inputs
+        env:
+          DISPATCH_LANES: ${{ inputs.lanes }}
+          DISPATCH_FRESH: ${{ inputs.fresh }}
+          DISPATCH_PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [ "$DISPATCH_LANES" != linux-x86_64 ] || [ "$DISPATCH_FRESH" != true ] ||
+             [ "$DISPATCH_PUBLISH" != false ] || [ "$GITHUB_RUN_ATTEMPT" != 1 ]; then
+            echo "Private handoff requires a new dispatch with lanes=linux-x86_64, fresh=true and publish=false" >&2
+            exit 2
+          fi
+      - name: Checkout trusted workflow scripts
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Checkout producer assets
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          path: producer
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: ladder-linux-x86_64-r*
+          path: build/ladder/in
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bootstrap-ladder-receipts-linux-x86_64-r*
+          path: build/ladder/receipts
+      - name: Package and qualify private handoff
+        run: |
+          set -eu
+          [ "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA" ] &&
+            [ "$(git -C workflow rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA" ] || {
+            echo "Packaging script checkout does not match the workflow revision" >&2
+            exit 1
+          }
+          dir=
+          for phase in 4 3; do
+            for rung in 4 3 2 1; do
+              candidate="build/ladder/in/ladder-linux-x86_64-r$rung/linux-x86_64-p$phase"
+              if [ -e "$candidate" ] || [ -L "$candidate" ]; then dir=$candidate; break 2; fi
+            done
+          done
+          if [ -z "$dir" ] || [ -L "$dir" ] || [ -L "$dir/PHASE" ] || [ -L "$dir/simple" ] ||
+             [ ! -s "$dir/simple" ] || [ "$(cat "$dir/PHASE")" != "$phase" ]; then
+            echo "Missing or invalid Linux x86_64 Phase 3+ handoff" >&2
+            exit 1
+          fi
+          version="0.0.0-actions.$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+          package="simple-bootstrap-$version-linux-x86_64.spk"
+          (
+            cd producer
+            sh "$GITHUB_WORKSPACE/workflow/scripts/release/package-phase1-spk.shs" \
+              "$version" linux-x86_64 "$GITHUB_WORKSPACE/$dir/simple" "$phase" "$GITHUB_WORKSPACE/$dir/essentials"
+          )
+          mkdir -p build/ladder/private-handoff
+          mv "producer/$package" "producer/$package.sha256" build/ladder/private-handoff/
+          sh workflow/scripts/release/phase-ladder-release-manifest.shs --actions-handoff \
+            "$(git -C producer rev-parse HEAD)" linux-x86_64 build/ladder/in build/ladder/receipts \
+            build/ladder/private-handoff build/ladder/package-failures.txt \
+            build/ladder/private-handoff/phase-ladder-handoff.sdn
+      - uses: actions/upload-artifact@v6
+        with:
+          name: phase-ladder-handoff-linux-x86_64-${{ github.run_id }}-${{ github.run_number }}-attempt-${{ github.run_attempt }}
+          path: build/ladder/private-handoff
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+
   publish:
     needs: [rung4, slow-rung4]
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.publish)
+    if: always() && (github.event_name != 'workflow_dispatch' || (inputs.publish && !inputs.retain_handoff))
     concurrency:
       group: numbered-prerelease-publish-${{ github.repository }}
       cancel-in-progress: false

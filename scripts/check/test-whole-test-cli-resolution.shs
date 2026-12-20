@@ -51,6 +51,9 @@ echo '# new build' >> "$out/simple"
 EOF
 cat > "$pkg/bin/simple-runtime" <<'EOF'
 #!/bin/sh
+if [ "${VERIFY_NO_AUTH_ENV:-}" = 1 ]; then
+    [ -z "${GH_TOKEN+x}${GITHUB_TOKEN+x}" ] || exit 3
+fi
 echo "$*" >> "$RUNNER_TEMP/invocations"
 case "$*" in
     --version) echo "Simple v1.0.0" ;;
@@ -151,3 +154,84 @@ grep -Fxq "producer_source_commit=$RC_SHA" output
 tar -xzf p3/runtime.tar.gz -C p3
 grep -Fq '# new build' p3/bin/simple
 echo "PASS: RC manifest, artifact integrity, phase floor and compiler source attribution"
+
+# The transport helper is tested separately. This fixture tests only the
+# resolver's handoff manifest, opt-in boundary and common build path.
+run=123456
+run_number=29
+attempt=1
+workflow_sha=cccccccccccccccccccccccccccccccccccccccc
+artifact_sha=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+action_version="0.0.0-actions.$run.$attempt"
+action_package="simple-bootstrap-$action_version-linux-x86_64"
+mkdir handoff
+cp -R "$pkg" "$action_package"
+tar -czf "handoff/$action_package.spk" "$action_package"
+action_hash=$(host_sha256_file "handoff/$action_package.spk")
+printf '%s  %s.spk\n' "$action_hash" "$action_package" > "handoff/$action_package.spk.sha256"
+cat > handoff/phase-ladder-handoff.sdn <<EOF
+schema: simple-phase-ladder-actions-handoff-v1
+channel: actions
+repository: $GITHUB_REPOSITORY
+run_id: $run
+run_number: $run_number
+run_attempt: $attempt
+workflow_revision: $workflow_sha
+target: x86_64-unknown-linux-gnu
+version: $action_version
+source_revision: $RC_SHA
+handoff_status: ready
+platforms:
+  - platform: linux-x86_64
+    selection: selected
+    status: qualified
+    source_revision: $RC_SHA
+    highest_phase: 3
+    handoff_rung: 4
+    package: $action_package.spk
+    sha256: $action_hash
+EOF
+printf 'run_number=%s\nartifact_sha256=%s\n' "$run_number" "$artifact_sha" > authority.txt
+cat > bin/python3 <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in */fetch-whole-test-actions-handoff.py) ;; *) exit 1 ;; esac
+[ "$2" = --repository ] && [ "$3" = "$GITHUB_REPOSITORY" ] &&
+    [ "$4" = --run ] && [ "$5" = "$ACTIONS_PRODUCER_RUN" ] &&
+    [ "$6" = --attempt ] && [ "$7" = "$ACTIONS_PRODUCER_ATTEMPT" ] &&
+    [ "$8" = --workflow-sha ] && [ "$9" = "$ACTIONS_PRODUCER_WORKFLOW_SHA" ] &&
+    [ "${10}" = --output ] && [ "$#" -eq 11 ] || exit 1
+printf 'fetch\n' >> transport-called
+[ -n "$GH_TOKEN" ]
+mkdir "${11}"
+cp handoff/* "${11}/"
+cat authority.txt
+EOF
+chmod +x bin/python3
+export ACTIONS_PRODUCER_RUN="$run"
+export GITHUB_EVENT_NAME=workflow_dispatch
+reject incomplete-actions 'requires a run and attempt'
+test ! -e transport-called
+export ACTIONS_PRODUCER_ATTEMPT="$attempt" ACTIONS_PRODUCER_WORKFLOW_SHA="$workflow_sha"
+export ACTIONS_PRODUCER_SOURCE_SHA="$RC_SHA"
+ACTIONS_PRODUCER_ATTEMPT=2 reject retry-actions 'requires the first ladder attempt'
+test ! -e transport-called
+GITHUB_EVENT_NAME=push reject push-actions 'requires workflow_dispatch'
+test ! -e transport-called
+export GH_TOKEN=token-fixture GITHUB_TOKEN=token-fixture VERIFY_NO_AUTH_ENV=1
+ACTIONS_PRODUCER_SOURCE_SHA="$GITHUB_SHA" reject wrong-actions-source 'manifest does not qualify'
+cp authority.txt original-authority
+printf 'run_number=%s\n' "$run_number" >> authority.txt
+reject duplicate-actions-identity 'Invalid Actions handoff transport identity'
+mv original-authority authority.txt
+COMPILER_PHASE_FLOOR=4 reject actions-below-floor 'manifest does not qualify'
+: > output
+sh "$resolver" actions-ok
+grep -Fxq "compiler_source_commit=$GITHUB_SHA" output
+grep -Fxq "producer_source_commit=$RC_SHA" output
+grep -Fxq "producer_source=actions:$GITHUB_REPOSITORY:$run:$attempt:$artifact_sha" output
+cmp handoff/phase-ladder-handoff.sdn actions-ok/phase-ladder-handoff.sdn
+cmp authority.txt actions-ok/actions-transport.txt
+tar -xzf actions-ok/runtime.tar.gz -C actions-ok
+grep -Fq '# new build' actions-ok/bin/simple
+echo "PASS: Actions manifest, opt-in, producer attribution and exact-candidate rebuild"
