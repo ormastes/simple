@@ -1,0 +1,291 @@
+# Release 1.0 language reference and acceptance completion
+
+Baseline reviewed on 2026-12-20 from `release/1.0.0` at
+`99e7b732f6bde98b6508dd1b02065fd1b1fd89c5`. Scope includes the
+[quick reference](../../07_guide/quick_reference/syntax_quick_reference.md),
+[language syntax guide](../../07_guide/language/syntax.md),
+[type system guide](../../07_guide/language/type_system.md),
+[specification index](../../06_spec/README.md), and the claims in the draft
+*I Built Simple, an Extremely Typed Language for LLMs*.
+
+## Findings and priorities
+
+| Priority | Finding | Change or completion condition |
+| --- | --- | --- |
+| P0 | Whole Markdown and source-comment lanes could report `pass` after an exit-zero run with no examples. | Require a single consistent lane summary with positive passing coverage. Pin the child to the executable that owns the receipt. Mutation fixtures exercise zero, missing, duplicate, skipped-only, accepted failures, errors, and inconsistent totals. |
+| P0 | Structural trace CI used PR range variables. The merge-queue route exercised only the gate self-test. A target renamed or deleted could leave references in untouched files. | Check the combined candidate against its supplied base. Resolve paths from that snapshot and add a synthetic two-PR merge that fails until its dangling reference is repaired. |
+| P0 | The specification landing page displayed one generated Math DSL feature and called missing files residual. | Keep stable navigation in `README.md`. Mark generated `INDEX.md` as invocation-scoped documentation, and propagate index write failure to the command exit. |
+| P1 | The guide called `:=` a `val` synonym even though the quick reference has no token-level acceptance. The quick reference included runnable-looking ownership and import fragments with no result oracle. | Use `val` in public guidance, retain `:=` as pending, and distinguish runnable transcripts from syntax excerpts. Add output checks for bindings, function return, interpolation, ranges, pipes, and named and positional construction. |
+| P1 | The draft calls `configure_queue(7_qid, 64_qdepth)` and says the compiler rejects a swapped call. The historical Linux rc.77 Phase 1 rejects the suffix spelling early. The same interpreter accepts the swapped constructor call far enough to reach its body. | Publish an explicit constructor example with a behavior check. Qualify registered suffixes and rejection of swapped arguments through the current `check` and AOT paths before extending the claim. |
+| P1 | The draft accurately describes several partial implementations, but the evidence has different scopes and dates. | Attach the exact artifact and target for each execution claim. Use the evidence table below to decide which claims can be strengthened. |
+
+## 1. Executable Markdown and compiler support
+
+1. **Inventory the public surface.** Use the grammar registry and the curated spec index to inventory syntax from variables through traits, ownership, macros and AOP. Record the guide heading, owning source, supported modes, Markdown example, SSpec scenario, and prerequisite support profile. Prioritize missing nominal type, optional access, container, checked literal, alias, method and resource examples. Keep unfinished or project-dependent fragments in `text` fences with a link to the controlling design or example.
+2. **Exercise the real behavior.** Use prompted `sdoctest` fences for output or a complete `simple` fence with assertions for side effects. Keep each public example copyable. Cover a correct program and the wrong behavior for every critical claim. An interpreter transcript covers the shown interpreter behavior. Compiler rejections belong in a `check` or native SSpec that checks the diagnostic and source span. A timeout, parse failure in setup, or missing executable cannot satisfy a semantic rejection.
+3. **Qualify the queue pilot.** Put a public queue operation and its nominal types at the actual API boundary. Test distinct IDs and depths with matching payloads, types nested in an exported record, invalid range, queue empty, visible completion, and past-end access. Compile the swapped arguments independently with the intended diagnostic at the call site and verify that no body-entry marker is written. Add same-suffix across independent modules, explicit import/re-export, raw integer rejection, and generic container/callback cases. Reuse the scoped unit registry and semantic type identity, including under incremental compilation. Test public API lint at every reachable leaf of the exported graph with the existing ABI exemption and ratchet policy.
+4. **Establish compact syntax parity.** Reuse `test/01_unit/language/placeholder_lambda_fn_param_value_spec.spl` and the tracked callback issue. Compare `_1 + 1`, an explicit lambda, and a named function through the same user-defined callback. Exercise typed and dynamic call paths separately, including arity and interpolation. Similarly test `.?`, `?.`, `??`, text indexing, lazy import first-use behavior, and trait dispatch against the intended interpreter, LLVM, and Cranelift paths. Keep `:=` pending until its actual token passes parse, diagnostics, and execution tests. For ownership, run the exact positive and moved-use fixtures in `test/02_integration/compiler/ownership/hir_ownership_preflight_spec.spl` and retain ambiguity as an explicit diagnostic.
+5. **Remove measured overhead.** Profile candidates before changing defaults. On Markdown runs measure files discovered and read, fences extracted/executed, repeated imports and preamble bytes, subprocess count, wall time, and peak RSS. The runner currently extracts runnable documents during discovery and extracts them again when executing or listing. Compare streaming one extraction per file against caching parsed files and report the memory trade-off. Preserve the existing per-example isolation, reusable definitions, and source locations. For hot loops, measure placeholder/explicit/named callback equivalence and allocations before sharing their lowering. Keep the established LLVM and Cranelift routes unless the new route passes parity and improves the target metric.
+
+The `config/sdoctest.sdn` defaults exclude `doc/06_spec/**`. Run authored guide examples explicitly. Regenerate generated manuals from the owning SSpec with `--no-index` for incremental work, and check generated links and scenario IDs against source. Run the full index generation separately and record its discovery scope.
+
+```sh
+SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs
+SIMPLE_BIN="$candidate" sh scripts/check/check-typed-queue.shs --api
+SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db
+SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/syntax.md --mode=interpreter --no-db
+SIMPLE_BINARY="$candidate" SIMPLE_TEST_BINARY="$candidate" "$candidate" test --sdoctest doc/07_guide/language/type_system.md --mode=interpreter --no-db
+```
+
+For a native example use an explicit `--native-backend=llvm` or `--native-backend=cranelift` on the supported example set, with `SIMPLE_NO_STUB_FALLBACK=1`. Record the backend, toolchain, and child completion receipt. For expected compile failure invoke the checker separately. The current whole-lane `--mode=native` label alone does not identify an AOT Markdown child.
+
+## 2. Traceability acceptance and lint/CI rollout
+
+Extend the existing [Caret traceability acceptance plan](../sys_test/caret_traceability_enforce_and_view.md) and [extreme typing design](../../05_design/extreme_typing_traceability.md). Start with one real queue requirement and its public symbol. Reuse allocated IDs and stable anchors in both directions. The path is requirement → acceptance criterion → public or internal API → scenario → observed evidence. A configured proof obligation additionally links to its formal evidence and the concrete covered writers. Research/design ancestry stays separately queryable. The denominator is applicable acceptance criteria per subject, profile, and backend. A file, URL, generated manual, or linked but unexecuted scenario contributes zero passing credit.
+
+| Acceptance | Run and mutation |
+| --- | --- |
+| J01/J02, allocation | Run two independent `spipe artifact ensure` clients with the same request key, then another with a conflicting path. Assert one owner across retries and a deterministic diagnostic for the conflict. Re-read the ledger after interruption and restart. |
+| J03, candidate topology | Replay the combined merge fixture now added to the structural gate. Execute the hosted `pull_request` and `merge_group` routes and the SCV typed gate on the same Git fixture, including a rename and an untouched consumer. Check the named reference and source location, then repair the reference and require green. |
+| J04, generated manuals | Generate a manual from a source scenario. Resolve the heading, acceptance ID, source path and evidence attachment in both directions. Delete a scenario or edit a spec while retaining old evidence and require invalidation. |
+| J05–J08, coverage | Change one backend's obligations, run with instrumentation disabled, reuse one canonical module across two features, and vary a VHDL state × command table. Check Caret's TUI/GUI and CLI/MCP projections against the same typed snapshot. Keep behavior verdicts and instrumentation coverage independent. |
+| J09, formal writer | Compile the guarded queue read and a reset writer that bypasses the invariant. Require the formal trace gate to identify the mutated writer even if the happy path passes. Bind the model and every covered writer to the exact admitted source. |
+| J10/J11, lifecycle | Deliver a stale evidence run after switching agents or revisions and reopen a fixed bug through a real counterexample. Check isolation of selections and artifact history, and preserve the bug's prior fix revision. |
+| J12, index integrity | Corrupt or remove an index, interrupt publication, and create a new commit with stale evidence. Check partial/stale UI states and CI exit `2` whenever mandatory inputs are missing. Compare normalized node/edge sets for incremental and full rebuilds. |
+| J13, fast path | Measure cold, warm unrelated, warm related, and queue-merge cases on the real compiler and SCV paths. Warm unrelated builds should introduce zero trace subprocesses and zero Markdown reads. Report SCV capture separately from compilation and linking. |
+
+1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
+2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
+3. **Release-level execution.** Keep the four existing whole-test lanes on release pushes or dispatch. Produce a full CLI from an admitted Phase 3+ compiler, and use the same admitted full CLI and runtime capsule for the dedicated smoke and its workers. Record checkout commit, compiler source commit, producer phase, host/ABI, artifact identity, test selection, counts, elapsed time, and linkable logs. Reject assumed phase stamps or reused receipts that do not identify the actual compiler source. Use clean-host install, `simple --version`, Hello, and one known-positive and known-negative test to confirm package routing.
+4. **Typed publication gate.** Turn on touched-policy errors in the SCV adapter when its graph agrees with a cold rebuild. Start at the queue pilot, then apply by declared profile. The required merge gate needs exact typed read/write ownership, a coverage denominator, and source-bound formal evidence where selected policy requires it. Links from the structural gate remain a fast independent check.
+
+## 3. Evidence needed to strengthen the article
+
+| Claim | Current evidence and completion condition |
+| --- | --- |
+| Extremely typed APIs and strictness | The public API lint has an export graph and exemptions. Strictness profiles and GC modes are separate configuration axes. Admit the queue compile/diagnostic matrix for the documented SDK. Publish a tier/engine matrix from observed results. Reuse the [strict no-GC ownership guide](../../07_guide/compiler/strict_nogc_ownership_gate.md) for the admitted route. |
+| Verified queue behavior | `Queue.lean` in the NVMe emulator models a guarded cursor over appended entries. The model and guard mutation were replayed on Windows. Generate or formally connect the model from the actual guarded Simple function with `@verify`, bind the lowering and runtime assertion coverage, and replay against the shipped artifact. Use the [Lean workflow](../../07_guide/compiler/lean_verification_workflow.md) evidence levels. The old recursion issue was repaired and the bounded worker still needs a successful qualified run. |
+| MDSOC visibility | CLI/MCP/LSP expose requester-relative visibility, with tests of the projections. Exercise the same-layer and outside-feature views through real entry points, with and without a requester and after an export mutation. The claim about end-to-end trace enforcement follows Section 2. |
+| Loader, macros, AOP and Spy | Qualify hot-swap against interface, ABI and policy mutants, then race replacement with a live pinned caller and confirm rollback and reclamation. Run matching hygiene and advice scenarios through actual backend entry points. Replay complete, lost and truncated Spy event streams through the shipped decoder and check incomplete profile labeling. |
+| JIT and native performance | The December Windows results are historical observations for the tested cases. Repeat on an admitted candidate with checked outputs, matched workload and host, and separate startup from warmed throughput. Publish raw samples, median, p95 and peak RSS. Prioritize the array/map gaps and check cold/warm compilation before optimizing. |
+| Firmware, SimpleOS, JTAG and RTL | The host NVMe path, RV32 GHDL SimpleOS boot, and RV64 Linux handoff demonstrate different targets. Qualify the no-allocation firmware on an admitted image, measure IRQ and storage operations, and record QEMU, generated RTL simulation and board runs independently. The remote JIT upload/run and the proposed target-memory interpreter need distinct receipts. |
+| SIMD, GPU and distributed execution | Check each advertised CPU/SIMD/GPU device with CPU-reference output, no fallback for required acceleration, and end-to-end time including transfer. GPU parsing stays a CPU-fallback/required-diagnostic claim until a backend passes token/AST/error parity and a crossover benchmark. For orchestrator acceptance replay Windows to Linux ARM64 with container PTY and writer lease transfer, then run the actual provider through the same route. |
+
+### Guarded cursor model replay
+
+At checkout `ebc1ee9ce07f62e14c8b23a931622b953ea076c7`, the model blob `2e23312ad76c378e2d12ce55350cd5aa027ad225` passed on `x86_64-w64-windows-gnu` using Lean 4.33.0, toolchain commit `d8b18978322de05a8f3dba51ef03cf5461676c17`.
+
+```sh
+elan run leanprover/lean4:v4.33.0 lean examples/09_embedded/simpleos_nvme_fw/emu/proofs/Queue.lean
+```
+
+In a temporary copy, changing `guarded_reap_in_bounds` to admit `head ≤ count` while retaining the strict postcondition made `omega` reject the proof at `head = count`.
+
+The completion-queue proof at `0dd7b89673ce67b5fd41b3e7b50875011847a6cf` covers initialization, all three column appends, and the guarded read and advance. The [emulator README](../../../examples/09_embedded/simpleos_nvme_fw/emu/README.md) maps the handwritten model to `nvme_device.spl` blob `d40fc4b5519e289a8b31be8cc97bcdff826048a0`. Lean 4.33.0 at the toolchain commit above accepted proof blob `0ee1795edcf80d5939dd8bd70171ab6ebb4c609e` on x86-64 Windows using this command from the emulator directory.
+
+```powershell
+lean +leanprover/lean4:v4.33.0 -T 100000 proofs/Queue.lean
+```
+
+Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `CQ.post_valid`. Changing `q.head ≥ q.cidLen` to `q.head > q.cidLen` failed `CQ.reap_safe`. The model assumes sequential successful appends without integer overflow. Compiler lowering, production `@verify` and shipped runtime execution still require separate evidence.
+
+### RV32 NVMe BRAM RTL analysis
+
+The host-driven H1 AXI endpoint simulation passed at candidate
+`da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
+5.1.1 mcode. The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`.
+
+```sh
+sh scripts/fpga/ghdl_rv32_nvme_host_axi_mmio.shs
+```
+
+The testbench passed two command fetch and completion DMA sequences,
+interrupt assertion and clearing, and rejection of an invalid controller
+configuration. It emitted `RV32_NVME_HOST_AXI_PASS` at 1,895 ns. The simulation
+log SHA-256 was `74fbf2c6ca4593719e2abb5efedcf8bcaba27312c3932d1585e0089bbdf605d3`.
+The testbench supplies the firmware responses. The separate BRAM boot test
+still requires the generated RV32 firmware ELF.
+
+The GHDL CI entry point previously skipped all input files and attempted to elaborate the absent `rv32i_core`. The updated `REQUIRE_TOOLS=1 sh scripts/rtl/check-ghdl-analysis.shs` analyzed and elaborated `tb_rv32_nvme_bram_soc` on the Windows GHDL 5.1.1 mcode release (package SHA-256 `6010047f5341d0e3d66b63166157004a75a49c1ed9a0b6c58725e1f913363b7c`). The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`. A missing-source fixture returned exit 1. The elaboration used zero-word memory fixtures. Running `sh scripts/fpga/ghdl_rv32_nvme_bram_soc.shs` still requires `build/ghdl/rv32_nvme_fw/nvme_fw_rv32_bram.elf` or an independently admitted `FW_ELF`.
+
+At checkout `3d199a7f89575c46978acdd8cb378e0a79688ffa`, `NVME_RV32_SIMPLE_BIN="$producer" SIMPLE_NO_STUB_FALLBACK=1 sh scripts/check/check-nvme-rv32-minimal-live.shs` stopped at the default 90-second build limit with exit 124. The producer was Windows rc.75 Phase 3 (SHA-256 `7e957cf7999b891de91709f8f5b3837059bf17a4894a63a462d470315e20386a`). The file workers were still in SCV loading and no `build/test-artifacts/nvme_fw_rv32_minimal.o` was emitted.
+
+The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Clang picked from LLVM-MinGW refused `riscv32-unknown-none-elf`, while the official Windows LLVM 23.1.2 Clang emitted an `EM_RISCV` ELF32 object from the same saved worker IR. The full-tree retry with `SIMPLE_LLVM_BIN` pinned to official LLVM still timed out. An isolated Git checkout containing the 191 generated inputs (tree `51393f22713f2ee01fdd50ccf044673c8a75fc29`) also hit its 240-second limit in native file workers. Git Bash `timeout` left a replacement worker running after the parent exited. The remaining isolated tree was terminated and no linked firmware artifact was available for GHDL.
+
+### Windows compact callback measurement (v2)
+
+On a quiet Windows host with an admitted Phase 4 full CLI, run
+`powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary bin/release/x86_64-pc-windows-msvc/simple.exe -Samples 3`.
+Check the CLI digest against the admission record. Keep the printed `results.sdn` path and its adjacent stdout and stderr logs. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`.
+
+Pair rows by case and iteration. Each of six cases uses the same callback and accumulator bodies for both runs. The zero-call control starts at index 128 and must print `0`. The workload starts at index 0, calls the callback 128 times and must print `8256`. Both assert their sums. The script warms all 12 programs, rotates pairs, and reverses each pair's order on successive passes. The LF-normalized fixture tree is `9b3736a0048870a096f33669c34d19844bbc3198`.
+
+Report raw wall times alongside any paired differences. The control estimates startup and compilation overhead. Different source constants and cache state can affect compilation, so the difference cannot establish isolated per-call cost. The peak is the Windows lifetime working-set high-water mark for the CLI process alone, read through its retained handle after exit. Missing or zero readings become `unavailable` and fail the run. This metric excludes descendants and does not measure allocations.
+
+### Historical Windows compact callback baseline (v1)
+
+The v1 script recorded the CLI digest, source tree, wall time, sampled peak process working set, and verdict. Each timed process checked and printed `8256` after 128 calls. The script warmed the inventory once and rotated the order for later samples. It had no zero-call controls and could miss peaks for children exiting before the first poll.
+
+These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1fdf46576b671f47ae6fa429f18d30dd8dc2dacc66ff4490b183f`, fixture tree `85bbce56cf653d320848f805e4a6e2598753cfd3`). All 18 measured cases passed. Wall time includes process startup and compiling the program. A Phase 4 build was active on the same host, so the timing spread does not establish relative lowering cost. The measured run did not change the compiler and provides neither an optimization comparison nor a current-release verdict.
+
+| Callback | Wall time samples (ms) | Sampled peak working set (bytes) |
+| --- | --- | --- |
+| Typed placeholder | 618, 622, 545 | 40726528, 40513536, 35753984 |
+| Typed explicit lambda | 629, 798, 627 | 40628224, 39178240, 34783232 |
+| Typed named function | 582, 625, 573 | 24653824, 37711872, 31977472 |
+| Untyped placeholder | 629, 685, 764 | 39022592, 39002112, 39706624 |
+| Untyped explicit lambda | 743, 611, 703 | 40488960, 39145472, 33468416 |
+| Untyped named function | 615, 725, 1210 | 37134336, 37695488, 35213312 |
+
+### Markdown extraction measurement
+
+Set `SIMPLE_SDOCTEST_PROFILE=1` on the focused SDoctest commands above. The runner emits `sdoctest_extract` records to stderr with the phase (`register`, `execute`, or `list`), logical input bytes, fence count, monotonic extraction time in nanoseconds, and path. Compare the records for the same path and retain the normal test summary. Pin the candidate and runner digests, Markdown source hashes, and host, and measure wall time and peak RSS for both runs. The existing extraction behavior stays in place until the qualified measurement is available.
+
+### Loader alias fixture on Windows
+
+`sh scripts/check/check-loader-unit-identity.shs --selftest` passed all seven controls under Git Bash once its fixture created a real directory symlink. The previous MSYS default produced a copy, causing the alias control to report zero matches. This verifies the trace analyzer and its fixtures. The qualified loader trace and hot-swap execution are still pending.
+
+### Windows engine2d SIMD and device admission
+
+The Windows levelled vector provider was tested at candidate
+`dddad08490ec6223667b68ffd568a05b983aebf5`, provider tree
+`1c7bf95632071fce7d7c2d258c47ed529295cb73`, with LLVM-MinGW Clang 23.1.2
+targeting `x86_64-w64-windows-gnu` on an Intel Xeon E5-2673 v4.
+
+```sh
+sh scripts/check/check-vector-provider-levels.shs "$out" run
+sh scripts/bootstrap/build-vector-provider.shs "$deploy_out" x86_64-w64-windows-gnu
+```
+
+The uncapped DLL admitted level 3, matching the independent CPUID result.
+`cpu-missing:avx512f` explains the level 4 refusal. At level 3, 1,223,212
+provider parity cases passed across bitmap, HTTP and span checks, as did
+2,154,075 text parity checks. The scalar cap passed its refusal and parity
+controls.
+
+The combined gate returned 1 because the isolated source archive omitted the
+deployment builder. After adding that script from the same commit, the
+builder returned 0 and produced the exact gated DLL SHA-256,
+`01f3ca44c60a4974832806d234f01696b23bae86d8976e035eeb135806a81bf6`.
+The focused C text-route gate then passed all 21 checks using the same five
+provider DLLs and the restored builder.
+
+```sh
+sh scripts/check/check-text-provider-route.shs "$route_out" x86_64-w64-windows-gnu 3
+```
+
+The route gate covered baseline instruction boundaries, admitted and refused
+provider cases, and the baked deployment path. The route executable SHA-256
+was `8f869c6eca44dd6fa2bec38da3f381013ebb9635331aa3ce17988cf7d6d29f41`.
+Production Simple call sites and AVX-512 execution remain open for this provider.
+
+At `6a75b81738ea64691d81a2a6422c965e74d62a4f`, the standalone engine2d row-kernel test ran on an Intel Xeon E5-2673 v4 using LLVM-MinGW Clang 23.1.2 targeting `x86_64-w64-windows-gnu`. It reported `x86_64 AVX2 path active` and passed the independent scalar comparisons. The runtime source blob is `f1ba7e0d94269f1cc2825342c654a703782e0c06` and the executable SHA-256 is `b9eee69188340897e0a1822762d28c8f62f3fe7db0a7be1ceca87787f5b155aa`.
+
+```sh
+clang -O2 -DSIMPLE_SIMD_ENGINE2D_FREESTANDING -Isrc/runtime \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    test/09_baselines/engine2d_simd/engine2d_simd_c_test.c -o row-test.exe
+./row-test.exe
+```
+
+This run covered the private fill, copy, and blend kernels. At that revision,
+the full Windows C SIMD gate stopped at unresolved runtime array and allocator
+symbols while linking its first fixture. The earlier
+`SCILIB_REQUIRE_CUDA=1 sh scripts/check/check-scilib-accelerator-gates.shs`
+run also stopped because it could not find the required CUDA runtime.
+
+The full C harness later passed on Windows x64 with LLVM-MinGW Clang 23.1.2
+for `x86_64-w64-windows-gnu`. Both runs used runtime tree
+`b637c7bb92aab4f073a81508cbfd8dfaffdacfad` and passed the row-scheduling check.
+The AVX2 run at `8b30f7330e83cbfccfd0db215ff6cb080b3a6cf3` compared 3,163,392
+blur, 17,219,451 row and 3,559,424 span pixels with zero differences. Its
+`engine2d-cgate-windows-x64-8b30f7330e83.sdn` receipt has SHA-256
+`36d400cd05177542d9ec5c5cf4b70190ef0699c7534710c949a0ad5f437bdd5a`.
+The compiled SSE2 run at `8cb2eaa45e5b1162f4aec9e9c0b60c757d5a1acd`
+compared 2,372,544 blur pixels and the same row and span counts with zero
+differences. The AVX2 run included one additional blur dispatch pass. The SSE2
+receipt `engine2d-cgate-windows-x64-8cb2eaa45e5b-compiled-baseline.sdn` has
+SHA-256 `cd0238ea71cb965db04be13ffbec0f7e044b32cae1e7d43f6c4e20c91fb6ed15`.
+
+```sh
+CC=clang sh scripts/check/check-engine2d-simd-c-kernels.shs
+ENGINE2D_SIMD_C_KERNELS_CFLAGS=-DSIMPLE_RUNTIME_DISABLE_AVX2 \
+    CC=clang sh scripts/check/check-engine2d-simd-c-kernels.shs
+```
+
+The paired C span measurement used `8cb2eaa45e5b1162f4aec9e9c0b60c757d5a1acd`
+and fixture blob `f78ce46595065ec5bd21f1c9e06cc63608be5264`. Two warmups and
+six alternating pairs each compared 3,559,424 pixels with identical output.
+Median process wall time was 200.0182 ms for AVX2 and 122.44365 ms for SSE2.
+The median paired difference (AVX2 minus SSE2) was −1.1904 ms, with three pairs
+favoring each build. Wall time includes launch, setup and parity checks. The
+variation under concurrent host load does not support a speedup claim. Peak RSS
+was unavailable. `engine2d-span-paired-8cb2eaa` contains `reproduce.ps1`, raw
+samples and `receipt.sdn` with SHA-256
+`d4be057e5922ac73858fd212badf7b74a9d861efab5d5f293a8674cea954666c`.
+Qualified Markdown extraction and compact-syntax measurements remain separate.
+
+On 2026-12-21 the physical Windows D3D11 probe admitted an NVIDIA GeForce
+GT 705 (`0x10de:0x104c`, driver `23.21.13.9135`) at feature level 11_0.
+At `60a75d34c94a727fe80941d418690da2bf099301`, the headless C replay using
+`src/runtime/runtime_directx_core.c` and
+`src/runtime/test/directx_core_replay_selfcheck.c` checked clear, rectangle and
+image pixels in a 4×4 frame via staging `CopyResource` and `Map`, and rejected a
+malformed stream. `gpu-api-prereq-20261221` contains `reproduce-d3d11-replay.ps1`
+and `receipt.sdn` with SHA-256
+`c37a43344b20b255f652c635fc77c56b6e64f5eb4e3410b2b0d8f6eb00b4ec8a`.
+
+The expanded C fixture from [#18925](https://github.com/ormastes/simple/pull/18925)
+passed on the same adapter at tested tree `a9915738d722eacf7f4e692544eb75dbaeb004f8`.
+LLVM-MinGW Clang 23.1.2 for `x86_64-w64-windows-gnu` compiled the runtime and
+fixture to separate objects before linking. Runtime blob
+`9fecd0d151c25bc4ddddf31dc41fbab06fba6ddc` and fixture blob
+`8dea8b489e376d5b2757985a3190631e5d64fc81` produced executable SHA-256
+`a91675e0a7cfe25f76bb37ed3543e9ac846708f17e0d09539fdeba684bdf532a`.
+The run exited 0 after checking all 43 packed ARGB pixels across 4×4, 7×3 and
+3×2 frames and verifying that malformed input and a short output buffer left
+sentinels intact. `directx-gt705-frame-matrix-60a75d3` contains
+`reproduce-frame-matrix.ps1` and `receipt.sdn` with SHA-256
+`32d74b012e1ec78509743018fddcfb2c8520294aefae323b5f30874795866c42`.
+These runs qualify the stated hardware C D3D11 replay and readback. Full Simple
+GPU paths and device throughput remain open.
+
+Windows `vulkaninfo --summary` still returned `ERROR_INITIALIZATION_FAILED`
+from `vkEnumeratePhysicalDevices`. The WSL probe enumerated only the CPU
+llvmpipe device. The Windows CUDA driver API (`9010`) enumerated the GT 705
+with compute capability 2.1. WSL could not load `libcuda.so.1`.
+
+The later Windows direct-driver self-check at
+`4928c9f7664da7510ed04f403131f0a67e92351c` used the same GT 705 and ran
+`src/runtime/test/cuda_driver_load_selfcheck.c` (blob
+`ca743813cea42e9a9bfe8eec50847a3ffd388c59`). LLVM-MinGW Clang 23.1.2 for
+`x86_64-w64-windows-gnu` had compiler SHA-256
+`20ba1856942744291a6aaaf9f2c94f6d0cd7cac5aa9557fce96471dc7ef25d6f`.
+The test opened `nvcuda.dll`, created a real CUDA context, launched its embedded
+PTX kernel and matched all 300 returned words with CPU results. It exited 0
+with empty stderr. `cuda-gt705-windows-4928c9f` contains `preflight-build.log`
+and `preflight.stdout` (SHA-256
+`dc1c49eedddcfaab96a8b7435b4bcc119551b1a66cc1c4193e34b18aafc7ba64`). The
+executable SHA-256 was
+`02f01717173cfb9b0c6a182e7a3e39b131ef7ea63127383df18c9d7ab3000eba`.
+
+```sh
+clang -std=c11 -O1 -Wall -Wextra -Werror -pthread -Isrc/runtime \
+    -c src/runtime/test/cuda_driver_load_selfcheck.c -o driver-load-check.o
+clang -pthread driver-load-check.o -o driver-load-check.exe
+./driver-load-check.exe
+```
+
+The full authenticated Windows C provider fixture still failed to link against
+its runtime dependencies. Provider acceptance and CUDA throughput remain open.
+
+## Order and completion
+
+| Wave | Owners and exit evidence |
+| --- | --- |
+| A. Guide repair and guards | Docs and test tooling owners land the curated index, checked examples, structural merge fixture and non-vacuous lane receipts. Shell self-tests and static checks pass. |
+| B. Candidate and language pilot | Release and compiler owners supply an admitted producer and P4 full CLI. Run focused books and the queue/short-grammar/ownership checks. Record reproduction, diagnostic or expected stdout, real backend, and unresolved issue links. |
+| C. Typed trace and performance | SPipe, SCV, compiler and Caret owners run J01–J13 through public entry points. Promote required checks after positive and negative controls on PR and merge queue. Benchmark only measured hot paths with fixed fixtures. |
+| D. Claim qualification | Firmware, platform and tool owners provide the evidence in Section 3. Publish only the routes and claims justified by their receipts, and leave open work linked to its owner. |
+
+Local smoke used the released Linux x86-64 rc.77 package, whose manifest and `PHASE` stamp identify it as Phase 1. Its slim CLI has no packaged `test` command. Running the extracted quick-reference programs with that binary is preliminary evidence about their output. It does not qualify the SDoctest runner, the current compiler build, or a native backend. Phase 4 Markdown and SSpec acceptance remain pending an admitted full CLI.

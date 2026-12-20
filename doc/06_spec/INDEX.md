@@ -2,19 +2,21 @@
 
 *Generated: 2026-12-15*
 
-## Quick Stats
+This index covers the specs supplied to this docgen invocation. Scenario counts include skipped and pending declarations. Doc scores are estimated from documentation line counts.
 
-- **Total Features:** 13
-- **Complete Documentation:** 13
-- **Stubs Remaining:** 0
-- **Total Lines:** 990
+## Generation Summary
+
+- **Input specs:** 13
+- **Specs with documentation:** 13
+- **Specs without documentation:** 0
+- **Documentation lines:** 990
 - **Warnings:** 12
 
 ---
 
-## Application (11 features)
+## Application (11 specs)
 
-| Feature | Status | Difficulty | Tests | Coverage | Details |
+| Spec | Status | Difficulty | Scenarios | Doc Score | Details |
 |---------|--------|------------|-------|----------|----------|
 | [Simple Distributed Textual Databases Acceptance Specification](03_system/app/scv/feature/simple_distributed_textual_databases_spec.md) | Minimal | N/A | 156 | 20% | 24 lines |
 | [SCV Build Capture v1 Specification](03_system/app/scv/feature/scv_build_capture_v1_spec.md) | Partial | N/A | 28 | 40% | 73 lines |
@@ -28,14 +30,14 @@
 | [Host WM Vulkan, SIMD & Scalar CPU Quality Spec](03_system/ui/host_wm_vulkan_simd_cpu_quality_spec.md) | Active | N/A | 4 | 100% | 25 lines |
 | [SimpleOS QEMU WM Quality & Perf Spec](03_system/ui/simpleos_qemu_wm_quality_perf_spec.md) | Active | N/A | 4 | 100% | 25 lines |
 
-## Other (1 features)
+## Other (1 specs)
 
-| Feature | Status | Difficulty | Tests | Coverage | Details |
+| Spec | Status | Difficulty | Scenarios | Doc Score | Details |
 |---------|--------|------------|-------|----------|----------|
 | [L07 V3 Worker Lifecycle Acceptance Specification](03_system/optimization/l07_worker_v3_lifecycle_acceptance_spec.md) | Partial | N/A | 7 | 40% | 69 lines |
 
-## Compiler (1 features)
+## Compiler (1 specs)
 
-| Feature | Status | Difficulty | Tests | Coverage | Details |
+| Spec | Status | Difficulty | Scenarios | Doc Score | Details |
 |---------|--------|------------|-------|----------|----------|
 | [SCV TLDR, PostBuild Coordinator, and Incremental Cache Acceptance Specification](03_system/compiler/incremental/scv_tldr_postbuild_acceptance_spec.md) | Partial | N/A | 3 | 40% | 66 lines |
