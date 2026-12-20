@@ -290,10 +290,11 @@ impl ExtensionHost:
         var i = 0
         while i < me.extensions.len():
             if me.extensions[i].manifest.name == name and not me.extensions[i].active:
-                # Stage activation: run hook BEFORE publishing active state or contributions.
-                val hook_ok = me._run_activation_hook(name)
-                if not hook_ok:
-                    return false
+                # Worker preparation belongs to its runner. The local host
+                # can publish the manifest's routes but cannot run its hook.
+                if me.extensions[i].manifest.host != "worker":
+                    if not me._run_activation_hook(name):
+                        return false
                 var entry = me.extensions[i]
                 entry.active = true
                 me.extensions[i] = entry
@@ -410,12 +411,9 @@ impl ExtensionHost:
     # Lazy activation + real dispatch: "onCommand:<id>" activates the owning
     # extension, then the registered typed handler executes.
     #
-    # L6 hooks (runtime.spl): a "worker"-placed extension must hold the
-    # process_spawn permission to dispatch at all (default-deny; the other
-    # five permissions are declared+checked via runtime_check_permission but
-    # not wired into any dispatch seam yet); an extension that has failed its
-    # last 3 consecutive dispatches is short-circuited with a fixed error
-    # instead of running its handler again (crash-loop containment).
+    # A worker placement requires a spawn grant and a bound worker. The
+    # typed local registry only executes handlers for in-process placements.
+    # Three consecutive handler faults disable dispatch until reenabled.
     me dispatch_command(command_id: text, payload: text) -> Result<text, text>:
         me.activate_command(command_id)
         if not me.commands.has(command_id):
@@ -435,7 +433,7 @@ impl ExtensionHost:
                 case Err(reason):
                     return Err(reason)
                 case Ok(_):
-                    pass_do_nothing
+                    return Err("extension worker runtime unavailable: " + owner)
         val result = me.commands.run(command_id, payload)
         var dispatch_ok = false
         match result:
@@ -521,6 +519,18 @@ impl ExtensionHost:
                 command_id: command_id,
                 payload: "",
                 status: "disabled"
+            )
+        val owner = me.find_extension(entry.extension_name)
+        if owner.manifest.host == "worker":
+            val status = match runtime_check_permission(owner.manifest.permissions, "process_spawn"):
+                case Err(_): "not-authorized"
+                case Ok(_): "worker-unavailable"
+            return ExtensionCommandInvocation(
+                id: -1,
+                extension_name: entry.extension_name,
+                command_id: command_id,
+                payload: "",
+                status: status
             )
         val payload_bytes = payload.byte_len()
         if (me.pending_invocation_items >= EXTENSION_PENDING_INVOCATION_LIMIT or

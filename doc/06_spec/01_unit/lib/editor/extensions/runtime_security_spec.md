@@ -268,21 +268,14 @@ match runtime_check_permission(perms, "workspace_write"):
 
 #### a worker extension without process_spawn cannot dispatch (default-deny)
 
-- a worker extension without process_spawn cannot dispatch (default-deny)
-   - Expected: "denied worker dispatch" equals `should have failed`
-   - Expected: reason contains `process_spawn`
-   - Expected: reason contains `denied`
-
+Attempt typed and external dispatch with the spawn grant absent. Verify permission is refused without allocating a queue slot.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
-# @req REQ-SSPEC-LIB
-step("a worker extension without process_spawn cannot dispatch (default-deny)")
+# @req: REQ-LIB-EDITOR-EXTENSIONS-001
+step("Verify: a worker extension without process_spawn cannot dispatch (default-deny)")
 var host = ExtensionHost.new()
 host.register_manifest(worker_denied_manifest(), "<test>")
 host.register_command_handler("worker-ext-denied", "worker.run", "Worker Run", worker_handler)
@@ -292,34 +285,39 @@ match host.dispatch_command("worker.run", "x"):
     case Err(reason):
         expect(reason.contains("process_spawn")).to_equal(true)
         expect(reason.contains("denied")).to_equal(true)
+val refused = host.dispatch_external_command("worker.run", "x")
+expect(refused.status).to_equal("not-authorized")
+expect(refused.id).to_equal(-1)
+expect(host.pending_invocation_count()).to_equal(0)
 ```
 
 </details>
 
-#### a worker extension with process_spawn granted dispatches normally
+#### a spawn grant does not run a worker handler locally without a bound runtime
 
-- a worker extension with process_spawn granted dispatches normally
-   - Expected: out equals `worker-ran:x`
-   - Expected: "granted worker dispatch" equals `should have succeeded`
-
+Grant spawn permission while the runtime is absent. Verify typed dispatch reports the missing runtime and external dispatch consumes no queue slot.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
-# @req REQ-SSPEC-LIB
-step("a worker extension with process_spawn granted dispatches normally")
+# @req: REQ-LIB-EDITOR-EXTENSIONS-001
+step("refuse worker placement without executing the local handler")
 var host = ExtensionHost.new()
 host.register_manifest(worker_granted_manifest(), "<test>")
 host.register_command_handler("worker-ext-granted", "worker.run", "Worker Run", worker_handler)
+_worker_hook_called = false
+host.register_activation_hook("worker-ext-granted", _worker_hook_probe)
 match host.dispatch_command("worker.run", "x"):
-    case Ok(out):
-        expect(out).to_equal("worker-ran:x")
-    case Err(_):
-        expect("granted worker dispatch").to_equal("should have succeeded")
+    case Ok(_):
+        fail("worker handler ran in-process")
+    case Err(reason):
+        expect(reason).to_equal("extension worker runtime unavailable: worker-ext-granted")
+expect(_worker_hook_called).to_equal(false)
+val refused = host.dispatch_external_command("worker.run", "x")
+expect(refused.status).to_equal("worker-unavailable")
+expect(refused.id).to_equal(-1)
+expect(host.pending_invocation_count()).to_equal(0)
 ```
 
 </details>

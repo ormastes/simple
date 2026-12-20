@@ -57,6 +57,12 @@ fn crash_handler(payload: text) -> Result<text, text>:
         return Err("boom")
     Ok("ok:" + payload)
 
+var _worker_hook_called: bool = false
+
+fn _worker_hook_probe(name: text) -> Result<text, text>:
+    _worker_hook_called = true
+    Ok(name)
+
 fn worker_handler(payload: text) -> Result<text, text>:
     Ok("worker-ran:" + payload)
 
@@ -207,18 +213,29 @@ describe "extension runtime: process_spawn enforced at command dispatch for work
             case Err(reason):
                 expect(reason.contains("process_spawn")).to_equal(true)
                 expect(reason.contains("denied")).to_equal(true)
+        val refused = host.dispatch_external_command("worker.run", "x")
+        expect(refused.status).to_equal("not-authorized")
+        expect(refused.id).to_equal(-1)
+        expect(host.pending_invocation_count()).to_equal(0)
 
-    it "a worker extension with process_spawn granted dispatches normally":
+    it "a spawn grant does not run a worker handler locally without a bound runtime":
         # @req: REQ-LIB-EDITOR-EXTENSIONS-001
-        step("Verify: a worker extension with process_spawn granted dispatches normally")
+        step("refuse worker placement without executing the local handler")
         var host = ExtensionHost.new()
         host.register_manifest(worker_granted_manifest(), "<test>")
         host.register_command_handler("worker-ext-granted", "worker.run", "Worker Run", worker_handler)
+        _worker_hook_called = false
+        host.register_activation_hook("worker-ext-granted", _worker_hook_probe)
         match host.dispatch_command("worker.run", "x"):
-            case Ok(out):
-                expect(out).to_equal("worker-ran:x")
-            case Err(_):
-                expect("granted worker dispatch").to_equal("should have succeeded")
+            case Ok(_):
+                fail("worker handler ran in-process")
+            case Err(reason):
+                expect(reason).to_equal("extension worker runtime unavailable: worker-ext-granted")
+        expect(_worker_hook_called).to_equal(false)
+        val refused = host.dispatch_external_command("worker.run", "x")
+        expect(refused.status).to_equal("worker-unavailable")
+        expect(refused.id).to_equal(-1)
+        expect(host.pending_invocation_count()).to_equal(0)
 
 describe "extension runtime: crash-loop containment":
 
