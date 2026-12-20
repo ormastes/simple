@@ -1,8 +1,5 @@
 #!/bin/sh
-# SIMPLE_BIN=bin/release/<triple>/simple sh scripts/check/check-typed-queue.shs
-# Add --api for the NVMe module import and re-export matrix.
-# Run from the repository root. Keep source, logs and binaries in a fresh
-# directory so an earlier successful build can never satisfy this run.
+# Managed native qualification. --self-test checks the fixture oracle offline.
 set -eu
 
 fixtures=test/fixtures/unit_native
@@ -10,13 +7,23 @@ fixture=$fixtures/typed_queue.spl
 call='    configure_queue'
 original='7_qid, 64_qdepth'
 module=nvme_queue_config
-case ${TYPED_QUEUE_RESULTS_ROOT:-} in
-    '') mkdir -p build; TYPED_QUEUE_RESULTS_ROOT=build ;;
-    /*) [ -d "$TYPED_QUEUE_RESULTS_ROOT" ] && [ ! -L "$TYPED_QUEUE_RESULTS_ROOT" ] || exit 2 ;;
-    *) echo "Expected an absolute typed queue results directory" >&2; exit 2 ;;
+case ${1:-} in
+    --self-test)
+        mkdir -p build
+        out=$(mktemp -d build/typed-queue.XXXXXXXX)
+        echo "Typed queue evidence: $out" ;;
+    --prepare|--audit) out=queue ;;
+    ''|--api)
+        scope=focused-local
+        if [ "$#" = 1 ] && [ "$1" = --api ]; then scope=focused-api; elif [ "$#" != 0 ]; then exit 2; fi
+        exec python3 scripts/check/check-typed-queue-incremental.py --case "$scope" \
+            --compiler "${SIMPLE_BIN:?missing admitted full CLI}" --runner "${TYPED_QUEUE_RUNNER:?}" \
+            --writer "${TYPED_QUEUE_WRITER:?}" --template "${TYPED_QUEUE_TEMPLATE:?}" \
+            --runtime "${TYPED_QUEUE_RUNTIME:?}" --memory-bytes "${TYPED_QUEUE_MEMORY_BYTES:?}" \
+            --source-commit "${TYPED_QUEUE_SOURCE_COMMIT:?}" --compiler-sha256 "${TYPED_QUEUE_COMPILER_SHA256:?}" \
+            --results-root "${TYPED_QUEUE_RESULTS_ROOT:?}" ;;
+    *) exit 2 ;;
 esac
-out=$(mktemp -d "$TYPED_QUEUE_RESULTS_ROOT/typed-queue.XXXXXXXX")
-echo "Typed queue evidence: $out"
 
 stage_api() {
     # Keep the firmware's sibling imports intact, including the real command
@@ -36,8 +43,11 @@ prepare_case() {
     source=$out/$name.spl
     marker=$out/$name.entered
     exe=$out/$name.exe
+    dest=$source
+    if [ "${action:-}" = prepare ]; then marker=$name.entered; fi
+    if [ "${action:-}" = audit ]; then dest=/dev/null; fi
     location=$(awk -v target="$call($original)" -v replacement="$call($2)" -v literal="${3:-}" \
-        -v marker="$marker" -v module="$module" -v dest="$source" '
+        -v marker="$marker" -v module="$module" -v dest="$dest" '
         {
             sub(/\r$/, "")
             markers += sub(/typed_queue[.]entered/, marker)
@@ -76,9 +86,14 @@ rejected_suffix() {
                     $0 == file ":" at ": error[E1011]: " msg) ok = 1
                 next
             }
+            sub(/^\[file-worker\] first-error owner=[^ ]+ /, "")
             sub(/^\[hir-fatal\] (.* text=)?/, "")
             sub(/^(error: |\[ERROR\] \[compile\] )/, "")
             if (!sub(/^HIR lowering error in [^ ]+ \(/, "")) next
+            if (match($0, /\/build\/scv\/snapshots\/scv-revision-v[12]-[0-9a-f]+\//)) {
+                if (RLENGTH != length("/build/scv/snapshots/scv-revision-v2-/") + 64) next
+                $0 = substr($0, RSTART + RLENGTH)
+            }
             if ($0 == file ":" at "): " msg ||
                 $0 == basename ":" at "): " msg) ok = 1
         }
@@ -90,7 +105,8 @@ rejected_suffix() {
 # sends the driver error through std.log. In both cases require the *first*
 # argument location and the ordered type pair in one diagnostic.
 rejected() {
-    [ "$1" = 1 ] && [ ! -e "$marker" ] && [ ! -e "$exe" ] || return 1
+    [ "$1" = 1 ] && [ ! -e "$marker" ] && [ ! -L "$marker" ] &&
+        [ ! -e "$exe" ] && [ ! -L "$exe" ] || return 1
     awk -v stage="$2" -v file="$source" -v at="$location" -v found="$3" '
         BEGIN {
             prefix = file ":" at ": error[E1003]: "
@@ -108,6 +124,7 @@ rejected() {
                 $0 = substr($0, length(prefix) + 1)
                 if ($0 == mismatch) ok = 1
             } else {
+                sub(/^\[file-worker\] first-error owner=[^ ]+ /, "")
                 # std.log writes the raw message to stderr. Its compatibility
                 # facade adds scope labels. The direct driver prefixes errors.
                 sub(/^(error: |\[ERROR\] \[compile\] )/, "")
@@ -191,55 +208,46 @@ self_test() {
     echo "PASS synthetic typed queue oracle and fixture generation (no compiler execution)"
 }
 
-if [ "$#" = 1 ] && [ "$1" = --self-test ]; then self_test; exit 0; fi
-if [ "$#" = 1 ] && [ "$1" = --api ]; then stage_api; shift; fi
+# The host prepares immutable inputs and validates published evidence. The
+# managed Python worker owns all compiler invocations and program execution.
+case $1 in
+    --self-test) self_test; exit 0 ;;
+    --prepare) action=prepare; shift ;;
+    --audit) action=audit; out=$2; shift 2 ;;
+    *) exit 2 ;;
+esac
+if [ "$#" = 1 ] && [ "$1" = --api ]; then
+    fixture=$fixtures/queue_client.spl
+    call='    val config = configure_queue'
+    original='QueueId(value: 7), QueueDepth(value: 64)'
+    shift
+fi
 [ "$#" = 0 ] || exit 2
-: "${SIMPLE_BIN:?Set SIMPLE_BIN to the full pure-Simple CLI under test}"
-# check_entry.resolve_worker_binary consults SIMPLE_BINARY before SIMPLE_BIN.
-export SIMPLE_BINARY="$SIMPLE_BIN"
-export SIMPLE_TYPECHECK_PROFILE=critical SIMPLE_NO_STUB_FALLBACK=1 SIMPLE_NO_BOOTSTRAP_DELEGATE=1
-echo "CLI=$SIMPLE_BIN profile=$SIMPLE_TYPECHECK_PROFILE backend=llvm"
 failed=0
 
 run_case() {
+    name=$1
+    case_dir=queue/$name
+    if [ "$action" = prepare ]; then
+        mkdir -p "$case_dir"
+        out=$case_dir
+        if [ "$fixture" = "$fixtures/queue_client.spl" ]; then stage_api; fi
+    fi
     prepare_case "$1" "$2" "${4:-}"
+    if [ "$action" = prepare ]; then return; fi
+    source=$case_dir/$name.spl
+    cmp -s "$source" "$out/$name.spl" || exit 1
     for stage in check compile; do
         log=$out/$name.$stage.log
-        status=0
-        if [ "$stage" = check ]; then
-            "$SIMPLE_BIN" check "$source" >"$log" 2>&1 || status=$?
-        else
-            "$SIMPLE_BIN" compile --native --backend=llvm -o "$exe" "$source" >"$log" 2>&1 || status=$?
-        fi
-        echo "$name $stage exit=$status" >>"$out/status.log"
         if [ -n "${4:-}" ]; then
-            if ! rejected_suffix "$status" "$stage" "$3" "$log"; then
-                echo "FAIL $name $stage expected unresolved type $3 at $location in native diagnostics, exit 1, no artifact or entry ($log)" >&2
-                failed=1
-            fi
+            rejected_suffix 1 "$stage" "$3" "$log" || failed=1
         elif [ "$3" != valid ]; then
-            if ! rejected "$status" "$stage" "$3" "$log"; then
-                echo "FAIL $name $stage expected QueueId vs $3 at $location, exit 1, no artifact or entry ($log)" >&2
-                failed=1
-            fi
-        elif [ "$status" != 0 ] || [ -e "$marker" ] ||
-             { [ "$stage" = check ] && ! grep -Fq 'Semantic check passed with complete syntax and semantic coverage (1 file(s))' "$log"; }; then
-            echo "FAIL $name $stage ($log)" >&2
-            failed=1
-            return
+            rejected 1 "$stage" "$3" "$log" || failed=1
+        elif [ "$stage" = check ]; then
+            grep -Fq 'Semantic check passed with complete syntax and semantic coverage (1 file(s))' "$log" || failed=1
         fi
     done
-    if [ "$3" = valid ]; then
-        log=$out/$name.run.log
-        status=0
-        "$exe" >"$log" 2>"$out/$name.stderr" || status=$?
-        echo "$name run exit=$status" >>"$out/status.log"
-        if [ "$status" != 0 ] || ! printf entered | cmp -s - "$marker" ||
-           ! awk '{ sub(/\r$/, "") } END { exit !(NR == 1 && $0 == "queue 7 64") }' "$log"; then
-            echo "FAIL $name expected one queue 7 64 result and entry marker ($log)" >&2
-            failed=1
-        fi
-    fi
+    if [ "$failed" != 0 ]; then echo "FAIL $name diagnostics at $location" >&2; fi
 }
 
 if [ "$fixture" = "$fixtures/queue_client.spl" ]; then
@@ -254,7 +262,6 @@ if [ "$fixture" = "$fixtures/queue_client.spl" ]; then
     run_case sibling_qid '7_qid, QueueDepth(value: 64)' qid 7_qid
     run_case sibling_qdepth 'QueueId(value: 7), 64_qdepth' qdepth 64_qdepth
     [ "$failed" = 0 ] || exit 1
-    echo "PASS NVMe queue constructors, command bounds, imports and re-exports"
     exit 0
 fi
 
@@ -265,4 +272,3 @@ run_case constructors 'QueueId(value: 7), QueueDepth(value: 64)' valid
 # Preserve payload order so a value-only check would incorrectly accept this.
 run_case swapped_constructors 'QueueDepth(value: 7), QueueId(value: 64)' QueueDepth
 [ "$failed" = 0 ] || exit 1
-echo "PASS typed queue semantic check and native LLVM execution"
