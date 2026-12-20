@@ -295,6 +295,27 @@ jobs:
             : > "$RUNNER_TEMP/pr-endpoints-fetched"
           fi
 
+      - name: Exercise traceability enforcement on the candidate
+        shell: sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) _trace_base="$BASE_SHA" ;;
+            merge_group) _trace_base="$QUEUE_BASE_SHA" ;;
+            *) _trace_base= ;;
+          esac
+          if [ -n "$_trace_base" ] && ! git cat-file -e "$_trace_base^{commit}" 2>/dev/null; then
+            git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_trace_base"
+          fi
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group) sh scripts/check/trace-enforce-gate.shs --github-event ;;
+          esac
+          sh scripts/check/trace-enforce-gate.shs --selftest
+
       - name: Exercise sealed database sync against isolated repositories
         shell: sh
         run: |
@@ -609,24 +630,6 @@ jobs:
           ) >"$RUNNER_TEMP/fg-land-range.log" 2>&1 </dev/null &
           _pid_land_range=$!
 
-          (
-            set -e
-            sh scripts/check/trace-enforce-gate.shs --selftest
-            # Promotions also need the combined candidate. Their PR endpoints
-            # may have been skipped above, so materialize just the event base.
-            if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
-              _trace_base="$BASE_SHA"
-              if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
-                _trace_base="$QUEUE_BASE_SHA"
-              fi
-              if [ -n "$_trace_base" ] && ! git cat-file -e "$_trace_base^{commit}" 2>/dev/null; then
-                git fetch --no-tags --no-recurse-submodules --quiet --depth=1 --filter=blob:none origin "$_trace_base"
-              fi
-              sh scripts/check/trace-enforce-gate.shs --github-event
-            fi
-          ) >"$RUNNER_TEMP/fg-trace-enforce.log" 2>&1 </dev/null &
-          _pid_trace_enforce=$!
-
           _run_unified=0
           if [ "$_promoted" -eq 1 ]; then
             # The PR endpoints are not fetched for an admitted promotion, and
@@ -783,7 +786,6 @@ jobs:
           wait_bg "$_pid_capsule" "Pure provider runtime capsule admission contract controls" "$RUNNER_TEMP/fg-capsule.log"
           wait_bg "$_pid_copy_closure" "Bootstrap sandbox copy-list closure gate" "$RUNNER_TEMP/fg-copy-closure.log"
           wait_bg "$_pid_land_range" "Landing target range regression" "$RUNNER_TEMP/fg-land-range.log"
-          wait_bg "$_pid_trace_enforce" "Traceability enforcement gate" "$RUNNER_TEMP/fg-trace-enforce.log"
           wait_bg "$_perm_pid" "Protected bootstrap script user-permission gate" "$RUNNER_TEMP/fg-bootstrap-perm.log"
           wait_bg "$_unified_pid" "Unified bootstrap build-scripts contract gate" "$RUNNER_TEMP/fg-unified.log"
           wait_bg "$_pid_frozen" "Frozen migrated legacy sources guard" "$RUNNER_TEMP/fg-frozen-migrated.log"
