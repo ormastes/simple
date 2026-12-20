@@ -321,13 +321,14 @@ Create a newtype when:
 - **Values have physical meaning or units** (Milliseconds, ByteCount)
 - **Helper methods add domain operations**
 
-```simple
+```simple:tag=example-queue-configure
 unit QueueId: i64 as qid
 unit QueueDepth: i64 as qdepth
 
 fn configure_queue(id: QueueId, depth: QueueDepth):
     assert(id.value == 7)
     assert(depth.value == 64)
+    print "queue {id.value} depth {depth.value}"
 
 configure_queue(QueueId(value: 7), QueueDepth(value: 64))
 ```
