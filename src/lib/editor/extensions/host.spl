@@ -64,7 +64,7 @@ fn _extension_host_is_manifest_path(path: text) -> bool:
 val EXTENSION_PENDING_INVOCATION_LIMIT: i64 = 64
 val EXTENSION_PENDING_INVOCATION_BYTE_LIMIT: i64 = 1048576
 # The runtime's tagged integer range must also represent invocation IDs.
-val EXTENSION_INVOCATION_ID_LIMIT: i64 = 1152921504606846975
+val EXTENSION_HOST_ID_LIMIT: i64 = 1152921504606846975
 
 class ExtensionHost:
     extensions: [ExtensionEntry]
@@ -87,6 +87,8 @@ class ExtensionHost:
     listeners: EventListenerRegistry
     lifetimes: [ExtensionLifetimeEntry]
     activation_hooks: [ExtensionActivationHookEntry]
+    replacement_hooks: Dict<text, ExtensionReplacementHookEntry>
+    next_replacement_ticket: i64
     activation_diagnostics: [text]
     keybinding_manager: KeybindingManager
     keybinding_registry: [ExtensionKeybindingEntry]
@@ -131,6 +133,11 @@ struct ExtensionActivationHookEntry:
     hook: fn(text) -> Result<text, text>
     attempted: bool
     ran: bool
+
+struct ExtensionReplacementHookEntry:
+    ticket: i64
+    hook: fn(text) -> Result<text, text>
+    attempted: bool
 
 struct ExtensionDebugAdapterEntry:
     extension_name: text
@@ -236,6 +243,8 @@ impl ExtensionHost:
             listeners: EventListenerRegistry.new(),
             lifetimes: [],
             activation_hooks: [],
+            replacement_hooks: {},
+            next_replacement_ticket: 0,
             activation_diagnostics: [],
             keybinding_manager: keybinding_manager_new(),
             keybinding_registry: [],
@@ -273,6 +282,8 @@ impl ExtensionHost:
         if me.extension_slots.contains_key(name):
             val slot = me.extension_slots[name]
             val previous = me.extensions[slot]
+            if previous.active and not me._prepare_replacement_hook(manifest):
+                return
             me._cancel_pending_invocations(name, "manifest replaced")
             me._unregister_contributions(name)
             me._remove_activation_slots(previous.manifest.activation_events, slot)
@@ -381,20 +392,56 @@ impl ExtensionHost:
                 return entry.disposables.len()
         0
 
-    # Register (or replace) the activation hook run once when `name` first
-    # transitions to active. In-process builtins only today -- worker/
-    # external entrypoint execution stays future work (see runtime.spl
-    # dispatch seam / .spipe/ide_extension_kernel/state.md).
+    # Register an inactive hook directly. A live owner's candidate stays
+    # provisional until the replacement manifest can publish.
     me register_activation_hook(name: text, hook: fn(text) -> Result<text, text>):
+        if me.is_active(name):
+            if me.next_replacement_ticket == EXTENSION_HOST_ID_LIMIT:
+                return
+            me.replacement_hooks[name] = ExtensionReplacementHookEntry(
+                ticket: me.next_replacement_ticket, hook: hook, attempted: false)
+            me.next_replacement_ticket = me.next_replacement_ticket + 1
+            return
+        me._store_activation_hook(ExtensionActivationHookEntry(
+            owner: name, hook: hook, attempted: false, ran: false))
+
+    me _store_activation_hook(entry: ExtensionActivationHookEntry):
         var i = 0
         while i < me.activation_hooks.len():
-            if me.activation_hooks[i].owner == name:
-                me.activation_hooks[i] = ExtensionActivationHookEntry(
-                    owner: name, hook: hook, attempted: false, ran: false)
+            if me.activation_hooks[i].owner == entry.owner:
+                me.activation_hooks[i] = entry
                 return
             i = i + 1
-        me.activation_hooks.push(ExtensionActivationHookEntry(
-            owner: name, hook: hook, attempted: false, ran: false))
+        me.activation_hooks.push(entry)
+
+    me _prepare_replacement_hook(manifest: ExtensionManifest) -> bool:
+        val name = manifest.name
+        if not me.replacement_hooks.contains_key(name):
+            return true
+        var candidate = me.replacement_hooks[name]
+        if candidate.attempted:
+            return false
+        candidate.attempted = true
+        me.replacement_hooks[name] = candidate
+        if manifest.host == "worker":
+            me.activation_diagnostics.push("replacement worker runtime unavailable: " + name)
+            return false
+        val callback = candidate.hook
+        val result = callback(name)
+        # The callback may synchronously replace or close its own candidate.
+        if not me.replacement_hooks.contains_key(name):
+            return false
+        if me.replacement_hooks[name].ticket != candidate.ticket:
+            return false
+        match result:
+            case Err(reason):
+                me.activation_diagnostics.push("replacement hook failed for '" + name + "': " + reason)
+                return false
+            case Ok(_):
+                me._store_activation_hook(ExtensionActivationHookEntry(
+                    owner: name, hook: candidate.hook, attempted: true, ran: true))
+                me.replacement_hooks = me.replacement_hooks.remove(name)
+                return true
 
     # Prepare the current generation once. A failed hook records one diagnostic
     # and stays refused until a replacement hook is registered.
@@ -576,7 +623,7 @@ impl ExtensionHost:
         val payload_bytes = payload.byte_len()
         if (me.pending_invocation_items >= EXTENSION_PENDING_INVOCATION_LIMIT or
             payload_bytes > EXTENSION_PENDING_INVOCATION_BYTE_LIMIT - me.pending_invocation_bytes or
-            me.next_invocation_id == EXTENSION_INVOCATION_ID_LIMIT):
+            me.next_invocation_id == EXTENSION_HOST_ID_LIMIT):
             return ExtensionCommandInvocation(
                 id: -1,
                 extension_name: entry.extension_name,
@@ -740,6 +787,8 @@ impl ExtensionHost:
                 me._unregister_context(entry.manifest.name)
                 me._dispose_lifetime(entry.manifest.name)
                 me._cancel_pending_invocations(entry.manifest.name, "extension deactivated")
+                if me.replacement_hooks.contains_key(name):
+                    me.replacement_hooks = me.replacement_hooks.remove(name)
                 # Reset activation hook flag so reactivation runs on a fresh generation.
                 var hi = 0
                 while hi < me.activation_hooks.len():

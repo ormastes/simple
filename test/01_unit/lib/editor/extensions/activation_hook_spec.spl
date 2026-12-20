@@ -154,6 +154,47 @@ describe "extension activation hooks (L6b)":
                 fail(reason)
         expect(_hook_calls).to_equal(1)
 
+    it "refused replacement keeps its live manifest routes and pending invocation":
+        step("publish the first manifest and admit one external invocation")
+        _hook_calls = 0
+        var host = ExtensionHost.new()
+        host.register_manifest(sibling_demo_manifest(), "<live>")
+        host.register_activation_hook("hook-sibling-demo", _counting_hook)
+        host.register_command_handler("hook-sibling-demo", "sibling.ping", "Sibling Ping", sibling_handler)
+        expect(host.activate("hook-sibling-demo")).to_equal(true)
+        expect(host.set_workspace_state("hook-sibling-demo", "kept", "yes")).to_equal(true)
+        val pending = host.dispatch_external_command("sibling.ping", "queued")
+        expect(pending.status).to_equal("pending-runtime")
+        var replacement = sibling_demo_manifest()
+        replacement.contributes_commands = [ExtensionCommand(id: "sibling.next", title: "Next", category: "Demo")]
+
+        step("reject candidate hooks without changing the live owner")
+        var attempt = 0
+        while attempt < 3:
+            host.register_activation_hook("hook-sibling-demo", _failing_hook)
+            host.register_manifest(replacement, "<replacement>")
+            attempt = attempt + 1
+        host.register_manifest(replacement, "<replacement>")
+        expect(host.activation_diagnostic_count()).to_equal(3)
+        expect(host.find_extension("hook-sibling-demo").path).to_equal("<live>")
+        expect(host.get_workspace_state("hook-sibling-demo", "kept")).to_equal("yes")
+        expect(host.command_registered("sibling.ping")).to_equal(true)
+        expect(host.command_registered("sibling.next")).to_equal(false)
+        expect(host.pending_invocation_count()).to_equal(1)
+        match host.dispatch_command("sibling.ping", "live"):
+            case Ok(out): expect(out).to_equal("pong:live")
+            case Err(reason): fail(reason)
+
+        step("publish a prepared replacement and cancel the earlier invocation")
+        host.register_activation_hook("hook-sibling-demo", _counting_hook)
+        host.register_manifest(replacement, "<replacement>")
+        expect(host.find_extension("hook-sibling-demo").path).to_equal("<replacement>")
+        expect(host.command_registered("sibling.next")).to_equal(true)
+        expect(host.pending_invocation_count()).to_equal(0)
+        expect(host.last_runtime_dispatch().invocation_id).to_equal(pending.id)
+        expect(host.last_runtime_dispatch().status).to_equal("cancelled-runtime")
+        expect(_hook_calls).to_equal(2)
+
     it "host stays functional after a failing hook: an unrelated extension still activates and dispatches":
         val host = ExtensionHost.new()
         host.register_manifest(failing_demo_manifest(), "<test>")
