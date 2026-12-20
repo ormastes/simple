@@ -35,17 +35,72 @@ struct WidgetFindStrictResult:
     error: text
     candidates: [text]
 
-var _widget_registry: [WidgetRecord] = []
-var _widget_props_store: [WidgetProp] = []
+struct _WidgetNodeProps:
+    node_id: text
+    props: [WidgetProp]
+    child_ids: [text]
+    has_children_prop: bool
+    children_dirty: bool
+
+val _WIDGET_BUCKET_COUNT: i64 = 256
+
+# 256-bucket array hash tables keyed by widget/node id so lookups and mutations
+# stay O(1) on both the seed interpreter (where large flat Dicts scan linearly)
+# and native Stage-4 builds, without full-store array copies on every write.
+var _widget_reg_buckets: [[WidgetRecord]] = []
+var _widget_prop_buckets: [[_WidgetNodeProps]] = []
+var _widget_site_buckets: [[WidgetProp]] = []
 var _widget_registry_ready: bool = false
 var _widget_props_ready: bool = false
 var _widget_store_revision: i64 = 0
 var _widget_dup_diagnostics: [WidgetDupDiagnostic] = []
 var _widget_dup_ready: bool = false
 var _widget_store_strict: bool = false
-# Construction sites per widget id (empty when the caller never supplied one).
-var _widget_sites: [WidgetProp] = []
 var _widget_sites_ready: bool = false
+
+fn _widget_bucket_for(id: text) -> i64:
+    val n = id.byte_len()
+    if n == 0:
+        return 0
+    var h: i64 = n * 31
+    h = (h * 131 + id.byte_at(0)) & 0x7FFFFFFF
+    h = (h * 131 + id.byte_at(n - 1)) & 0x7FFFFFFF
+    if n > 2:
+        h = (h * 131 + id.byte_at(n / 2)) & 0x7FFFFFFF
+    if n > 5:
+        h = (h * 131 + id.byte_at(5)) & 0x7FFFFFFF
+        h = (h * 131 + id.byte_at(n - 2)) & 0x7FFFFFFF
+    h % _WIDGET_BUCKET_COUNT
+
+fn _ensure_reg_buckets():
+    if not _widget_registry_ready or _widget_reg_buckets.len() != _WIDGET_BUCKET_COUNT:
+        var buckets: [[WidgetRecord]] = []
+        var i = 0
+        while i < _WIDGET_BUCKET_COUNT:
+            buckets.push([])
+            i = i + 1
+        _widget_reg_buckets = buckets
+        _widget_registry_ready = true
+
+fn _ensure_prop_buckets():
+    if not _widget_props_ready or _widget_prop_buckets.len() != _WIDGET_BUCKET_COUNT:
+        var buckets: [[_WidgetNodeProps]] = []
+        var i = 0
+        while i < _WIDGET_BUCKET_COUNT:
+            buckets.push([])
+            i = i + 1
+        _widget_prop_buckets = buckets
+        _widget_props_ready = true
+
+fn _ensure_site_buckets():
+    if not _widget_sites_ready or _widget_site_buckets.len() != _WIDGET_BUCKET_COUNT:
+        var buckets: [[WidgetProp]] = []
+        var i = 0
+        while i < _WIDGET_BUCKET_COUNT:
+            buckets.push([])
+            i = i + 1
+        _widget_site_buckets = buckets
+        _widget_sites_ready = true
 
 fn set_widget_store_strict(flag: bool):
     _widget_store_strict = flag
@@ -85,45 +140,35 @@ fn _record_dup_diagnostic(diag: WidgetDupDiagnostic):
         _widget_dup_diagnostics = [diag]
         _widget_dup_ready = true
         return
-    _widget_dup_diagnostics = _widget_dup_diagnostics.push(diag)
+    _widget_dup_diagnostics.push(diag)
 
 fn _widget_site_of(id: text) -> text:
     if not _widget_sites_ready:
         return ""
+    val b = _widget_bucket_for(id)
+    val bucket = _widget_site_buckets[b]
     var i = 0
-    while i < _widget_sites.len():
-        val entry = _widget_sites[i]
+    while i < bucket.len():
+        val entry = bucket[i]
         if entry.node_id == id:
             return entry.value
         i = i + 1
     return ""
 
 fn _set_widget_site(id: text, site: text):
+    _ensure_site_buckets()
     val entry = WidgetProp(node_id: id, key: "site", value: site)
-    if not _widget_sites_ready:
-        _widget_sites = [entry]
-        _widget_sites_ready = true
-        return
-    val site_len = _widget_sites.len()
-    var replaced = false
-    var scan_idx = 0
-    while scan_idx < site_len:
-        if _widget_sites[scan_idx].node_id == id:
-            replaced = true
-            scan_idx = site_len
-        scan_idx = scan_idx + 1
-    var updated: [WidgetProp] = []
-    var write_idx = 0
-    while write_idx < site_len:
-        val existing = _widget_sites[write_idx]
-        if existing.node_id == id:
-            updated.push(entry)
-        else:
-            updated.push(existing)
-        write_idx = write_idx + 1
-    if not replaced:
-        updated.push(entry)
-    _widget_sites = updated
+    val b = _widget_bucket_for(id)
+    var bucket = _widget_site_buckets[b]
+    var i = 0
+    while i < bucket.len():
+        if bucket[i].node_id == id:
+            bucket[i] = entry
+            _widget_site_buckets[b] = bucket
+            return
+        i = i + 1
+    bucket.push(entry)
+    _widget_site_buckets[b] = bucket
 
 pub fn widget_store_revision() -> i64:
     _widget_store_revision
@@ -158,15 +203,13 @@ fn upsert_widget_record(record: WidgetRecord):
 
 # Upsert with an optional construction-site tag. Returns "" on success or
 # an error message when strict mode refuses a conflicting re-registration.
-# A conflict is a same-id record with a DIFFERENT kind, or a different
-# non-empty construction site. Default (non-strict) mode keeps the legacy
-# replace behavior but records a warning diagnostic instead of staying
-# silent.
 fn upsert_widget_record_at(record: WidgetRecord, site: text) -> text:
     if _widget_registry_ready:
+        val b = _widget_bucket_for(record.id)
+        val bucket = _widget_reg_buckets[b]
         var probe_idx = 0
-        while probe_idx < _widget_registry.len():
-            val existing = _widget_registry[probe_idx]
+        while probe_idx < bucket.len():
+            val existing = bucket[probe_idx]
             if existing.id == record.id:
                 val existing_site = _widget_site_of(record.id)
                 val kind_conflict = existing.kind != record.kind
@@ -183,7 +226,7 @@ fn upsert_widget_record_at(record: WidgetRecord, site: text) -> text:
                     _record_dup_diagnostic(diag)
                     if _widget_store_strict:
                         return _widget_dup_message(diag)
-                probe_idx = _widget_registry.len()
+                probe_idx = bucket.len()
             probe_idx = probe_idx + 1
     if site != "":
         _set_widget_site(record.id, site)
@@ -191,49 +234,41 @@ fn upsert_widget_record_at(record: WidgetRecord, site: text) -> text:
     return ""
 
 fn _upsert_widget_record_raw(record: WidgetRecord):
-    val registry_len = _widget_registry.len()
-    var replaced = false
-    var scan_idx = 0
-    while scan_idx < registry_len:
-        if _widget_registry[scan_idx].id == record.id:
-            replaced = true
-            scan_idx = registry_len
-        scan_idx = scan_idx + 1
-    var updated: [WidgetRecord] = []
-    var write_idx = 0
-    while write_idx < registry_len:
-        val existing = _widget_registry[write_idx]
-        if existing.id == record.id:
-            updated.push(record)
-        else:
-            updated.push(existing)
-        write_idx = write_idx + 1
-    if not replaced:
-        updated.push(record)
-    _widget_registry = updated
-    _widget_registry_ready = true
+    _ensure_reg_buckets()
+    val b = _widget_bucket_for(record.id)
+    var bucket = _widget_reg_buckets[b]
+    var idx = 0
+    while idx < bucket.len():
+        if bucket[idx].id == record.id:
+            bucket[idx] = record
+            _widget_reg_buckets[b] = bucket
+            bump_widget_store_revision()
+            return
+        idx = idx + 1
+    bucket.push(record)
+    _widget_reg_buckets[b] = bucket
     bump_widget_store_revision()
 
 pub fn get_widget_record(id: text) -> WidgetRecord?:
     if not _widget_registry_ready:
         return None
+    val b = _widget_bucket_for(id)
+    val bucket = _widget_reg_buckets[b]
     var i = 0
-    while i < _widget_registry.len():
-        val record = _widget_registry[i]
+    while i < bucket.len():
+        val record = bucket[i]
         if record.id == id:
             return record
         i = i + 1
     return None
 
 fn require_widget_record(id: text) -> WidgetRecord:
-    # Scan the registry directly instead of unwrapping the Optional from
-    # get_widget_record: Option payload match loses the value under the
-    # self-hosted runtime, which made every widget fall back to a default
-    # "panel" record (empty widget shells / empty text mask).
     if _widget_registry_ready:
+        val b = _widget_bucket_for(id)
+        val bucket = _widget_reg_buckets[b]
         var i = 0
-        while i < _widget_registry.len():
-            val record = _widget_registry[i]
+        while i < bucket.len():
+            val record = bucket[i]
             if record.id == id:
                 return record
             i = i + 1
@@ -245,71 +280,150 @@ fn get_widget(id: text) -> WidgetNode?:
     return WidgetNode(id: id)
 
 fn get_widget_child_ids(id: text) -> [text]:
-    return decode_child_ids(get_internal_prop(id, "ui_children"))
+    if not _widget_props_ready:
+        return []
+    val b = _widget_bucket_for(id)
+    val bucket = _widget_prop_buckets[b]
+    var i = 0
+    while i < bucket.len():
+        if bucket[i].node_id == id:
+            return bucket[i].child_ids
+        i = i + 1
+    return []
 
 fn register_widget_child(parent_id: text, child_id: text):
-    val existing = get_widget_child_ids(parent_id)
-    for current_id in existing:
-        if current_id == child_id:
+    _ensure_prop_buckets()
+    val b = _widget_bucket_for(parent_id)
+    var bucket = _widget_prop_buckets[b]
+    var ni = 0
+    while ni < bucket.len():
+        if bucket[ni].node_id == parent_id:
+            var entry = bucket[ni]
+            for current_id in entry.child_ids:
+                if current_id == child_id:
+                    return
+            entry.child_ids.push(child_id)
+            entry.has_children_prop = true
+            entry.children_dirty = true
+            bucket[ni] = entry
+            _widget_prop_buckets[b] = bucket
+            bump_widget_store_revision()
             return
-    val existing_len = existing.len()
-    var updated: [text] = []
-    var i = 0
-    while i < existing_len:
-        updated.push(existing[i])
-        i = i + 1
-    updated.push(child_id)
-    set_internal_prop(parent_id, "ui_children", encode_child_ids(updated))
+        ni = ni + 1
+    bucket.push(_WidgetNodeProps(
+        node_id: parent_id,
+        props: [],
+        child_ids: [child_id],
+        has_children_prop: true,
+        children_dirty: true
+    ))
+    _widget_prop_buckets[b] = bucket
+    bump_widget_store_revision()
 
 pub fn widget_props() -> [WidgetProp]:
     if not _widget_props_ready:
         return []
-    return _widget_props_store
+    var all_props: [WidgetProp] = []
+    var b = 0
+    while b < _widget_prop_buckets.len():
+        val bucket = _widget_prop_buckets[b]
+        var ni = 0
+        while ni < bucket.len():
+            val entry = bucket[ni]
+            for prop in entry.props:
+                all_props.push(prop)
+            if entry.has_children_prop:
+                all_props.push(WidgetProp(
+                    node_id: entry.node_id,
+                    key: "ui_children",
+                    value: encode_child_ids(entry.child_ids)
+                ))
+            ni = ni + 1
+        b = b + 1
+    return all_props
 
 fn set_widget_props(props: [WidgetProp]):
-    _widget_props_store = props
-    _widget_props_ready = true
+    _widget_props_ready = false
+    _ensure_prop_buckets()
+    var i = 0
+    while i < props.len():
+        val p = props[i]
+        set_internal_prop(p.node_id, p.key, p.value)
+        i = i + 1
     bump_widget_store_revision()
 
 fn get_internal_prop(node_id: text, key: text) -> text:
     if not _widget_props_ready:
         return ""
-    var i = 0
-    while i < _widget_props_store.len():
-        val prop = _widget_props_store[i]
-        if prop.node_id == node_id and prop.key == key:
-            return prop.value
-        i = i + 1
+    val b = _widget_bucket_for(node_id)
+    val bucket = _widget_prop_buckets[b]
+    var ni = 0
+    while ni < bucket.len():
+        if bucket[ni].node_id == node_id:
+            val entry = bucket[ni]
+            if key == "ui_children":
+                if not entry.has_children_prop:
+                    return ""
+                return encode_child_ids(entry.child_ids)
+            var pi = 0
+            while pi < entry.props.len():
+                val prop = entry.props[pi]
+                if prop.key == key:
+                    return prop.value
+                pi = pi + 1
+            return ""
+        ni = ni + 1
     return ""
 
 fn set_internal_prop(node_id: text, key: text, value: text):
-    val new_prop = WidgetProp(node_id: node_id, key: key, value: value)
-    if not _widget_props_ready:
-        _widget_props_store = [new_prop]
-        _widget_props_ready = true
-        bump_widget_store_revision()
-        return
-    val prop_len = _widget_props_store.len()
-    var replaced = false
-    var scan_idx = 0
-    while scan_idx < prop_len:
-        val prop = _widget_props_store[scan_idx]
-        if prop.node_id == node_id and prop.key == key:
-            replaced = true
-            scan_idx = prop_len
-        scan_idx = scan_idx + 1
-    var props: [WidgetProp] = []
-    var write_idx = 0
-    while write_idx < prop_len:
-        val prop = _widget_props_store[write_idx]
-        if prop.node_id == node_id and prop.key == key:
-            props.push(new_prop)
-        else:
-            props.push(prop)
-        write_idx = write_idx + 1
-    if not replaced:
-        props.push(new_prop)
-    _widget_props_store = props
+    _ensure_prop_buckets()
+    val b = _widget_bucket_for(node_id)
+    var bucket = _widget_prop_buckets[b]
+    var ni = 0
+    while ni < bucket.len():
+        if bucket[ni].node_id == node_id:
+            var entry = bucket[ni]
+            if key == "ui_children":
+                entry.child_ids = decode_child_ids(value)
+                entry.has_children_prop = true
+                entry.children_dirty = false
+                bucket[ni] = entry
+                _widget_prop_buckets[b] = bucket
+                bump_widget_store_revision()
+                return
+            val new_prop = WidgetProp(node_id: node_id, key: key, value: value)
+            var pi = 0
+            while pi < entry.props.len():
+                if entry.props[pi].key == key:
+                    entry.props[pi] = new_prop
+                    bucket[ni] = entry
+                    _widget_prop_buckets[b] = bucket
+                    bump_widget_store_revision()
+                    return
+                pi = pi + 1
+            entry.props.push(new_prop)
+            bucket[ni] = entry
+            _widget_prop_buckets[b] = bucket
+            bump_widget_store_revision()
+            return
+        ni = ni + 1
+    if key == "ui_children":
+        bucket.push(_WidgetNodeProps(
+            node_id: node_id,
+            props: [],
+            child_ids: decode_child_ids(value),
+            has_children_prop: true,
+            children_dirty: false
+        ))
+    else:
+        bucket.push(_WidgetNodeProps(
+            node_id: node_id,
+            props: [WidgetProp(node_id: node_id, key: key, value: value)],
+            child_ids: [],
+            has_children_prop: false,
+            children_dirty: false
+        ))
+    _widget_prop_buckets[b] = bucket
     bump_widget_store_revision()
 
 fn encode_child_ids(ids: [text]) -> text:
@@ -338,7 +452,7 @@ fn _collect_widget_id_paths(node: WidgetNode, prefix: text) -> [WidgetProp]:
     var out: [WidgetProp] = [WidgetProp(node_id: node.id, key: "path", value: path)]
     for child in node.children():
         for entry in _collect_widget_id_paths(child, path):
-            out = out.push(entry)
+            out.push(entry)
     return out
 
 fn _find_widget_strict_in(root: WidgetNode, target_id: text) -> WidgetFindStrictResult:
@@ -353,7 +467,7 @@ fn _find_widget_strict_in(root: WidgetNode, target_id: text) -> WidgetFindStrict
         var paths: [text] = []
         for entry in entries:
             if entry.node_id == target_id:
-                paths = paths.push(entry.value)
+                paths.push(entry.value)
         val joined_paths = paths.join(", ")
         return WidgetFindStrictResult(
             found: false,
@@ -372,7 +486,7 @@ fn _find_widget_strict_in(root: WidgetNode, target_id: text) -> WidgetFindStrict
                     if s == entry.node_id:
                         seen = true
                 if not seen:
-                    suggestions = suggestions.push(entry.node_id)
+                    suggestions.push(entry.node_id)
     var msg = "unknown widget id '{target_id}'"
     if suggestions.len() > 0:
         val joined_suggestions = suggestions.join(", ")
@@ -383,14 +497,7 @@ impl WidgetNode:
     static fn new(id: text, kind: text) -> WidgetNode:
         val handle = WidgetNode(id: id)
         upsert_widget_record(default_widget_record(id, kind))
-        # The widget record store is process-global and keyed only by id, but
-        # `ui_children` is a PROP, so upsert_widget_record above does not touch
-        # it. Without this reset a second tree that reuses an id inherits the
-        # first tree's children and `add_child` APPENDS to them: building
-        # column("root", [button]) after column("root", [text_field]) yielded
-        # [root, name, run-action], hit-testing the button slot returned the
-        # stale text_field, and the button action never fired. A freshly
-        # constructed node has no children by definition.
+        # A freshly constructed node starts with an empty child list.
         set_internal_prop(id, "ui_children", "")
         return handle
 
@@ -436,17 +543,22 @@ impl WidgetNode:
         return get_internal_prop(self.id, parse_semantic_prop(key)) != ""
 
     fn prop_keys() -> [text]:
-        var key_count = 0
-        for prop in _widget_props_store:
-            if prop.node_id == self.id and prop.key != "ui_children":
-                key_count = key_count + 1
-        if key_count == 0:
+        if not _widget_props_ready:
             return []
-        var keys: [text] = []
-        for prop in _widget_props_store:
-            if prop.node_id == self.id and prop.key != "ui_children":
-                keys.push(prop.key)
-        return keys
+        val b = _widget_bucket_for(self.id)
+        val bucket = _widget_prop_buckets[b]
+        var ni = 0
+        while ni < bucket.len():
+            if bucket[ni].node_id == self.id:
+                val entry = bucket[ni]
+                if entry.props.len() == 0:
+                    return []
+                var keys: [text] = []
+                for prop in entry.props:
+                    keys.push(prop.key)
+                return keys
+            ni = ni + 1
+        return []
 
     fn children() -> [WidgetNode]:
         val child_ids = get_widget_child_ids(self.id)
@@ -454,28 +566,19 @@ impl WidgetNode:
             return []
         var result: [WidgetNode] = []
         for id in child_ids:
-            # WidgetNode is an id handle; construct it directly instead of
-            # unwrapping the Optional (Option payload match loses the value
-            # under the self-hosted runtime, yielding identity-less id:""
-            # children — the empty-widget-shell / empty-text-mask bug).
             result.push(WidgetNode(id: id))
         return result
 
     fn child_count() -> i32:
-        var count: i32 = 0
-        for id in get_widget_child_ids(self.id):
-            count = count + 1
-        return count
+        return get_widget_child_ids(self.id).len().to_i32()
 
     fn child_at(index: i32) -> WidgetNode?:
         if index < 0:
             return None
-        var i: i32 = 0
-        for id in get_widget_child_ids(self.id):
-            if i == index:
-                return get_widget(id)
-            i = i + 1
-        return None
+        val child_ids = get_widget_child_ids(self.id)
+        if index.to_i64() >= child_ids.len():
+            return None
+        return get_widget(child_ids[index.to_i64()])
 
     fn find_by_id(target_id: text) -> WidgetNode?:
         if self.id == target_id:
