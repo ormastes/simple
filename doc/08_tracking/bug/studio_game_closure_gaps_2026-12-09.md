@@ -40,26 +40,22 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    session, so a removed id is not re-issued (ids removed in an earlier session
    are unknown — limit); payload stacks are trimmed with the 100-label
    `CommandHistory` window.
-3. **Play-Here is 2D-only — PARTLY FIXED 2026-12-10.** `play_here_start`
-   (`scene_authoring.spl:259`) always opens `std.game2d.GameTest`; on a 3D
-   manifest it returned `GAME-DIM-001 Game2D requires dimension 2, got 3`
-   (reproduced on the seed). New entry
-   `play_here_start_at` / `play_here_start_at_point` in
-   `src/lib/nogc_sync_mut/editor/play_here_dispatch.spl` branches on
-   `manifest.dimension`: 2D delegates unchanged to `play_here_start()`;
-   3D opens the existing headless `GameTest3D` (Sky Steps rules) and places
-   the motor and a fresh `CameraRig3D` at the chosen entity or point; other
-   dimensions -> `GAME-PLAYHERE-001`, unknown entity -> `-002`, non-finite
-   point -> `-003`. Specs: `test/01_unit/lib/editor/play_here_3d_spec.spl`
-   (5/5: start transform, deterministic 30-tick free fall
-   `y_N = y0 + g dt^2 N(N+1)/2`, generalization to another entity / point /
-   move input / 45 ticks, 2D parity, named refusals). Still open:
-   (a) 2D Play-Here cannot start at an entity (`GAME-PLAYHERE-004`); unblock:
-   a `GameTest` reset-at API in `game2d_host.spl`. (b) The editor UI does not
-   call the new entry yet; `scene_authoring.spl` is under PR #15816, so the
-   entry lives in a sibling module and is not re-exported from
-   `editor/__init__.spl`. Unblock: route `play_here_start` through
-   `play_here_start_at(doc, "")` once #15816 lands.
+3. **(FIXED 2026-12-20, PR #18742 `d1f5b4c6e59`) Play-Here supports both 2D and 3D entity/point placement, unsaved edits, editor re-export, and Studio command dispatch.**
+   - `play_here_start_at` / `play_here_start_at_point` in
+     `src/lib/nogc_sync_mut/editor/play_here_dispatch.spl` now handle both 2D
+     (`_start_2d_at`, `doc.play_here_start_live()`, exact player reset,
+     `GAME-PLAYHERE-002`/`-003` refusals) and 3D (`Game3D.open_from_scene_desc`
+     for unsaved edits + `CameraRig3D` reset).
+   - Re-exported `PlayHereAt`, `play_here_start_at`,
+     `play_here_start_at_point`, `play_here_stop_at` from
+     `src/lib/nogc_sync_mut/editor/__init__.spl`.
+   - Updated `src/lib/editor/extensions/builtin/game_studio_ext.spl` with
+     title `"Play Here (2D/3D)"` and fail-closed
+     `game_studio_dispatch_command` (`open`/`save`/`play_here`/`export`).
+   - Verified by `test/01_unit/lib/editor/play_here_3d_spec.spl` (7/7),
+     `test/01_unit/app/ide/studio_profile_spec.spl` (9/9),
+     `test/01_unit/lib/editor/studio_game_closure_spec.spl` (7/7), and
+     `test/01_unit/lib/editor/studio_scene_entity_edit_spec.spl` (8/8).
 4. **(FIXED 2026-12-20, PR #18704 `0a6dc034ed3`) Play-Here plays unsaved edits from `to_scene_desc()`.**
    Implemented `EditorSceneDocument.play_here_start_live` in
    `src/lib/nogc_sync_mut/editor/scene_authoring.spl` backed by

@@ -719,6 +719,40 @@ fn runtime_symbol_table_crypto_v2_contracts_resolve_exact_providers() {
 
 #[cfg(all(test, feature = "runtime-symbol-table"))]
 #[test]
+fn runtime_symbol_table_tls13_ed25519_simd_row_contracts_resolve_exact_providers() {
+    for (name, expected) in [
+        ("rt_sha256", value::rt_sha256 as *const u8),
+        ("rt_ed25519_sign_seed", value::rt_ed25519_sign_seed as *const u8),
+        ("rt_tls13_ed25519_sign", value::rt_tls13_ed25519_sign as *const u8),
+        ("rt_tls13_x25519_public_key", value::rt_tls13_x25519_public_key as *const u8),
+        ("rt_tls13_x25519_shared_secret", value::rt_tls13_x25519_shared_secret as *const u8),
+        ("rt_tls13_hkdf_extract", value::rt_tls13_hkdf_extract as *const u8),
+        ("rt_tls13_hkdf_extract_into", value::rt_tls13_hkdf_extract_into as *const u8),
+        ("rt_tls13_hkdf_expand_into", value::rt_tls13_hkdf_expand_into as *const u8),
+        ("rt_tls13_hkdf_expand_label", value::rt_tls13_hkdf_expand_label as *const u8),
+        ("rt_tls13_hkdf_expand_label_into", value::rt_tls13_hkdf_expand_label_into as *const u8),
+        ("rt_tls13_hkdf_expand_label_derived", value::rt_tls13_hkdf_expand_label_derived as *const u8),
+        ("rt_tls13_hkdf_expand_label_key", value::rt_tls13_hkdf_expand_label_key as *const u8),
+        ("rt_tls13_hkdf_expand_label_iv", value::rt_tls13_hkdf_expand_label_iv as *const u8),
+        ("rt_tls13_hkdf_expand_label_finished", value::rt_tls13_hkdf_expand_label_finished as *const u8),
+        ("rt_tls13_hkdf_expand_label_client_hs", value::rt_tls13_hkdf_expand_label_client_hs as *const u8),
+        ("rt_tls13_hkdf_expand_label_server_hs", value::rt_tls13_hkdf_expand_label_server_hs as *const u8),
+        ("rt_tls13_hkdf_expand_label_client_app", value::rt_tls13_hkdf_expand_label_client_app as *const u8),
+        ("rt_tls13_hkdf_expand_label_server_app", value::rt_tls13_hkdf_expand_label_server_app as *const u8),
+        ("rt_simd_fill_row_u32", value::rt_simd_fill_row_u32 as *const u8),
+        ("rt_simd_copy_row_u32", value::rt_simd_copy_row_u32 as *const u8),
+    ] {
+        let matches: Vec<_> = RUNTIME_SYMBOL_ENTRIES
+            .iter()
+            .filter(|entry| entry.name == name)
+            .collect();
+        assert_eq!(matches.len(), 1, "{name} must appear exactly once in RUNTIME_SYMBOL_ENTRIES");
+        assert_eq!(matches[0].ptr, expected, "{name} resolved to a different provider");
+    }
+}
+
+#[cfg(all(test, feature = "runtime-symbol-table"))]
+#[test]
 fn runtime_symbol_table_file_lock_contracts_resolve_exact_providers() {
     for (name, expected) in [
         ("rt_file_lock", value::sffi::file_io::rt_file_lock as *const u8),

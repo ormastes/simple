@@ -1,0 +1,111 @@
+# @tag:unix
+"""Reproducer spec for hosted native-link unbacked @extern refusal (including EXTRA_KEEP collisions) and incremental.spl dual-backed mtime/SHA-256 replacement (bug #77)."""
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_exists, file_write}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use std.nogc_sync_mut.io.process_ops.{shell}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+
+@unsafe(reason: "verify dual-backed runtime file mtime query ABI", capabilities: [ffi])
+extern fn rt_file_modified_time(path: text) -> i64
+@unsafe(reason: "verify dual-backed runtime text-to-bytes ABI", capabilities: [ffi])
+extern fn rt_text_to_bytes(s: text) -> [u8]
+@unsafe(reason: "verify dual-backed runtime SHA-256 byte digest ABI", capabilities: [ffi])
+extern fn rt_tls13_sha256(data: [u8]) -> [u8]
+
+fn _nibble_hex(n: i64) -> text:
+    match n:
+        0: "0"
+        1: "1"
+        2: "2"
+        3: "3"
+        4: "4"
+        5: "5"
+        6: "6"
+        7: "7"
+        8: "8"
+        9: "9"
+        10: "a"
+        11: "b"
+        12: "c"
+        13: "d"
+        14: "e"
+        _: "f"
+
+fn _sha256_hex_via_dual_runtime(content: text) -> text:
+    var digest: [u8] = []
+    unsafe(capabilities: [ffi]):
+        digest = rt_tls13_sha256(rt_text_to_bytes(content))
+    var out = ""
+    var i = 0
+    while i < digest.len():
+        val b = digest[i].to_i64() & 0xff
+        out = out + _nibble_hex((b >> 4) & 0x0f) + _nibble_hex(b & 0x0f)
+        i = i + 1
+    out
+
+fn _simple_bin_prefix() -> text:
+    "SIMPLE_BIN=\"\"; for cand in \"$SIMPLE_BINARY\" \"$(readlink -f /proc/$PPID/exe 2>/dev/null || true)\" bin/local/simple bin/simple; do if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then SIMPLE_BIN=\"$cand\"; break; fi; done; "
+
+describe "hosted unbacked extern refusal and incremental.spl dual-backed replacement":
+    it "refuses unbacked user externs, EXTRA_KEEP-colliding externs, and unbacked rt_ externs in hosted native builds":
+        step("prepare hosted native-compile probes for non-rt, @extern, EXTRA_KEEP collision, and rt_ unbacked symbols")
+        val work = "build/tmp/c3a_77_repro_{getpid()}"
+        dir_create_all(work)
+
+        file_write("{work}/user_kw.spl", "@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn c3a_unbacked_user_kw_probe(x: i64) -> i64\n\nfn main() -> i64:\n    unsafe(capabilities: [ffi]):\n        c3a_unbacked_user_kw_probe(7)\n")
+        file_write("{work}/user_at.spl", "@extern\nfn c3a_unbacked_user_at_probe(x: i64) -> i64\n\nfn main() -> i64:\n    c3a_unbacked_user_at_probe(7)\n")
+        file_write("{work}/extra_keep_collision.spl", "@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn parse_leak_dump(x: i64) -> i64\n\nfn main() -> i64:\n    unsafe(capabilities: [ffi]):\n        parse_leak_dump(1)\n")
+        file_write("{work}/rt_missing.spl", "@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn rt_c3a_unbacked_probe_77(x: i64) -> i64\n\nfn main() -> i64:\n    unsafe(capabilities: [ffi]):\n        rt_c3a_unbacked_probe_77(1)\n")
+
+        step("verify hosted --native compile fails closed without emitting any executable binary")
+        val r_kw = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/user_kw.spl --native -o " + work + "/user_kw_bin 2>&1")
+        val r_at = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/user_at.spl --native -o " + work + "/user_at_bin 2>&1")
+        val r_extra = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/extra_keep_collision.spl --native -o " + work + "/extra_bin 2>&1")
+        val r_rt = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" compile " + work + "/rt_missing.spl --native -o " + work + "/rt_bin 2>&1")
+
+        val kw_bin_exists = file_exists("{work}/user_kw_bin")
+        val at_bin_exists = file_exists("{work}/user_at_bin")
+        val extra_bin_exists = file_exists("{work}/extra_bin")
+        val rt_bin_exists = file_exists("{work}/rt_bin")
+
+        step("verify interpreter also refuses unbacked extern execution")
+        val r_interp = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" run " + work + "/rt_missing.spl --mode=interpreter 2>&1")
+        dir_remove_all(work)
+
+        expect(r_kw.exit_code != 0).to_equal(true)
+        expect(r_at.exit_code != 0).to_equal(true)
+        expect(r_extra.exit_code != 0).to_equal(true)
+        expect(r_rt.exit_code != 0).to_equal(true)
+        expect(r_interp.exit_code != 0).to_equal(true)
+        expect(kw_bin_exists).to_equal(false)
+        expect(at_bin_exists).to_equal(false)
+        expect(extra_bin_exists).to_equal(false)
+        expect(rt_bin_exists).to_equal(false)
+
+    it "computes real mtime and NIST SHA-256 hex digests via the dual-backed externs wired into incremental.spl":
+        step("write scratch file and query mtime + SHA-256 hex across interpreter and JIT")
+        val work = "build/tmp/c3a_77_incr_{getpid()}"
+        dir_create_all(work)
+        val sample = "{work}/sample.spl"
+        file_write(sample, "abc")
+
+        var mtime: i64 = -1
+        var missing_mtime: i64 = 0
+        unsafe(capabilities: [ffi]):
+            mtime = rt_file_modified_time(sample)
+            missing_mtime = rt_file_modified_time("{work}/does_not_exist.spl")
+
+        expect(mtime).to_be_greater_than(0)
+        expect(missing_mtime).to_be_less_than(0)
+        expect(_sha256_hex_via_dual_runtime("abc")).to_equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        val jit_probe = "@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn rt_file_modified_time(path: text) -> i64\n@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn rt_text_to_bytes(s: text) -> [u8]\n@unsafe(reason: \"probe\", capabilities: [ffi])\nextern fn rt_tls13_sha256(data: [u8]) -> [u8]\n\nfn main() -> i64:\n    var mt: i64 = -1\n    var dig: [u8] = []\n    unsafe(capabilities: [ffi]):\n        mt = rt_file_modified_time(\"" + sample + "\")\n        dig = rt_tls13_sha256(rt_text_to_bytes(\"abc\"))\n    if mt <= 0 or dig.len() != 32 or dig[0] != 0xbau8 or dig[31] != 0xadu8:\n        return 1\n    print(\"C3A_INCR_JIT_OK\")\n    0\n"
+        file_write("{work}/jit_incr.spl", jit_probe)
+        val jit_res = shell(_simple_bin_prefix() + "SIMPLE_LIB=src SIMPLE_JIT_STRICT=1 SIMPLE_RUST_SEED_WARNING=0 \"$SIMPLE_BIN\" run " + work + "/jit_incr.spl --mode=jit 2>&1")
+        dir_remove_all(work)
+
+        expect(jit_res.exit_code).to_equal(0)
+        expect(jit_res.stdout).to_contain("C3A_INCR_JIT_OK")

@@ -15,7 +15,8 @@
 | M2 (Wave 1–2) — Event routing, picking, audio bus, replay/diag, A19–A24 mechanics, host & Studio Play-Here hardening | `done` | Merged PR #18704 (`0a6dc034ed3`) |
 | M3 (Wave 3–4) — Games G1–G4 + category benchmark exercises & standalone examples | `done` | Merged PR #18709 (`d51bbbb7611`) |
 | M4 (Wave 5) — G5–G8, release matrix spec, qualification report & SDN receipt | `done` | Merged PR #18712 (`62e327df90a` / `ae2620049ea`) |
-| Tracking DB sync — Bug shard, 5 v2 TODOs, Studio gaps closure | `done` | Bug `game_sdk_live_web_window_and_vulkan_present_2026-12-20`; TODOs `1571`–`1575`; `studio_game_closure_gaps_2026-12-09.md` gaps 2/4/6 fixed |
+| Tracking DB sync — Bug shard, 5 v2 TODOs, Studio gaps closure | `done` | Merged PR #18729 (`4ef0a210a38`); Bug `game_sdk_live_web_window_and_vulkan_present_2026-12-20`; TODOs `1571`–`1575` |
+| Parallel Lanes 1–4 — Live Vulkan host, Studio Play-Here, Public Catalog/Export, Perf/Soak/RC.74 | `done` | PR #18741 (`b4ca015cda2`), #18742 (`d1f5b4c6e59`), #18743 (`5330534d1b5`), #18746 (`1cd078e9a27`); Studio gaps 2/3/4/6 all fixed |
 
 ## Host Environment Notes
 - Linux `aarch64` (`spark-f0ce`), Vulkan 1.4.312 (`NVIDIA GB10`) + `llvmpipe` (1.4.318).

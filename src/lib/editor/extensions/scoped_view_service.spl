@@ -81,12 +81,31 @@ impl ScopedViewServiceRegistry:
         if extension_id == "" or service_id == "":
             return Err("extension_id and service_id must not be empty")
         val idx = self._find_provider_idx(service_id)
-        val entry = _ServiceProviderEntry(extension_id: extension_id, service_id: service_id, major_version: major_version)
         if idx >= 0:
-            self.providers[idx] = entry
-        else:
-            self.providers.push(entry)
+            val existing = self.providers[idx]
+            return Err("duplicate_service_provider: service={service_id} owner={existing.extension_id} attempted_by={extension_id}")
+        val entry = _ServiceProviderEntry(extension_id: extension_id, service_id: service_id, major_version: major_version)
+        self.providers.push(entry)
         Ok(())
+
+    me revoke_handle(handle_id: text) -> Result<(), text>:
+        var i: i64 = 0
+        while i < self.handles.len():
+            if self.handles[i].handle_id == handle_id:
+                if self.handles[i].revoked:
+                    return Err("handle_already_revoked: {handle_id}")
+                var h = self.handles[i]
+                h.revoked = true
+                self.handles[i] = h
+                return Ok(())
+            i = i + 1
+        Err("handle_not_found: {handle_id}")
+
+    fn is_handle_active(handle_id: text) -> bool:
+        for h in self.handles:
+            if h.handle_id == handle_id:
+                return not h.revoked
+        false
 
     me acquire_service(extension_id: text, service_id: text, required_major: Count, principal_id: text, tab_id: text) -> Result<ScopedServiceHandle, text>:
         val pidx = self._find_provider_idx(service_id)
@@ -197,7 +216,21 @@ impl ScopedViewServiceRegistry:
         self.presenters[pidx] = st
         Ok(st)
 
+    me drain_extension_commands(extension_id: text) -> Count:
+        var drained: i64 = 0
+        var pi: i64 = 0
+        while pi < self.presenters.len():
+            if self.presenters[pi].extension_id == extension_id:
+                var st = self.presenters[pi]
+                drained = drained + st.in_flight_commands.value
+                st.in_flight_commands = Count(value: 0)
+                self.presenters[pi] = st
+            pi = pi + 1
+        Count(value: drained)
+
     me deactivate_extension(extension_id: text):
+        val _drained = self.drain_extension_commands(extension_id)
+
         var kept_handles: [ScopedServiceHandle] = []
         for h in self.handles:
             if h.extension_id != extension_id:
@@ -210,14 +243,11 @@ impl ScopedViewServiceRegistry:
                 kept_atts.push(a)
         self.attachments = kept_atts
 
-        var pi: i64 = 0
-        while pi < self.presenters.len():
-            if self.presenters[pi].extension_id == extension_id:
-                var st = self.presenters[pi]
-                st.loaded = false
-                st.in_flight_commands = Count(value: 0)
-                self.presenters[pi] = st
-            pi = pi + 1
+        var kept_presenters: [VisualPresenterState] = []
+        for p in self.presenters:
+            if p.extension_id != extension_id:
+                kept_presenters.push(p)
+        self.presenters = kept_presenters
 
         var kept_provs: [_ServiceProviderEntry] = []
         for p in self.providers:
