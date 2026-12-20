@@ -1,8 +1,10 @@
+#![allow(primitive_api)] # Extension registry retains existing primitive ID/count API with O(1) slot indexes
 # Extension Registries — typed command handlers, event listeners, and the
 # language/provider index (moved out of the host internals).
 #
 # Conflict policy: first registration wins; later duplicates are ignored and
 # recorded as diagnostics. Ordering is stable (insertion order).
+# Lookups use O(1) Dict indexes alongside insertion-ordered arrays.
 #
 # Provides: CommandRegistration, CommandRegistry, EventListenerRegistry,
 #           LanguageRegistration, LanguageIndex.
@@ -20,11 +22,20 @@ class CommandRegistration:
 
 class CommandRegistry:
     entries: [CommandRegistration]
+    id_to_slot: Dict<text, i64>
     conflicts: [text]
     next_id: i64
 
     static fn new() -> CommandRegistry:
-        CommandRegistry(entries: [], conflicts: [], next_id: 0)
+        CommandRegistry(entries: [], id_to_slot: {}, conflicts: [], next_id: 0)
+
+    me _rebuild_cmd_index():
+        var idx: Dict<text, i64> = {}
+        var i: i64 = 0
+        while i < self.entries.len().to_i64():
+            idx[self.entries[i].command_id] = i
+            i = i + 1
+        self.id_to_slot = idx
 
     # First registration wins. A duplicate id is NOT stored; it is recorded
     # in `conflicts` and the returned Disposable (kind "command-conflict")
@@ -33,14 +44,14 @@ class CommandRegistry:
                 handler_fn: fn(text) -> Result<text, text>) -> Disposable:
         val disposable_id = "cmd-" + self.next_id.to_text()
         self.next_id = self.next_id + 1
-        var i = 0
-        while i < self.entries.len():
-            if self.entries[i].command_id == command_id:
-                self.conflicts = self.conflicts.push(
-                    "duplicate command id '" + command_id + "': kept '" +
-                    self.entries[i].owner + "', ignored '" + owner + "'")
-                return Disposable(id: disposable_id, kind: "command-conflict", owner: owner)
-            i = i + 1
+        if self.id_to_slot.contains_key(command_id):
+            val existing_slot = self.id_to_slot[command_id]
+            val existing_owner = self.entries[existing_slot].owner
+            self.conflicts = self.conflicts.push(
+                "duplicate command id '" + command_id + "': kept '" +
+                existing_owner + "', ignored '" + owner + "'")
+            return Disposable(id: disposable_id, kind: "command-conflict", owner: owner)
+        val slot = self.entries.len().to_i64()
         self.entries = self.entries.push(CommandRegistration(
             command_id: command_id,
             owner: owner,
@@ -48,26 +59,24 @@ class CommandRegistry:
             handler_fn: handler_fn,
             disposable_id: disposable_id
         ))
+        self.id_to_slot[command_id] = slot
         Disposable(id: disposable_id, kind: "command", owner: owner)
 
     fn has(self, command_id: text) -> bool:
-        for entry in self.entries:
-            if entry.command_id == command_id:
-                return true
-        false
+        self.id_to_slot.contains_key(command_id)
 
     fn owner_of(self, command_id: text) -> text:
-        for entry in self.entries:
-            if entry.command_id == command_id:
-                return entry.owner
+        if self.id_to_slot.contains_key(command_id):
+            val slot = self.id_to_slot[command_id]
+            return self.entries[slot].owner
         ""
 
-    # Execute the registered handler for a command.
+    # Execute the registered handler for a command in O(1) lookup.
     me run(command_id: text, payload: text) -> Result<text, text>:
-        for entry in self.entries:
-            if entry.command_id == command_id:
-                val callback = entry.handler_fn
-                return callback(payload)
+        if self.id_to_slot.contains_key(command_id):
+            val slot = self.id_to_slot[command_id]
+            val callback = self.entries[slot].handler_fn
+            return callback(payload)
         Err("no handler registered for command '" + command_id + "'")
 
     me dispose(disposable_id: text) -> bool:
@@ -79,6 +88,8 @@ class CommandRegistry:
             else:
                 kept.push(entry)
         self.entries = kept
+        if removed:
+            self._rebuild_cmd_index()
         removed
 
     me dispose_owner(owner: text) -> i64:
@@ -90,6 +101,8 @@ class CommandRegistry:
             else:
                 kept.push(entry)
         self.entries = kept
+        if removed > 0:
+            self._rebuild_cmd_index()
         removed
 
     # Stable insertion order.
@@ -115,28 +128,51 @@ class EventListenerRegistration:
 
 class EventListenerRegistry:
     entries: [EventListenerRegistration]
+    topic_slots: Dict<text, [i64]>
     next_id: i64
 
     static fn new() -> EventListenerRegistry:
-        EventListenerRegistry(entries: [], next_id: 0)
+        EventListenerRegistry(entries: [], topic_slots: {}, next_id: 0)
+
+    me _rebuild_topic_index():
+        var idx: Dict<text, [i64]> = {}
+        var i: i64 = 0
+        while i < self.entries.len().to_i64():
+            val topic = self.entries[i].event
+            var slots: [i64] = if idx.contains_key(topic): idx[topic] else: []
+            slots = slots.push(i)
+            idx[topic] = slots
+            i = i + 1
+        self.topic_slots = idx
 
     me add(owner: text, event: text, handler_fn: fn(text)) -> Disposable:
         val disposable_id = "lsn-" + self.next_id.to_text()
         self.next_id = self.next_id + 1
+        val slot = self.entries.len().to_i64()
         self.entries = self.entries.push(EventListenerRegistration(
             owner: owner,
             event: event,
             handler_fn: handler_fn,
             disposable_id: disposable_id
         ))
+        var slots: [i64] = if self.topic_slots.contains_key(event): self.topic_slots[event] else: []
+        slots = slots.push(slot)
+        self.topic_slots[event] = slots
         Disposable(id: disposable_id, kind: "listener", owner: owner)
 
-    # Invoke every listener registered for `event`; returns how many ran.
+    # Invoke every listener registered for `event` (or wildcard `"*"`) using topic buckets.
     me deliver(event: text, payload: text) -> i64:
         var delivered = 0
-        for entry in self.entries:
-            if entry.event == event or entry.event == "*":
-                val callback = entry.handler_fn
+        if self.topic_slots.contains_key(event):
+            val slots = self.topic_slots[event]
+            for slot in slots:
+                val callback = self.entries[slot].handler_fn
+                callback(payload)
+                delivered = delivered + 1
+        if event != "*" and self.topic_slots.contains_key("*"):
+            val wslots = self.topic_slots["*"]
+            for slot in wslots:
+                val callback = self.entries[slot].handler_fn
                 callback(payload)
                 delivered = delivered + 1
         delivered
@@ -150,6 +186,8 @@ class EventListenerRegistry:
             else:
                 kept.push(entry)
         self.entries = kept
+        if removed:
+            self._rebuild_topic_index()
         removed
 
     me dispose_owner(owner: text) -> i64:
@@ -161,6 +199,8 @@ class EventListenerRegistry:
             else:
                 kept.push(entry)
         self.entries = kept
+        if removed > 0:
+            self._rebuild_topic_index()
         removed
 
     fn count(self) -> i64:
@@ -175,9 +215,18 @@ struct LanguageRegistration:
 
 class LanguageIndex:
     entries: [LanguageRegistration]
+    ext_to_lang: Dict<text, text>
 
     static fn new() -> LanguageIndex:
-        LanguageIndex(entries: [])
+        LanguageIndex(entries: [], ext_to_lang: {})
+
+    me _rebuild_ext_index():
+        var idx: Dict<text, text> = {}
+        for entry in self.entries:
+            for ext in entry.extensions:
+                if not idx.contains_key(ext):
+                    idx[ext] = entry.language_id
+        self.ext_to_lang = idx
 
     me register(owner: text, language_id: text, extensions: [text]):
         self.entries = self.entries.push(LanguageRegistration(
@@ -185,6 +234,9 @@ class LanguageIndex:
             language_id: language_id,
             extensions: extensions
         ))
+        for ext in extensions:
+            if not self.ext_to_lang.contains_key(ext):
+                self.ext_to_lang[ext] = language_id
 
     me remove_owner(owner: text) -> i64:
         var removed = 0
@@ -195,13 +247,13 @@ class LanguageIndex:
             else:
                 kept.push(entry)
         self.entries = kept
+        if removed > 0:
+            self._rebuild_ext_index()
         removed
 
     fn language_for_file_ext(self, file_ext: text) -> text:
-        for entry in self.entries:
-            for ext in entry.extensions:
-                if ext == file_ext:
-                    return entry.language_id
+        if self.ext_to_lang.contains_key(file_ext):
+            return self.ext_to_lang[file_ext]
         ""
 
     fn count(self) -> i64:

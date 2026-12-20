@@ -1,0 +1,524 @@
+#![allow(primitive_api)] # Extension lifecycle state machine, generation leases, fault quarantine & reverse scope disposal
+# Extension Lifecycle Kernel (PH-02, PH-03)
+#
+# Provides staged activation, concurrent single-ticket deduplication, atomic
+# hot-replacement cutover/rollback, stale-generation completion rejection,
+# distinct expected-error vs host-fault accounting, and reverse-order scope disposal.
+
+enum ExtensionLifecycleState:
+    Indexed
+    Preparing
+    Active
+    Retiring
+    Disposed
+    Failed
+    Quarantined
+
+enum ExtensionOutcomeKind:
+    Ok
+    ValidationRefusal
+    UnsupportedVersion
+    NotReady
+    NotAuthorized
+    Stale
+    Cancelled
+    Backpressure
+    IoFailure
+    Timeout
+    HostFault
+
+enum ScopeKind:
+    Application
+    Workbench
+    DocumentOrSession
+    Surface
+    Request
+
+struct ExtensionGenerationRecord:
+    extension_id: text
+    scope_id: text
+    generation: u64
+    state: ExtensionLifecycleState
+    manifest_digest: text
+    active_leases: i64
+    host_faults: i64
+    expected_errors: i64
+    last_reason: text
+
+struct ActivationTicket:
+    extension_id: text
+    scope_id: text
+    generation: u64
+    in_progress: bool
+    waiter_count: i64
+
+struct ScopeDisposableEntry:
+    owner_scope: ScopeKind
+    scope_id: text
+    resource_id: text
+    disposed: bool
+
+fn _is_fault_kind(kind: ExtensionOutcomeKind) -> bool:
+    match kind:
+        case ExtensionOutcomeKind.HostFault: return true
+        case ExtensionOutcomeKind.Timeout: return true
+        case _: return false
+
+fn _scope_rank(scope: ScopeKind) -> i32:
+    match scope:
+        case ScopeKind.Request: return 5
+        case ScopeKind.Surface: return 4
+        case ScopeKind.DocumentOrSession: return 3
+        case ScopeKind.Workbench: return 2
+        case ScopeKind.Application: return 1
+
+fn _same_scope(a: ScopeKind, b: ScopeKind) -> bool:
+    _scope_rank(a) == _scope_rank(b)
+
+fn _state_is_active(s: ExtensionLifecycleState) -> bool:
+    match s:
+        case ExtensionLifecycleState.Active: return true
+        case _: return false
+
+fn _state_is_preparing(s: ExtensionLifecycleState) -> bool:
+    match s:
+        case ExtensionLifecycleState.Preparing: return true
+        case _: return false
+
+fn _state_is_retiring(s: ExtensionLifecycleState) -> bool:
+    match s:
+        case ExtensionLifecycleState.Retiring: return true
+        case _: return false
+
+fn _state_is_quarantined(s: ExtensionLifecycleState) -> bool:
+    match s:
+        case ExtensionLifecycleState.Quarantined: return true
+        case _: return false
+
+class ExtensionLifecycleKernel:
+    """Tracks staged activation, hot replacement, generation leases, and scope disposal."""
+    records: [ExtensionGenerationRecord]
+    tickets: [ActivationTicket]
+    scope_resources: [ScopeDisposableEntry]
+    fault_threshold: i64
+
+impl ExtensionLifecycleKernel:
+
+    static fn new(fault_threshold: i64) -> ExtensionLifecycleKernel:
+        var threshold = fault_threshold
+        if threshold < 1:
+            threshold = 3
+        ExtensionLifecycleKernel(
+            records: [],
+            tickets: [],
+            scope_resources: [],
+            fault_threshold: threshold
+        )
+
+    fn _find_latest_idx(extension_id: text, scope_id: text) -> i64:
+        var best: i64 = -1
+        var best_gen: u64 = 0u64
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            val r = self.records[i]
+            if r.extension_id == extension_id and r.scope_id == scope_id:
+                if best < 0 or r.generation >= best_gen:
+                    best = i
+                    best_gen = r.generation
+            i = i + 1
+        best
+
+    fn _find_active_idx(extension_id: text, scope_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            val r = self.records[i]
+            if r.extension_id == extension_id and r.scope_id == scope_id and _state_is_active(r.state):
+                return i
+            i = i + 1
+        -1
+
+    fn _find_gen_idx(extension_id: text, scope_id: text, generation: u64) -> i64:
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            val r = self.records[i]
+            if r.extension_id == extension_id and r.scope_id == scope_id and r.generation == generation:
+                return i
+            i = i + 1
+        -1
+
+    me _replace_record(idx: i64, rec: ExtensionGenerationRecord):
+        var updated: [ExtensionGenerationRecord] = []
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            if i == idx:
+                updated = updated.push(rec)
+            else:
+                updated = updated.push(self.records[i])
+            i = i + 1
+        self.records = updated
+
+    fn _find_ticket_idx(extension_id: text, scope_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.tickets.len().to_i64():
+            val t = self.tickets[i]
+            if t.extension_id == extension_id and t.scope_id == scope_id and t.in_progress:
+                return i
+            i = i + 1
+        -1
+
+    me _replace_ticket(idx: i64, t: ActivationTicket):
+        var updated: [ActivationTicket] = []
+        var i: i64 = 0
+        while i < self.tickets.len().to_i64():
+            if i == idx:
+                updated = updated.push(t)
+            else:
+                updated = updated.push(self.tickets[i])
+            i = i + 1
+        self.tickets = updated
+
+    me _close_ticket(extension_id: text, scope_id: text, generation: u64):
+        var updated: [ActivationTicket] = []
+        for t in self.tickets:
+            if t.extension_id == extension_id and t.scope_id == scope_id and t.generation == generation:
+                continue
+            updated = updated.push(t)
+        self.tickets = updated
+
+    me register_indexed(extension_id: text, scope_id: text, manifest_digest: text):
+        if self._find_latest_idx(extension_id, scope_id) >= 0:
+            return
+        self.records = self.records.push(ExtensionGenerationRecord(
+            extension_id: extension_id,
+            scope_id: scope_id,
+            generation: 0u64,
+            state: ExtensionLifecycleState.Indexed,
+            manifest_digest: manifest_digest,
+            active_leases: 0,
+            host_faults: 0,
+            expected_errors: 0,
+            last_reason: ""
+        ))
+
+    me begin_activation(extension_id: text, scope_id: text) -> Result<u64, ExtensionOutcomeKind>:
+        val tidx = self._find_ticket_idx(extension_id, scope_id)
+        if tidx >= 0:
+            val cur_t = self.tickets[tidx]
+            self._replace_ticket(tidx, ActivationTicket(
+                extension_id: cur_t.extension_id,
+                scope_id: cur_t.scope_id,
+                generation: cur_t.generation,
+                in_progress: true,
+                waiter_count: cur_t.waiter_count + 1
+            ))
+            return Ok(cur_t.generation)
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx >= 0:
+            return Ok(self.records[aidx].generation)
+        val lidx = self._find_latest_idx(extension_id, scope_id)
+        var next_gen: u64 = 1u64
+        var digest = ""
+        if lidx >= 0:
+            val latest = self.records[lidx]
+            if _state_is_quarantined(latest.state):
+                return Err(ExtensionOutcomeKind.NotReady)
+            next_gen = latest.generation + 1u64
+            digest = latest.manifest_digest
+        self.records = self.records.push(ExtensionGenerationRecord(
+            extension_id: extension_id,
+            scope_id: scope_id,
+            generation: next_gen,
+            state: ExtensionLifecycleState.Preparing,
+            manifest_digest: digest,
+            active_leases: 0,
+            host_faults: 0,
+            expected_errors: 0,
+            last_reason: ""
+        ))
+        self.tickets = self.tickets.push(ActivationTicket(
+            extension_id: extension_id,
+            scope_id: scope_id,
+            generation: next_gen,
+            in_progress: true,
+            waiter_count: 1
+        ))
+        Ok(next_gen)
+
+    me commit_activation(extension_id: text, scope_id: text, generation: u64) -> Result<u64, ExtensionOutcomeKind>:
+        val idx = self._find_gen_idx(extension_id, scope_id, generation)
+        if idx < 0:
+            return Err(ExtensionOutcomeKind.Stale)
+        val rec = self.records[idx]
+        if not _state_is_preparing(rec.state):
+            return Err(ExtensionOutcomeKind.Stale)
+        self._replace_record(idx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: ExtensionLifecycleState.Active,
+            manifest_digest: rec.manifest_digest,
+            active_leases: rec.active_leases,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors,
+            last_reason: "activated"
+        ))
+        self._close_ticket(extension_id, scope_id, generation)
+        Ok(generation)
+
+    me rollback_activation(extension_id: text, scope_id: text, generation: u64, reason: text) -> bool:
+        val idx = self._find_gen_idx(extension_id, scope_id, generation)
+        if idx < 0:
+            return false
+        val rec = self.records[idx]
+        if not _state_is_preparing(rec.state):
+            return false
+        self._replace_record(idx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: ExtensionLifecycleState.Failed,
+            manifest_digest: rec.manifest_digest,
+            active_leases: 0,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors + 1,
+            last_reason: reason
+        ))
+        self._close_ticket(extension_id, scope_id, generation)
+        true
+
+    me begin_hot_replace(extension_id: text, scope_id: text, new_digest: text) -> Result<u64, ExtensionOutcomeKind>:
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx < 0:
+            return Err(ExtensionOutcomeKind.NotReady)
+        val lidx = self._find_latest_idx(extension_id, scope_id)
+        val cand_gen = self.records[lidx].generation + 1u64
+        self.records = self.records.push(ExtensionGenerationRecord(
+            extension_id: extension_id,
+            scope_id: scope_id,
+            generation: cand_gen,
+            state: ExtensionLifecycleState.Preparing,
+            manifest_digest: new_digest,
+            active_leases: 0,
+            host_faults: 0,
+            expected_errors: 0,
+            last_reason: "hot-replace-staged"
+        ))
+        Ok(cand_gen)
+
+    me commit_hot_replace(extension_id: text, scope_id: text, candidate_gen: u64) -> Result<u64, ExtensionOutcomeKind>:
+        val cidx = self._find_gen_idx(extension_id, scope_id, candidate_gen)
+        if cidx < 0 or not _state_is_preparing(self.records[cidx].state):
+            return Err(ExtensionOutcomeKind.Stale)
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx >= 0:
+            val old = self.records[aidx]
+            val old_state = if old.active_leases > 0: ExtensionLifecycleState.Retiring else: ExtensionLifecycleState.Disposed
+            self._replace_record(aidx, ExtensionGenerationRecord(
+                extension_id: old.extension_id,
+                scope_id: old.scope_id,
+                generation: old.generation,
+                state: old_state,
+                manifest_digest: old.manifest_digest,
+                active_leases: old.active_leases,
+                host_faults: old.host_faults,
+                expected_errors: old.expected_errors,
+                last_reason: "replaced-by:{candidate_gen}"
+            ))
+        val cand = self.records[cidx]
+        self._replace_record(cidx, ExtensionGenerationRecord(
+            extension_id: cand.extension_id,
+            scope_id: cand.scope_id,
+            generation: cand.generation,
+            state: ExtensionLifecycleState.Active,
+            manifest_digest: cand.manifest_digest,
+            active_leases: 0,
+            host_faults: 0,
+            expected_errors: 0,
+            last_reason: "hot-replace-committed"
+        ))
+        Ok(candidate_gen)
+
+    me rollback_hot_replace(extension_id: text, scope_id: text, candidate_gen: u64, reason: text) -> bool:
+        self.rollback_activation(extension_id, scope_id, candidate_gen, reason)
+
+    me acquire_lease(extension_id: text, scope_id: text, expected_gen: u64) -> Result<u64, ExtensionOutcomeKind>:
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx < 0:
+            return Err(ExtensionOutcomeKind.NotReady)
+        val rec = self.records[aidx]
+        if rec.generation != expected_gen:
+            return Err(ExtensionOutcomeKind.Stale)
+        self._replace_record(aidx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: rec.state,
+            manifest_digest: rec.manifest_digest,
+            active_leases: rec.active_leases + 1,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors,
+            last_reason: rec.last_reason
+        ))
+        Ok(rec.generation)
+
+    me release_lease(extension_id: text, scope_id: text, generation: u64) -> bool:
+        val idx = self._find_gen_idx(extension_id, scope_id, generation)
+        if idx < 0:
+            return false
+        val rec = self.records[idx]
+        var next_leases = rec.active_leases - 1
+        if next_leases < 0:
+            next_leases = 0
+        var next_state = rec.state
+        if _state_is_retiring(rec.state) and next_leases == 0:
+            next_state = ExtensionLifecycleState.Disposed
+        self._replace_record(idx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: next_state,
+            manifest_digest: rec.manifest_digest,
+            active_leases: next_leases,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors,
+            last_reason: rec.last_reason
+        ))
+        true
+
+    fn verify_completion_commit(extension_id: text, scope_id: text, generation: u64) -> Result<bool, ExtensionOutcomeKind>:
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx < 0:
+            return Err(ExtensionOutcomeKind.Stale)
+        if self.records[aidx].generation != generation:
+            return Err(ExtensionOutcomeKind.Stale)
+        Ok(true)
+
+    me record_outcome(extension_id: text, scope_id: text, kind: ExtensionOutcomeKind) -> ExtensionLifecycleState:
+        val idx = self._find_active_idx(extension_id, scope_id)
+        if idx < 0:
+            return ExtensionLifecycleState.Disposed
+        val rec = self.records[idx]
+        var faults = rec.host_faults
+        var expected = rec.expected_errors
+        var next_state = rec.state
+        if _is_fault_kind(kind):
+            faults = faults + 1
+            if faults >= self.fault_threshold:
+                next_state = ExtensionLifecycleState.Quarantined
+        else:
+            match kind:
+                case ExtensionOutcomeKind.Ok:
+                    pass_do_nothing
+                case _:
+                    expected = expected + 1
+        self._replace_record(idx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: next_state,
+            manifest_digest: rec.manifest_digest,
+            active_leases: rec.active_leases,
+            host_faults: faults,
+            expected_errors: expected,
+            last_reason: rec.last_reason
+        ))
+        next_state
+
+    me quarantine_if_stuck(extension_id: text, scope_id: text, generation: u64) -> bool:
+        val idx = self._find_gen_idx(extension_id, scope_id, generation)
+        if idx < 0:
+            return false
+        val rec = self.records[idx]
+        if not _state_is_retiring(rec.state) or rec.active_leases <= 0:
+            return false
+        self._replace_record(idx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: ExtensionLifecycleState.Quarantined,
+            manifest_digest: rec.manifest_digest,
+            active_leases: rec.active_leases,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors,
+            last_reason: "retire-deadline-exceeded"
+        ))
+        true
+
+    me deactivate(extension_id: text, scope_id: text) -> bool:
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx < 0:
+            return false
+        val rec = self.records[aidx]
+        val next_state = if rec.active_leases > 0: ExtensionLifecycleState.Retiring else: ExtensionLifecycleState.Disposed
+        self._replace_record(aidx, ExtensionGenerationRecord(
+            extension_id: rec.extension_id,
+            scope_id: rec.scope_id,
+            generation: rec.generation,
+            state: next_state,
+            manifest_digest: rec.manifest_digest,
+            active_leases: rec.active_leases,
+            host_faults: rec.host_faults,
+            expected_errors: rec.expected_errors,
+            last_reason: "deactivated"
+        ))
+        true
+
+    fn active_generation(extension_id: text, scope_id: text) -> u64:
+        val aidx = self._find_active_idx(extension_id, scope_id)
+        if aidx < 0:
+            return 0u64
+        self.records[aidx].generation
+
+    fn state_of(extension_id: text, scope_id: text, generation: u64) -> ExtensionLifecycleState:
+        val idx = self._find_gen_idx(extension_id, scope_id, generation)
+        if idx < 0:
+            return ExtensionLifecycleState.Disposed
+        self.records[idx].state
+
+    me track_scope_resource(scope: ScopeKind, scope_id: text, resource_id: text):
+        self.scope_resources = self.scope_resources.push(ScopeDisposableEntry(
+            owner_scope: scope,
+            scope_id: scope_id,
+            resource_id: resource_id,
+            disposed: false
+        ))
+
+    me dispose_scope(scope: ScopeKind, scope_id: text) -> [text]:
+        val min_rank = _scope_rank(scope)
+        var disposed_ids: [text] = []
+        var updated: [ScopeDisposableEntry] = []
+        var i: i64 = self.scope_resources.len().to_i64() - 1
+        var flags: [bool] = []
+        var k: i64 = 0
+        while k < self.scope_resources.len().to_i64():
+            flags = flags.push(self.scope_resources[k].disposed)
+            k = k + 1
+        while i >= 0:
+            val entry = self.scope_resources[i]
+            val matches = entry.scope_id == scope_id and _scope_rank(entry.owner_scope) >= min_rank
+            if matches and not entry.disposed:
+                flags[i] = true
+                disposed_ids = disposed_ids.push(entry.resource_id)
+            i = i - 1
+        var j: i64 = 0
+        while j < self.scope_resources.len().to_i64():
+            val e = self.scope_resources[j]
+            updated = updated.push(ScopeDisposableEntry(
+                owner_scope: e.owner_scope,
+                scope_id: e.scope_id,
+                resource_id: e.resource_id,
+                disposed: flags[j]
+            ))
+            j = j + 1
+        self.scope_resources = updated
+        disposed_ids
+
+    fn live_resource_count(scope_id: text) -> i64:
+        var count: i64 = 0
+        for e in self.scope_resources:
+            if e.scope_id == scope_id and not e.disposed:
+                count = count + 1
+        count
+
+export ExtensionLifecycleState, ExtensionOutcomeKind, ScopeKind
+export ExtensionGenerationRecord, ActivationTicket, ScopeDisposableEntry, ExtensionLifecycleKernel

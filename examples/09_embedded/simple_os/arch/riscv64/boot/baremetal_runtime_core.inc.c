@@ -2777,16 +2777,36 @@ RuntimeValue rt_mutex_new(RuntimeValue initial)
 /* Hosted returns a RAW pointer as the handle (`(int64_t)(intptr_t)value`), not
  * a tagged value, and rt_atomic_int_load casts it straight back — so this port
  * must do the same rather than ENCODE_PTR. */
-typedef struct {
+typedef struct RuntimeAtomicInt {
     int64_t value;
+    struct RuntimeAtomicInt *next;
 } RuntimeAtomicInt;
+
+/* Boot allocation is single-hart. Recycle released cells because the arena
+ * cannot return individual allocations. A live cell points to itself. */
+static RuntimeAtomicInt *rv_atomic_free_list;
 
 int64_t rt_atomic_int_new(int64_t initial)
 {
-    RuntimeAtomicInt *a = (RuntimeAtomicInt *)rv_alloc(sizeof(RuntimeAtomicInt));
+    RuntimeAtomicInt *a = rv_atomic_free_list;
+    if (a) rv_atomic_free_list = a->next;
+    else a = (RuntimeAtomicInt *)rv_alloc(sizeof(*a));
     if (!a) return 0;
-    a->value = (int64_t)simpleos_raw_or_encoded_int((RuntimeValue)initial);
+    a->value = initial;
+    a->next = a;
     return (int64_t)(intptr_t)a;
+}
+
+void rt_atomic_int_free(int64_t handle)
+{
+    uintptr_t addr = (uintptr_t)handle;
+    if (addr < (uintptr_t)RV_HEAP_BASE || addr % _Alignof(RuntimeAtomicInt) ||
+        addr > (uintptr_t)RV_HEAP_BASE + RV_HEAP_SIZE - sizeof(RuntimeAtomicInt)) return;
+    RuntimeAtomicInt *a = (RuntimeAtomicInt *)addr;
+    if (a->next != a) return;
+    a->value = 0;
+    a->next = rv_atomic_free_list;
+    rv_atomic_free_list = a;
 }
 
 /* Hosted hands out a monotonically increasing opaque id from a counter that
@@ -2955,16 +2975,7 @@ int64_t rt_ptr_read_i64(int64_t addr, int64_t offset)
     return (int64_t)ENCODE_INT(*p);
 }
 
-/* (I64)->(I64) and (I64,I64,I64)->(I8), runtime_sffi.rs:345,348. These are
- * the load/CAS siblings of rt_atomic_int_new above (this file's fourth
- * tranche): the handle is the RAW cell pointer that rt_atomic_int_new
- * returns, and the stored word is whatever simpleos_raw_or_encoded_int made
- * of the constructor argument -- both ported verbatim, never re-decoded here,
- * matching the hosted twin (runtime_native.c:988-1000). The hosted contract
- * returns the cell word verbatim from load; a NULL handle reads as 0 and the
- * CAS reports failure, again as hosted. This image is single-hart, but the
- * seq_cst builtins are kept anyway -- they cost nothing and cannot silently
- * weaken if the lane ever grows a second hart. */
+/* The handle and constructor value are both raw i64 words, per runtime_native.c. */
 int64_t rt_atomic_int_load(int64_t handle)
 {
     RuntimeAtomicInt *a = (RuntimeAtomicInt *)(intptr_t)handle;
@@ -3531,3 +3542,23 @@ int64_t rt_text_is_ascii(int64_t value)
     for (uint64_t i = 0; i < s->len; i++) if ((unsigned char)s->data[i] >= 0x80) return 0;
     return 1;
 }
+
+
+/* RV64 byte arrays store tagged integer slots, including sparse-sector data. */
+int64_t rt_bytes_u8_at(RuntimeValue bytes, int64_t index)
+{
+    uintptr_t addr = (uintptr_t)DECODE_PTR(bytes);
+    if (addr < (uintptr_t)__heap_start || addr > (uintptr_t)__heap_end - sizeof(RuntimeArray))
+        return 0;
+    RuntimeArray *array = (RuntimeArray *)addr;
+    if (array->hdr.type != HEAP_ARRAY || array->len > array->cap) return 0;
+    uintptr_t start = (uintptr_t)runtime_array_items(array);
+    uintptr_t end = (uintptr_t)__heap_end;
+    if (start < (uintptr_t)__heap_start || start >= end || start % _Alignof(RuntimeValue) ||
+        array->len > (end - start) / sizeof(RuntimeValue)) return 0;
+    if (index < 0) index += (int64_t)array->len;
+    if (index < 0 || (uint64_t)index >= array->len) return 0;
+    return simpleos_raw_or_encoded_int(runtime_array_items(array)[index]) & 0xff;
+}
+
+#include "rv64_llvm_text.inc.h"
