@@ -1,0 +1,85 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 HIR import-resolution observability and cyclic-import spin prevention
+
+Prevents the observability blind spot and re-entrant import spin documented in
+doc/08_tracking/bug/stage3_driver_hir_lowering_spins_after_parse_fix_2026-09-21.md:
+1. Mutual cross-module type/method imports terminate cleanly via the
+   `imported_type_methods_in_progress` re-entrancy guard without spinning.
+2. `module_build.spl` and `module_import_resolution.spl` emit granular
+   `phase3:hir:imports:start`, `phase3:hir:imports:item`,
+   `phase3:hir:imports:siblings:start`, `phase3:hir:imports:done`, and
+   `phase3:hir:declare:start` markers when `SIMPLE_COMPILER_PHASE_PROFILE=1`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read, time_now_monotonic_ms}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 driver HIR imports observability and cyclic-import prevention":
+    it "terminates cleanly on mutually importing modules with nominal methods":
+        val mod_a = (
+            "use c3b_cycle.mod_b.*\n\n" +
+            "pub struct NodeA:\n" +
+            "    v: i64\n\n" +
+            "impl NodeA:\n" +
+            "    pub fn add_b(b: NodeB) -> i64:\n" +
+            "        return self.v + b.w\n"
+        )
+        val mod_b = (
+            "use c3b_cycle.mod_a.*\n\n" +
+            "pub struct NodeB:\n" +
+            "    w: i64\n\n" +
+            "impl NodeB:\n" +
+            "    pub fn add_a(a: NodeA) -> i64:\n" +
+            "        return self.w + a.v\n"
+        )
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = true
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_cycle/mod_a.spl", mod_a, "c3b_cycle.mod_a"),
+            _src("build/c3b_cycle/mod_b.spl", mod_b, "c3b_cycle.mod_b")
+        ]
+        driver.ctx.source_paths_owner = [
+            "build/c3b_cycle/mod_a.spl",
+            "build/c3b_cycle/mod_b.spl"
+        ]
+        driver.ctx.source_authored_paths_owner = ["", ""]
+        driver.ctx.source_contents_owner = [mod_a, mod_b]
+        driver.ctx.source_module_names_owner = ["c3b_cycle.mod_a", "c3b_cycle.mod_b"]
+
+        val t0 = time_now_monotonic_ms()
+        expect(driver.parse_all_streaming_surfaces_in_place_impl()).to_equal(true)
+        expect(driver.lower_and_check_streaming_surfaces_impl()).to_equal(true)
+        val elapsed_ms = time_now_monotonic_ms() - t0
+        expect(elapsed_ms).to_be_less_than(30000)
+        expect(driver.ctx.error_count_value).to_equal(0)
+        expect(driver.ctx.hir_modules.contains_key("c3b_cycle.mod_a")).to_equal(true)
+        expect(driver.ctx.hir_modules.contains_key("c3b_cycle.mod_b")).to_equal(true)
+
+    it "keeps ordered per-import and sibling phase probes between imports:start and declare:start":
+        val build_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_build.spl") ?? ""
+        val import_res_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_import_resolution.spl") ?? ""
+        val mod_lower_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_lowering.spl") ?? ""
+        val reexport_src = file_read("src/compiler/20.hir/hir_lowering/_Items/module_reexport_materialization.spl") ?? ""
+
+        val p_start = build_src.index_of("hir_module_phase_probe(\"phase3:hir:imports:start ")
+        val p_sib = build_src.index_of("hir_module_phase_probe(\"phase3:hir:imports:siblings:start ")
+        val p_done = build_src.index_of("hir_module_phase_probe(\"phase3:hir:imports:done ")
+        val p_decl = build_src.index_of("hir_module_phase_probe(\"phase3:hir:declare:start ")
+        expect(p_start).to_be_greater_than(-1)
+        expect(p_sib).to_be_greater_than(p_start)
+        expect(p_done).to_be_greater_than(p_sib)
+        expect(p_decl).to_be_greater_than(p_done)
+        expect(import_res_src).to_contain("hir_module_phase_probe(\"phase3:hir:imports:item ")
+        expect(mod_lower_src).to_contain("hir_module_env_get(\"SIMPLE_COMPILER_PHASE_PROFILE\")")
+        expect(reexport_src).to_contain("imported_type_methods_in_progress_has(")

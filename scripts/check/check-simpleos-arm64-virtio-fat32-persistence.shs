@@ -9,8 +9,177 @@ printf 'Evidence directory: %s\n' "$work"
 printf %s SIMPLEOS_PERSIST_BEFORE_8E1376FB >"$work/before"
 printf %s SIMPLEOS_PERSIST_AFTER__8E1376FB >"$work/after"
 truncate -s 64M "$work/writable.img"
+fat32_put_file() {
+    img=$1
+    src=$2
+    name83=$3
+    if command -v mcopy >/dev/null 2>&1; then
+        mcopy -i "$img" "$src" "::$name83"
+        return
+    fi
+    python3 - "$img" "$src" "$name83" <<'PY'
+import struct
+import sys
+
+img_path, src_path, name = sys.argv[1], sys.argv[2], sys.argv[3]
+parts = name.upper().split(".", 1)
+base = parts[0].ljust(8)[:8].encode("ascii")
+ext = (parts[1] if len(parts) > 1 else "").ljust(3)[:3].encode("ascii")
+entry_name = base + ext
+payload = open(src_path, "rb").read()
+
+with open(img_path, "r+b") as f:
+    bpb = bytearray(f.read(512))
+    bps = struct.unpack_from("<H", bpb, 11)[0]
+    spc = bpb[13]
+    rsvd = struct.unpack_from("<H", bpb, 14)[0]
+    nfats = bpb[16]
+    fatsz = struct.unpack_from("<I", bpb, 36)[0]
+    root_clus = struct.unpack_from("<I", bpb, 44)[0]
+    clus_bytes = bps * spc
+    fat_off = rsvd * bps
+    data_off = fat_off + nfats * fatsz * bps
+
+    def clus_pos(c):
+        return data_off + (c - 2) * clus_bytes
+
+    def read_fat(c):
+        f.seek(fat_off + c * 4)
+        return struct.unpack("<I", f.read(4))[0] & 0x0FFFFFFF
+
+    def write_fat(c, val):
+        raw = struct.pack("<I", val & 0x0FFFFFFF)
+        for fi in range(nfats):
+            f.seek(fat_off + fi * fatsz * bps + c * 4)
+            f.write(raw)
+
+    needed = max(1, (len(payload) + clus_bytes - 1) // clus_bytes)
+    free_clus = []
+    c = 2
+    max_clus = (fatsz * bps) // 4
+    while len(free_clus) < needed and c < max_clus:
+        if c != root_clus and read_fat(c) == 0:
+            free_clus.append(c)
+        c += 1
+    if len(free_clus) < needed:
+        raise SystemExit("no free FAT32 clusters")
+
+    for idx, cl in enumerate(free_clus):
+        chunk = payload[idx * clus_bytes:(idx + 1) * clus_bytes]
+        buf = chunk + b"\x00" * (clus_bytes - len(chunk))
+        f.seek(clus_pos(cl))
+        f.write(buf)
+        nxt = free_clus[idx + 1] if idx + 1 < len(free_clus) else 0x0FFFFFFF
+        write_fat(cl, nxt)
+
+    first = free_clus[0]
+    f.seek(clus_pos(root_clus))
+    root_data = bytearray(f.read(clus_bytes))
+    slot = -1
+    for off in range(0, len(root_data), 32):
+        lead = root_data[off]
+        if lead == 0x00 or lead == 0xE5:
+            slot = off
+            break
+    if slot < 0:
+        raise SystemExit("no free root directory entry")
+    de = bytearray(32)
+    de[0:11] = entry_name
+    de[11] = 0x20
+    struct.pack_into("<H", de, 20, (first >> 16) & 0xFFFF)
+    struct.pack_into("<H", de, 26, first & 0xFFFF)
+    struct.pack_into("<I", de, 28, len(payload))
+    root_data[slot:slot + 32] = de
+    f.seek(clus_pos(root_clus))
+    f.write(root_data)
+
+    # Keep FAT32 FSInfo free-cluster hint consistent for fsck.vfat
+    fsinfo_sec = struct.unpack_from("<H", bpb, 48)[0]
+    if fsinfo_sec > 0 and fsinfo_sec < rsvd:
+        fsinfo_off = fsinfo_sec * bps
+        f.seek(fsinfo_off)
+        fsinfo = bytearray(f.read(512))
+        if fsinfo[0:4] == b"RRaA" and fsinfo[484:488] == b"rrAa":
+            free_cnt = struct.unpack_from("<I", fsinfo, 488)[0]
+            if free_cnt != 0xFFFFFFFF and free_cnt >= len(free_clus):
+                struct.pack_into("<I", fsinfo, 488, free_cnt - len(free_clus))
+                struct.pack_into("<I", fsinfo, 492, free_clus[-1])
+                f.seek(fsinfo_off)
+                f.write(fsinfo)
+PY
+}
+
+fat32_get_file() {
+    img=$1
+    name83=$2
+    dst=$3
+    if command -v mcopy >/dev/null 2>&1; then
+        mcopy -i "$img" "::$name83" "$dst"
+        return
+    fi
+    python3 - "$img" "$name83" "$dst" <<'PY'
+import struct
+import sys
+
+img_path, name, dst_path = sys.argv[1], sys.argv[2], sys.argv[3]
+parts = name.upper().split(".", 1)
+base = parts[0].ljust(8)[:8].encode("ascii")
+ext = (parts[1] if len(parts) > 1 else "").ljust(3)[:3].encode("ascii")
+entry_name = base + ext
+
+with open(img_path, "rb") as f:
+    bpb = f.read(512)
+    bps = struct.unpack_from("<H", bpb, 11)[0]
+    spc = bpb[13]
+    rsvd = struct.unpack_from("<H", bpb, 14)[0]
+    nfats = bpb[16]
+    fatsz = struct.unpack_from("<I", bpb, 36)[0]
+    root_clus = struct.unpack_from("<I", bpb, 44)[0]
+    clus_bytes = bps * spc
+    fat_off = rsvd * bps
+    data_off = fat_off + nfats * fatsz * bps
+
+    def clus_pos(c):
+        return data_off + (c - 2) * clus_bytes
+
+    def read_fat(c):
+        f.seek(fat_off + c * 4)
+        return struct.unpack("<I", f.read(4))[0] & 0x0FFFFFFF
+
+    cl = root_clus
+    found = None
+    while 2 <= cl < 0x0FFFFFF8:
+        f.seek(clus_pos(cl))
+        data = f.read(clus_bytes)
+        for off in range(0, len(data), 32):
+            if data[off] == 0x00:
+                cl = 0x0FFFFFFF
+                break
+            if data[off] == 0xE5 or data[off + 11] == 0x0F:
+                continue
+            if data[off:off + 11] == entry_name:
+                hi = struct.unpack_from("<H", data, off + 20)[0]
+                lo = struct.unpack_from("<H", data, off + 26)[0]
+                size = struct.unpack_from("<I", data, off + 28)[0]
+                found = ((hi << 16) | lo, size)
+                cl = 0x0FFFFFFF
+                break
+        if cl < 0x0FFFFFF8:
+            cl = read_fat(cl)
+    if found is None:
+        raise SystemExit(f"FAT32 entry not found: {name}")
+    cur, size = found
+    out = bytearray()
+    while len(out) < size and 2 <= cur < 0x0FFFFFF8:
+        f.seek(clus_pos(cur))
+        out.extend(f.read(clus_bytes))
+        cur = read_fat(cur)
+    open(dst_path, "wb").write(bytes(out[:size]))
+PY
+}
+
 mkfs.vfat -F 32 "$work/writable.img" >/dev/null
-mcopy -i "$work/writable.img" "$work/before" ::PERSIST.TXT
+fat32_put_file "$work/writable.img" "$work/before" PERSIST.TXT
 cp --sparse=always "$work/writable.img" "$work/readonly.img"
 cp --sparse=always "$work/writable.img" "$work/flush-error.img"
 cat >"$work/flush-error.conf" <<'CFG'
@@ -46,25 +215,26 @@ boot() {
     rc=0
     timeout "${BOOT_TIMEOUT:-5}" "${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}" \
         -machine virt -cpu cortex-a57 -m 512M -nographic -monitor none \
-        -nodefaults -serial stdio -global virtio-mmio.force-legacy=false \
+        -nodefaults -serial "file:$log" -global virtio-mmio.force-legacy=false \
         -drive "if=none,file=$image,id=disk,format=raw,cache=writeback$options" \
-        -device virtio-blk-device,drive=disk \
-        -device "loader,file=$work/probe.elf,cpu-num=0" >"$log" 2>&1 || rc=$?
-    # The guest parks after emitting its verdict.
-    if [ "$rc" -ne 124 ] || ! grep -Fx FAT32_SYNC_OWNER_OK "$log" || ! grep -Fx "$expected" "$log"; then
+        -device "virtio-blk-device,drive=disk,queue-size=128,bus=virtio-mmio-bus.${5:-31}" \
+        -device "loader,file=$work/probe.elf,cpu-num=0" >/dev/null 2>&1 || rc=$?
+    # A verdict only qualifies when PSCI shuts down the guest cleanly.
+    if [ "$rc" -ne 0 ] || ! grep -Fx FAT32_SYNC_OWNER_OK "$log" ||
+       ! grep -Fx FAT32_SMALL_QUEUE_REJECTED "$log" || ! grep -Fx "$expected" "$log"; then
         cat "$log" >&2
         printf 'Expected %s (QEMU exit %s)\n' "$expected" "$rc" >&2
         return 1
     fi
 }
 
-boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_FLUSH_OK
+boot "$work/writable.img" '' "$work/boot1.log" FAT32_PERSIST_FLUSH_OK 30
 boot "$work/writable.img" '' "$work/boot2.log" FAT32_PERSIST_REBOOT_OK
 boot "$work/readonly.img" ',readonly=on' "$work/readonly.log" FAT32_READONLY_OK
 boot "blkdebug:$work/flush-error.conf:$work/flush-error.img" '' \
     "$work/flush-error.log" FAT32_FLUSH_IO_ERROR
-mcopy -i "$work/writable.img" ::PERSIST.TXT "$work/written"
-mcopy -i "$work/readonly.img" ::PERSIST.TXT "$work/untouched"
+fat32_get_file "$work/writable.img" PERSIST.TXT "$work/written"
+fat32_get_file "$work/readonly.img" PERSIST.TXT "$work/untouched"
 cmp "$work/written" "$work/after"
 cmp "$work/untouched" "$work/before"
 printf 'PASS — ARM64 VirtIO FAT32 flushed sector update persisted across QEMU boots\n'

@@ -1,0 +1,85 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 streaming surface seq=1 -> seq=2 driver surface parse reproducer
+
+Reproduces the streaming-surface handoff sequence from
+doc/08_tracking/bug/bootstrap_stage3_surface_driver_segfault_2026-08-12.md:
+entry surface `src/app/cli/bootstrap_main.spl` (seq=1) parses and releases its
+per-file transient scope, then immediately parses the real in-tree
+`src/compiler/80.driver/driver.spl` surface (seq=2) into the same in-place
+`ModuleSurfacesByName` owner with durable `SIMPLE_COMPILER_PHASE_PROFILE_FILE`
+release and heap-registry receipts.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_retained_alignment_error}
+
+fn _make_source(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 streaming surface seq=1 entry to seq=2 driver surface reproducer":
+    it "parses and releases bootstrap_main (seq=1) then real driver.spl (seq=2) with aligned retained surfaces":
+        val scratch_dir = "build/c3b_bug84_repro_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val profile_path = scratch_dir + "/stage3_surface_profile.log"
+        val _e1 = env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1")
+        val _e2 = env_set("SIMPLE_PHASE_RSS", "1")
+        val _e3 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", profile_path)
+
+        val entry_src = file_read("src/compiler/80.driver/bootstrap_main.spl") ?? ""
+        val driver_src = file_read("src/compiler/80.driver/driver.spl") ?? ""
+        expect(entry_src.len()).to_be_greater_than(0)
+        expect(driver_src.len()).to_be_greater_than(0)
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = true
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _make_source("src/compiler/80.driver/bootstrap_main.spl", entry_src, "compiler.driver.bootstrap_main"),
+            _make_source("src/compiler/80.driver/driver.spl", driver_src, "compiler.driver.driver")
+        ]
+        driver.ctx.source_paths_owner = [
+            "src/compiler/80.driver/bootstrap_main.spl",
+            "src/compiler/80.driver/driver.spl"
+        ]
+        driver.ctx.source_authored_paths_owner = ["", ""]
+        driver.ctx.source_contents_owner = [entry_src, driver_src]
+        driver.ctx.source_module_names_owner = [
+            "compiler.driver.bootstrap_main",
+            "compiler.driver.driver"
+        ]
+
+        val phase2_ok = driver.parse_all_streaming_surfaces_in_place_impl()
+        expect(phase2_ok).to_equal(true)
+        expect(driver.ctx.error_count_value).to_equal(0)
+        expect(driver.ctx.modules.keys().len()).to_equal(0)
+        expect(driver.ctx.module_surfaces != nil).to_equal(true)
+
+        val surfaces = driver.ctx.module_surfaces.unwrap()
+        expect(surfaces.surfaces.len()).to_equal(2)
+        expect(module_surfaces_retained_alignment_error(surfaces)).to_equal("")
+        expect(surfaces.index_by_name.contains_key("compiler.driver.bootstrap_main")).to_equal(true)
+        expect(surfaces.index_by_name.contains_key("compiler.driver.driver")).to_equal(true)
+        expect(surfaces.surfaces[0].module_name).to_equal("compiler.driver.bootstrap_main")
+        expect(surfaces.surfaces[1].module_name).to_equal("compiler.driver.driver")
+
+        val profile_log = file_read(profile_path) ?? ""
+        val seq1_pos = profile_log.index_of("phase2:surface:release path=src/compiler/80.driver/bootstrap_main.spl seq=1 heap_registry=")
+        val seq2_pos = profile_log.index_of("phase2:surface:release path=src/compiler/80.driver/driver.spl seq=2 heap_registry=")
+        val freeze_pos = profile_log.index_of("phase=phase2:surface:registry:freeze:done")
+        val done_pos = profile_log.index_of("phase=phase2:surface:registry:done")
+        expect(seq1_pos).to_be_greater_than(-1)
+        expect(seq2_pos).to_be_greater_than(seq1_pos)
+        expect(freeze_pos).to_be_greater_than(seq2_pos)
+        expect(done_pos).to_be_greater_than(freeze_pos)
+
+        val _e4 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "")
+        val _rm1 = dir_remove_all(scratch_dir)

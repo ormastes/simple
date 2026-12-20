@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect}
+use os.services.container.durable_container_reconciler.{
+    simpleos_durable_container_contract_v2, is_oci_op_supported,
+    PersistentMountSpec, OciContainerSpec, DurableContainerReconciler
+}
+
+fn _sample_spec(id: text, restart: text) -> OciContainerSpec:
+    OciContainerSpec(
+        container_id: id,
+        image_digest: "sha256:deadbeef",
+        cpu_millicores_limit: 500u64,
+        memory_mb_limit: 256u64,
+        pids_limit: 32u64,
+        mounts: [PersistentMountSpec(volume_name: "data-vol", target_path: "/data", read_only: false)],
+        virtual_net_cidr: "10.88.0.0/24",
+        restart_policy: restart
+    )
+
+describe "DurableContainerReconciler (S13)":
+    it "advertises recovery and logs in contract v2 and rejects unsupported OCI operations":
+        val c = simpleos_durable_container_contract_v2()
+        expect(c.supports_recovery).to_equal(true)
+        expect(c.supports_logs).to_equal(true)
+        expect(is_oci_op_supported("recover")).to_equal(true)
+        expect(is_oci_op_supported("checkpoint")).to_equal(false)
+
+        var rec = DurableContainerReconciler.new(1000u64, 512u64)
+        expect(rec.invoke_oci_op("create").is_ok()).to_equal(true)
+        expect(rec.invoke_oci_op("checkpoint").is_err()).to_equal(true)
+
+    it "enforces limits, adopts live workers across controller loss without duplicates, and leaves 0 orphan mounts":
+        var rec = DurableContainerReconciler.new(1000u64, 512u64)
+        val spec = _sample_spec("web-1", "always")
+        val started = rec.create_and_start(spec).unwrap()
+        val live_pid = started.worker_pid
+
+        expect(rec.enforce_usage("web-1", 600u64, 128u64, 4u64).is_err()).to_equal(true)
+        expect(rec.enforce_usage("web-1", 300u64, 128u64, 4u64).is_ok()).to_equal(true)
+        rec.append_log("web-1", "listening :8080")
+        expect(rec.read_logs("web-1").len()).to_equal(2)
+
+        # Simulate controller loss while worker PID is still alive.
+        val journal = rec.export_journal_sdn()
+        var recovered = DurableContainerReconciler.recover_after_controller_loss(journal, [live_pid], 1000u64, 512u64)
+        val again = recovered.create_and_start(spec).unwrap()
+        expect(again.worker_pid).to_equal(live_pid)
+        expect(recovered.duplicate_spawns_prevented).to_equal(1u64)
+
+        expect(recovered.stop_and_delete("web-1").is_ok()).to_equal(true)
+        expect(recovered.orphan_mount_count()).to_equal(0)

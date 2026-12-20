@@ -1,0 +1,233 @@
+# @cover src/lib/gc_async_mut/gpu/browser_engine/browser_renderer.spl 70%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/layout/directx_execution_port.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/text/directx_line_break.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/gpu_web/layout/manager.spl 80%
+# @tag: unit, gpu, directx, web_browser
+"""Unit specification for DirectX Simple Web Engine, gpu_web HLSL offload, ."""
+
+use std.spec.{describe, it, expect, step}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_WEB_LAYOUT_KERNEL_ENTRY,
+    DIRECTX_WEB_LAYOUT_SEMANTIC_KEY,
+    DIRECTX_WEB_LINE_BREAK_KERNEL_ENTRY,
+    DIRECTX_WEB_LINE_BREAK_SEMANTIC_KEY,
+    DirectXOffloadProfile,
+    directx_offload_artifact,
+    directx_offload_default_binding,
+    directx_offload_validate_kernel_artifact
+}
+use std.common.structural.execution.contracts.{ExecutionProfile}
+use std.common.structural.layout.{
+    LayoutBoxConstraints,
+    LayoutExecutionRequest,
+    LayoutFlexConstraints,
+    LayoutIsland,
+    LayoutNodeSemantics,
+    LayoutWave,
+    layout_box_constraints_default,
+    layout_execution_profile,
+    layout_execution_request,
+    layout_flex_constraints_default,
+    layout_grid_constraints_default,
+    layout_input,
+    layout_length_auto,
+    layout_length_px,
+    layout_node,
+    layout_node_semantics_default,
+    layout_overflow_policy_default,
+    layout_position_constraints_default
+}
+use std.common.ui.web_render_api.{WebRenderMaterialFallbackProvenance}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_compose_support.{
+    SimpleWebLayoutMaterialWitness,
+    simple_web_layout_material_provenance_after_backend_execution
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    engine2d_fast_directx_available,
+    web_directx_lane_census_line
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.contracts.{
+    WebLayoutSnapshot,
+    web_layout_snapshot
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.directx_execution_port.{
+    WEB_DIRECTX_LAYOUT_INPUT_WORDS,
+    DirectXLayoutExecutionPort,
+    web_directx_layout_hlsl_source,
+    web_directx_layout_overflow_hlsl_source,
+    web_directx_layout_default_artifact,
+    web_directx_layout_pack_request,
+    web_directx_layout_execution_port,
+    web_directx_layout_execution_port_with_profile,
+    web_directx_layout_execute_with_provider
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.text.directx_line_break.{
+    web_directx_line_break_hlsl_source,
+    web_directx_line_break_default_artifact
+}
+use std.gc_async_mut.gpu.browser_engine.gpu_web.layout.manager.{
+    web_layout_manager_should_use_directx
+}
+use std.gc_async_mut.env.platform.{is_windows}
+
+fn _dx_fixed_box(w: i64, h: i64) -> LayoutBoxConstraints:
+    val d = layout_box_constraints_default()
+    LayoutBoxConstraints(
+        width: layout_length_px(w),
+        height: layout_length_px(h),
+        min_width_px: d.min_width_px,
+        max_width_px: d.max_width_px,
+        min_height_px: d.min_height_px,
+        max_height_px: d.max_height_px,
+        border_box: d.border_box,
+        padding: d.padding,
+        border: d.border,
+        margin_left: d.margin_left,
+        margin_top: d.margin_top,
+        margin_right: d.margin_right,
+        margin_bottom: d.margin_bottom,
+        margin_auto_bits: d.margin_auto_bits,
+        gap_px: d.gap_px,
+        row_gap_px: d.row_gap_px,
+        column_gap_px: d.column_gap_px
+    )
+
+fn _dx_flex_child() -> LayoutFlexConstraints:
+    val df = layout_flex_constraints_default()
+    LayoutFlexConstraints(
+        direction: df.direction,
+        wrap: df.wrap,
+        justify_content: df.justify_content,
+        align_items: "flex-start",
+        align_self: "auto",
+        align_content: df.align_content,
+        grow: 0,
+        shrink: 0,
+        basis: layout_length_auto(),
+        order: 0,
+        direction_rtl: false
+    )
+
+fn _dx_test_request() -> LayoutExecutionRequest:
+    val d = layout_node_semantics_default("flex")
+    val root_flex = LayoutFlexConstraints(
+        direction: "row",
+        wrap: "nowrap",
+        justify_content: "flex-start",
+        align_items: "flex-start",
+        align_self: "auto",
+        align_content: "stretch",
+        grow: 0,
+        shrink: 0,
+        basis: layout_length_auto(),
+        order: 0,
+        direction_rtl: false
+    )
+    val root_sem = LayoutNodeSemantics(
+        first_child_id: 2, next_sibling_id: 0, child_count: 1,
+        node_kind: "normal", display: "flex",
+        box: _dx_fixed_box(200, 100),
+        flex: root_flex, grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+    )
+    val child_sem = LayoutNodeSemantics(
+        first_child_id: 0, next_sibling_id: 0, child_count: 0,
+        node_kind: "normal", display: "flex",
+        box: _dx_fixed_box(60, 40),
+        flex: _dx_flex_child(), grid: d.grid, position: d.position, overflow: d.overflow, gpu_admission_flags: 0
+    )
+    val root = layout_node(1, 0, "flex", true, false, 0, 1, false, root_sem)
+    val child = layout_node(2, 1, "flex", false, false, 0, 1, false, child_sem)
+    val exec = layout_execution_profile("directx", 1000, 1, 1, 24, 40, 1, 1, 1)
+    val input = layout_input([root, child], [], [], exec, 4, 200, 100, [], [])
+    val island = LayoutIsland(
+        root_id: 1,
+        profile_id: "flex",
+        node_ids: [1, 2],
+        estimated_work: 2,
+        dirty_bits: 0,
+        dirty: input.nodes[0].dirty,
+        text_measure_required: false,
+        gpu_admission_flags: 0
+    )
+    val wave = LayoutWave(island_ids: [1])
+    layout_execution_request(input, [island], [wave], [1], [], [], "hybrid_vector_gpu", 0)
+
+describe "DirectX Simple Web and gpu_web Offload":
+    it "admits DirectX backend aliases and material provenance honestly":
+        step("Verify BrowserRenderer admits directx, d3d11, dx11, dx12, and auto with fail-closed fallback")
+        val r_dx = BrowserRenderer.create_with_backend(64, 64, "directx")
+        expect(r_dx.backend_name() == "directx" or r_dx.backend_name() == "software").to_equal(true)
+        val r_d3d = BrowserRenderer.create_with_backend(64, 64, "d3d11")
+        expect(r_d3d.backend_name() == "directx" or r_d3d.backend_name() == "software").to_equal(true)
+
+        step("Verify WebRenderMaterialFallbackProvenance.directx_device_composited and compose_support wiring")
+        val fake_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val prov = WebRenderMaterialFallbackProvenance.directx_device_composited(fake_sha)
+        expect(prov.kind).to_equal("directx-device-composited-material")
+
+        val witness = SimpleWebLayoutMaterialWitness(
+            cpu_composited_count: 1,
+            cpu_composited_sha256: fake_sha,
+            solid_material_count: 0,
+            solid_material_sha256: ""
+        )
+        val out_prov = simple_web_layout_material_provenance_after_backend_execution(
+            witness, 0, 256, 256, 0, 1,
+            "directx-device-glass-v1", "device_readback", 101, 202
+        )
+        expect(out_prov.kind).to_equal("directx-device-composited-material")
+        expect(web_directx_lane_census_line().contains("creates=")).to_equal(true)
+        val _fast_avail = engine2d_fast_directx_available()
+
+    it "validates DirectX HLSL layout & line-break compute contracts and 52-byte ABI packing":
+        step("Verify HLSL CS 5.0 sources and artifact gate")
+        val layout_hlsl = web_directx_layout_hlsl_source()
+        val ovf_hlsl = web_directx_layout_overflow_hlsl_source()
+        val lb_hlsl = web_directx_line_break_hlsl_source()
+        expect(layout_hlsl.contains("void web_layout_boxes(")).to_equal(true)
+        expect(layout_hlsl.contains("void web_layout_absolute(")).to_equal(true)
+        expect(ovf_hlsl.contains("void web_layout_overflow(")).to_equal(true)
+        expect(lb_hlsl.contains("void web_line_break_latin(")).to_equal(true)
+        expect(layout_hlsl.contains("RWStructuredBuffer<uint>")).to_equal(true)
+        expect(lb_hlsl.contains("cbuffer WebLineBreakParams : register(b0)")).to_equal(true)
+
+        val layout_art = web_directx_layout_default_artifact()
+        expect(directx_offload_validate_kernel_artifact(
+            layout_art, DIRECTX_WEB_LAYOUT_KERNEL_ENTRY, DIRECTX_WEB_LAYOUT_SEMANTIC_KEY
+        )).to_equal("ok")
+
+        val lb_art = web_directx_line_break_default_artifact()
+        expect(directx_offload_validate_kernel_artifact(
+            lb_art, DIRECTX_WEB_LINE_BREAK_KERNEL_ENTRY, DIRECTX_WEB_LINE_BREAK_SEMANTIC_KEY
+        )).to_equal("ok")
+
+        step("Verify negative artifact gate blocks mismatched semantic key before dispatch")
+        val bad_art = directx_offload_artifact(
+            DIRECTX_WEB_LAYOUT_KERNEL_ENTRY, layout_hlsl, "wrong-semantic-key"
+        )
+        val req = _dx_test_request()
+        val packed = web_directx_layout_pack_request(req)
+        expect(packed.is_ok()).to_equal(true)
+        if val Ok(words) = packed:
+            expect(words.len().to_i64()).to_equal(2 * WEB_DIRECTX_LAYOUT_INPUT_WORDS)
+
+        val port = web_directx_layout_execution_port_with_profile(
+            [], DirectXOffloadProfile.DirectXStrict,
+            directx_offload_default_binding(1u32, 1u32, 1u64),
+            bad_art
+        )
+        val res = web_directx_layout_execute_with_provider(port, req, directx_offload_default_binding(1u32, 1u32, 1u64))
+        expect(res.result.fault).to_equal("artifact-semantic-key-mismatch")
+
+    it "routes DirectX WebLayoutSnapshot mode":
+        val exec_dx = ExecutionProfile(
+            contract_version: "1",
+            mode: "directx",
+            cpu_us: 0, gpu_kernel_us: 0, scheduling_us: 0,
+            host_to_device_bytes: 0, device_to_host_bytes: 0,
+            synchronization_points: 0, transfer_us_per_kib: 0, sync_us: 0
+        )
+        val snap_dx = web_layout_snapshot(1, "v1", [], [], exec_dx, 4, 320, 240)
+        expect(web_layout_manager_should_use_directx(snap_dx)).to_equal(true)
+

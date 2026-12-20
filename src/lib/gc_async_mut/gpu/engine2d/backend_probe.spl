@@ -2,6 +2,14 @@
 
 use std.gpu.engine2d.helpers_availability.{backend_canonical_name, backend_is_hardware}
 use std.gpu.engine2d.simd_kernels.{detect_simd_level, SimdLevel}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_init,
+    dx_sffi_is_available,
+    dx_sffi_create_device,
+    dx_sffi_device_memory_bytes,
+    dx_sffi_destroy_device
+}
+use std.gc_async_mut.env.platform.{is_windows}
 
 val BACKEND_CPU: text = "cpu"
 val BACKEND_SOFTWARE: text = "software"
@@ -246,6 +254,23 @@ fn _strict_probe_backend(name: text) -> BackendProbeResult:
         var missing = BackendProbeResult.create(canonical, BackendStatus.Unavailable, "cpu-simd-riscv", "riscv_vector_extension", "none", "cpu_simd_riscv not available: runtime RVV not detected on this host")
         missing.has_compute = true
         missing.memory_mb = 16
+        return missing
+    if canonical == BACKEND_DIRECTX:
+        if is_windows() and dx_sffi_init() and dx_sffi_is_available():
+            val dev = dx_sffi_create_device(0)
+            if dev > 0:
+                val mem_bytes = dx_sffi_device_memory_bytes(dev)
+                _ = dx_sffi_destroy_device(dev)
+                val mem_mb = if mem_bytes > 0: mem_bytes / 1048576 else: 256
+                var r = BackendProbeResult.create(canonical, BackendStatus.Initialized, "directx11", "spl_directx", "hlsl", "DirectX 11 hardware adapter initialized")
+                r.has_compute = true
+                r.has_graphics = true
+                r.has_present = true
+                r.memory_mb = mem_mb
+                return r
+        var missing = BackendProbeResult.create(canonical, BackendStatus.Unavailable, "directx11", "spl_directx", "hlsl", "directx11 runtime evidence not available")
+        missing.has_compute = true
+        missing.has_graphics = true
         return missing
     if canonical == BACKEND_ROCM:
         # Hardened 2D diagnostics: ROCm/HIP is a compute-capable hardware API

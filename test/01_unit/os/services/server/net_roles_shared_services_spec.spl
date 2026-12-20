@@ -1,0 +1,71 @@
+use std.spec.{describe, it, expect}
+use os.services.netstack.server_roles.{NetServerRolesService, DnsRecord, HostRoute}
+use os.services.server.shared_services.{SharedServicesHub, ProxyRoute}
+use os.security.identity_service.{IdentityService}
+use os.security.trust_root_store.{TrustRootStore}
+
+describe "NetServerRolesService opt-in roles (S11)":
+    it "starts disabled by default, persists DHCP leases, resolves DNS, switches NTP, and reverts unconfirmed routes":
+        var roles = NetServerRolesService.new()
+        expect(roles.allocate_lease("aa:bb:cc:00:00:01", "node1", 100u64, 3600u64).is_err()).to_equal(true)
+        expect(roles.resolve_dns("api.local", "A").is_err()).to_equal(true)
+
+        roles.enable_dhcp("10.99.0.", 10u32, 20u32)
+        val lease = roles.allocate_lease("aa:bb:cc:00:00:01", "node1", 100u64, 3600u64).unwrap()
+        expect(lease.ipv4).to_equal("10.99.0.10")
+        val lease_sdn = roles.export_leases_sdn()
+        var roles2 = NetServerRolesService.new()
+        roles2.enable_dhcp("10.99.0.", 10u32, 20u32)
+        roles2.restore_leases_sdn(lease_sdn)
+        expect(roles2.allocate_lease("aa:bb:cc:00:00:01", "node1", 200u64, 3600u64).unwrap().ipv4).to_equal("10.99.0.10")
+
+        roles.enable_dns("1.1.1.1")
+        expect(roles.add_dns_record(DnsRecord(name: "api.local", rtype: "A", value: "10.99.0.2", ttl_sec: 60u32)).is_ok()).to_equal(true)
+        expect(roles.resolve_dns("api.local", "A").unwrap()).to_equal("10.99.0.2")
+
+        roles.enable_ntp("ntp1.local", 2u8)
+        expect(roles.switch_ntp_source("ntp2.local", 2u8).unwrap()).to_equal("ntp2.local")
+        expect(roles.add_vlan(4095u16, "eth0").is_err()).to_equal(true)
+        expect(roles.add_vlan(100u16, "eth0").unwrap().name).to_equal("eth0.100")
+
+        roles.stage_routes([HostRoute(destination_cidr: "10.50.0.0/16", gateway: "10.99.0.1", iface: "eth0", metric: 10u32)], 1000u64, 5000u64)
+        expect(roles.routes.len()).to_equal(1)
+        expect(roles.tick_route_reverts(7000u64)).to_equal(true)
+        expect(roles.routes.len()).to_equal(0)
+
+describe "SharedServicesHub SSO, ACL shares & proxy cache (S12)":
+    it "enforces live group changes, account revocation, share persistence, and proxy cache TTL":
+        var ids = IdentityService.create()
+        expect(ids.create_user("alice", "/home/alice", "s1", "alice-pw", false).is_ok()).to_equal(true)
+        var hub = SharedServicesHub.create(ids, TrustRootStore.create())
+        hub.add_user_to_group("alice", "editors")
+        hub.define_share("docs", ["readers"], ["editors"])
+
+        val sess = hub.login_sso("alice", "alice-pw", 100u64, 3600u64).unwrap()
+        expect(hub.write_shared_file(sess.token_id, "docs", "/spec.md", "v1", 110u64).is_ok()).to_equal(true)
+        expect(hub.read_shared_file(sess.token_id, "docs", "/spec.md", 120u64).unwrap()).to_equal("v1")
+
+        # Removing write group takes effect immediately on the active session.
+        hub.remove_user_from_group("alice", "editors")
+        expect(hub.write_shared_file(sess.token_id, "docs", "/spec.md", "v2", 130u64).is_err()).to_equal(true)
+        hub.add_user_to_group("alice", "readers")
+        expect(hub.read_shared_file(sess.token_id, "docs", "/spec.md", 140u64).unwrap()).to_equal("v1")
+
+        # Share metadata and file content survive SDN export/restore.
+        val snap = hub.export_shares_sdn()
+        var hub2 = SharedServicesHub.create(IdentityService.create(), TrustRootStore.create())
+        hub2.restore_shares_sdn(snap)
+        expect(hub2.files.len()).to_equal(1)
+
+        # Account revocation immediately invalidates active SSO session.
+        hub.revoke_account("alice")
+        expect(hub.validate_session(sess.token_id, 150u64).is_err()).to_equal(true)
+        expect(hub.login_sso("alice", "alice-pw", 160u64, 3600u64).is_err()).to_equal(true)
+
+        # Reverse proxy denies untrusted routes and caches trusted routes until TTL.
+        hub.register_proxy_route(ProxyRoute(host_prefix: "evil.local", upstream_addr: "10.0.0.9:80", cache_ttl_sec: 60u64, trusted: false))
+        hub.register_proxy_route(ProxyRoute(host_prefix: "app.local", upstream_addr: "10.0.0.2:8080", cache_ttl_sec: 60u64, trusted: true))
+        expect(hub.proxy_get("evil.local", "/", "bad", 100u64).is_err()).to_equal(true)
+        expect(hub.proxy_get("app.local", "/health", "resp-1", 100u64).unwrap()).to_equal("resp-1")
+        expect(hub.proxy_get("app.local", "/health", "resp-2", 120u64).unwrap()).to_equal("resp-1")
+        expect(hub.proxy_get("app.local", "/health", "resp-3", 200u64).unwrap()).to_equal("resp-3")

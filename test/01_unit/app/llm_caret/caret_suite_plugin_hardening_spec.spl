@@ -1,0 +1,312 @@
+"""
+Unit tests for Caret Suite plugin hardening (PH-13, PH-14, PH-15 contract).
+
+Diagnostic note: seed-interpreter diagnostic on `thor`, MC/DC absent.
+Windows/ConPTY, 24h soak, and live separate-host dispatch remain pending host/env.
+"""
+# @req PH-13 PH-14 PH-15
+
+use std.spec.*
+use std.editor.extensions.builtin.caret_workbench_ext.{
+    CaretWorkbenchCommandKind,
+    caret_workbench_ext_load,
+    caret_command_cs_line,
+    caret_next_attention_handler,
+    caret_route_workbench_command
+}
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard}
+use app.llm_caret.a2ui.cs_live_host.{
+    CaretA2uiHost,
+    cs_dashboard_session_views,
+    caret_ide_default_action_handler
+}
+use app.llm_caret.a2ui.cs_commands.{CaretTransportDelivery}
+use app.llm_caret.cs_monitor_v1.{
+    CsActivityEvidence,
+    CsEvidenceStatus,
+    cs_evidence_status_label,
+    cs_monitor_reset,
+    cs_monitor_activity_entry_count,
+    cs_monitor_activity_cap,
+    cs_monitor_observe_agent_capped_v1,
+    cs_monitor_classify_evidence_v1
+}
+use app.llm_caret.pane_backend.{
+    PaneSendKind,
+    PaneDeliveryState,
+    pane_submit_capabilities_default,
+    pane_submit_capabilities_legacy_conpty,
+    pane_send_typed_with_port
+}
+use app.llm_caret.cs_gui_native_host.{
+    cs_roster_visible_capacity,
+    cs_roster_window,
+    cs_native_state_from_dashboard,
+    cs_native_scroll_roster,
+    cs_native_click,
+    cs_native_rerender_if_dirty,
+    cs_native_ensure_selected_visible
+}
+
+fn _make_dashboard(count: i64, status_two: text) -> CsDashboard:
+    var agents: [CsAgent] = []
+    var i: i64 = 0
+    while i < count:
+        val st = if i == 1: status_two else: "working"
+        agents.push(CsAgent(
+            agent_id: "agent-" + (i + 1).to_text(),
+            spec: "claude/sonnet",
+            status: st,
+            pid: 2000 + i,
+            pane_id: "%" + (i + 1).to_text(),
+            cpu_pct: 1.0,
+            rss_mb: 128,
+            detail: "lane " + (i + 1).to_text()
+        ))
+        i = i + 1
+    CsDashboard(
+        session: "ph-caret-sess",
+        manager_status: "ready",
+        agents: agents,
+        selected: 0,
+        input: "unsent draft",
+        log: ["started"],
+        screen: ["working line 1", "working line 2"],
+        pins: [],
+        mru: ["agent-1"],
+        pane_mode: "split"
+    )
+
+fn _ok_ack_write(_k: PaneSendKind, _t: text) -> Result<bool, text>:
+    Ok(true)
+
+fn _ok_sent_write(_k: PaneSendKind, _t: text) -> Result<bool, text>:
+    Ok(false)
+
+fn _err_pipe_write(_k: PaneSendKind, _t: text) -> Result<bool, text>:
+    Err("pipe_broken")
+
+fn _ok_ack_enter() -> Result<bool, text>:
+    Ok(true)
+
+fn _ok_sent_enter() -> Result<bool, text>:
+    Ok(false)
+
+fn _err_enter_lost() -> Result<bool, text>:
+    Err("enter_lost")
+
+describe "PH-13 Caret workbench routing and typed pane delivery":
+    it "binds caret.agent.next_attention in manifest, handler, and typed router":
+        val loaded = caret_workbench_ext_load()
+        expect(loaded.manifest.activation_events).to_contain("onCommand:caret.agent.next_attention")
+        expect(caret_command_cs_line("caret.agent.next_attention", "")).to_equal("/attention next")
+        expect(caret_command_cs_line("caret.agent.next_attention", "a2")).to_equal("/attention next a2")
+        match caret_next_attention_handler(""):
+            case Ok(line): expect(line).to_equal("/attention next")
+            case Err(e): expect(e).to_equal("")
+        val route = caret_route_workbench_command("caret.agent.next_attention", "urgent")
+        expect(route.bound).to_equal(true)
+        expect(route.kind).to_equal(CaretWorkbenchCommandKind.NextAttention)
+        expect(route.cs_line).to_equal("/attention next urgent")
+        val unknown = caret_route_workbench_command("caret.does_not_exist", "x")
+        expect(unknown.bound).to_equal(false)
+        expect(unknown.kind).to_equal(CaretWorkbenchCommandKind.Unknown)
+        match caret_ide_default_action_handler("caret.agent.next_attention", [], 1000):
+            case Ok(res): expect(res).to_equal("caret.agent.next_attention")
+            case Err(e): expect(e).to_equal("")
+
+    it "distinguishes literal, paste, and named key sends with capability-driven receipts":
+        val caps = pane_submit_capabilities_default()
+        expect(caps.requires_submit_delay_ms).to_equal(0)
+        val legacy = pane_submit_capabilities_legacy_conpty()
+        expect(legacy.requires_submit_delay_ms).to_equal(150)
+
+        val lit_r = pane_send_typed_with_port("s", "%1", 3, 3, PaneSendKind.Literal, "Enter", false, caps, _ok_ack_write, _ok_ack_enter)
+        expect(lit_r.state).to_equal(PaneDeliveryState.Acknowledged)
+        expect(lit_r.kind).to_equal(PaneSendKind.Literal)
+        expect(lit_r.submitted).to_equal(false)
+        expect(lit_r.generation).to_equal(3)
+
+        val paste_r = pane_send_typed_with_port("s", "%1", 3, 3, PaneSendKind.Paste, "hello", true, caps, _ok_sent_write, _ok_sent_enter)
+        expect(paste_r.state).to_equal(PaneDeliveryState.Sent)
+        expect(paste_r.kind).to_equal(PaneSendKind.Paste)
+        expect(paste_r.submitted).to_equal(true)
+
+        val key_r = pane_send_typed_with_port("s", "%1", 3, 3, PaneSendKind.NamedKey, "esc", false, caps, _ok_ack_write, _ok_ack_enter)
+        expect(key_r.state).to_equal(PaneDeliveryState.Acknowledged)
+        expect(key_r.kind).to_equal(PaneSendKind.NamedKey)
+
+    it "reports Partial, Unknown, and stale-generation Rejected honestly":
+        val caps = pane_submit_capabilities_default()
+        val partial_r = pane_send_typed_with_port("s", "%1", 2, 2, PaneSendKind.Paste, "hi", true, caps, _ok_sent_write, _err_enter_lost)
+        expect(partial_r.state).to_equal(PaneDeliveryState.Partial)
+        expect(partial_r.submitted).to_equal(false)
+        expect(partial_r.reason).to_contain("submit_failed")
+
+        val unk_r = pane_send_typed_with_port("s", "%1", 2, 2, PaneSendKind.Literal, "hi", true, caps, _err_pipe_write, _ok_ack_enter)
+        expect(unk_r.state).to_equal(PaneDeliveryState.Unknown)
+        expect(unk_r.reason).to_equal("pipe_broken")
+
+        val stale_r = pane_send_typed_with_port("s", "%1", 2, 5, PaneSendKind.Paste, "hi", true, caps, _ok_ack_write, _ok_ack_enter)
+        expect(stale_r.state).to_equal(PaneDeliveryState.Rejected)
+        expect(stale_r.generation).to_equal(5)
+        expect(stale_r.reason).to_contain("stale_pane_generation")
+
+describe "PH-14 Caret lifecycle, evidence monitor, and incremental sync":
+    it "preserves surviving child, session, and draft across detach/rejoin and separates stop":
+        var host = CaretA2uiHost.create("ph-sess", "op-1", "test-caret-ph-issuer-secret-0123456789abcdef", false, 1000).unwrap()
+        val d = _make_dashboard(3, "waiting_approval")
+        val sessions = cs_dashboard_session_views(d)
+        val _t1 = host.sync_dashboard(d, sessions, true, 1000).unwrap()
+        val _draft = host.edit_draft_text("op-1", "main", "/draft/body", "keep this draft").unwrap()
+        val gen_before = host.current_owner_generation()
+        val pid_before = host.surviving_pid()
+        expect(pid_before).to_equal(2000)
+
+        val det = host.detach_view("req-det", 1010).unwrap()
+        expect(det.command_id).to_equal("caret.view.detach")
+        expect(host.is_view_attached()).to_equal(false)
+        expect(host.is_explicitly_stopped()).to_equal(false)
+        expect(host.surviving_session()).to_equal("ph-caret-sess")
+        expect(host.surviving_pid()).to_equal(2000)
+        expect(host.draft_text("/draft/body")).to_equal("keep this draft")
+        expect(host.current_owner_generation()).to_equal(gen_before)
+
+        val rej = host.rejoin_view("req-rej", 1020).unwrap()
+        expect(rej.command_id).to_equal("caret.view.rejoin")
+        expect(host.is_view_attached()).to_equal(true)
+        expect(host.surviving_pid()).to_equal(2000)
+        expect(host.draft_text("/draft/body")).to_equal("keep this draft")
+        expect(host.current_owner_generation()).to_equal(gen_before)
+
+        val att = host.dispatch_action("caret.agent.next_attention", [], true, None, CaretTransportDelivery.Sent, "req-att", 1030).unwrap()
+        expect(att.command_id).to_equal("caret.agent.next_attention")
+        expect(host.selected_agent_id()).to_equal("agent-2")
+
+        val stp = host.stop_session_explicit("req-stop", 1040).unwrap()
+        expect(stp.command_id).to_equal("caret.session.stop")
+        expect(host.is_explicitly_stopped()).to_equal(true)
+        expect(host.surviving_pid()).to_equal(0)
+        expect(host.current_owner_generation()).to_equal(gen_before + 1)
+
+        val rejoin_after_stop = host.rejoin_view("req-rej-2", 1050).unwrap()
+        expect(rejoin_after_stop.error_code).to_equal("session_stopped")
+
+    it "skips redundant sync_dashboard rebuilds when revision and inputs are unchanged":
+        var host = CaretA2uiHost.create("ph-sync", "op-1", "test-caret-ph-issuer-secret-0123456789abcdef", false, 1000).unwrap()
+        val d = _make_dashboard(2, "working")
+        val sessions = cs_dashboard_session_views(d)
+        val _t1 = host.sync_dashboard(d, sessions, true, 1000).unwrap()
+        expect(host.sync_rebuilds()).to_equal(1)
+        expect(host.sync_skips()).to_equal(0)
+
+        val _t2 = host.sync_dashboard(d, sessions, true, 1050).unwrap()
+        expect(host.sync_rebuilds()).to_equal(1)
+        expect(host.sync_skips()).to_equal(1)
+
+        val _rev = host.bump_data_revision()
+        val _t3 = host.sync_dashboard(d, sessions, true, 1100).unwrap()
+        expect(host.sync_rebuilds()).to_equal(2)
+        expect(host.sync_skips()).to_equal(1)
+
+    it "bounds activity ledger entries with oldest eviction":
+        cs_monitor_reset()
+        expect(cs_monitor_activity_cap()).to_equal(256)
+        var i: i64 = 0
+        while i < 10:
+            cs_monitor_observe_agent_capped_v1("s", "a" + i.to_text(), 100 + i, ["line " + i.to_text()], 1000 + i * 10, 4)
+            i = i + 1
+        expect(cs_monitor_activity_entry_count()).to_equal(4)
+
+    it "keeps quiet working sessions active and marks stale telemetry Unknown":
+        val quiet_ev = CsActivityEvidence(
+            expected_generation: 2,
+            observed_generation: 2,
+            process_alive: true,
+            liveness_known: true,
+            transport_connected: true,
+            telemetry_age_ms: 500,
+            stale_after_ms: 10000,
+            heartbeat_fresh: true,
+            waiting_on_children: false,
+            structured_approval: false,
+            screen_silent_ms: 15000
+        )
+        val (q_st, q_reason) = cs_monitor_classify_evidence_v1("running", quiet_ev, ["..."])
+        expect(q_st).to_equal(CsEvidenceStatus.WorkingQuiet)
+        expect(cs_evidence_status_label(q_st)).to_equal("working_quiet")
+        expect(q_reason).to_equal("heartbeat_fresh")
+
+        val stale_ev = CsActivityEvidence(
+            expected_generation: 2,
+            observed_generation: 2,
+            process_alive: true,
+            liveness_known: true,
+            transport_connected: true,
+            telemetry_age_ms: 25000,
+            stale_after_ms: 10000,
+            heartbeat_fresh: false,
+            waiting_on_children: false,
+            structured_approval: false,
+            screen_silent_ms: 25000
+        )
+        val (s_st, s_reason) = cs_monitor_classify_evidence_v1("running", stale_ev, ["..."])
+        expect(s_st).to_equal(CsEvidenceStatus.Unknown)
+        expect(cs_evidence_status_label(s_st)).to_equal("unknown")
+        expect(s_reason).to_equal("stale_telemetry")
+
+        val gen_ev = CsActivityEvidence(
+            expected_generation: 3,
+            observed_generation: 2,
+            process_alive: true,
+            liveness_known: true,
+            transport_connected: true,
+            telemetry_age_ms: 100,
+            stale_after_ms: 10000,
+            heartbeat_fresh: true,
+            waiting_on_children: false,
+            structured_approval: false,
+            screen_silent_ms: 100
+        )
+        val (g_st, g_reason) = cs_monitor_classify_evidence_v1("running", gen_ev, ["..."])
+        expect(g_st).to_equal(CsEvidenceStatus.Unknown)
+        expect(g_reason).to_equal("stale_generation")
+
+describe "PH-15 contract: virtualized roster and dirty-generation rerender gating":
+    it "virtualizes rosters larger than 6 cards without dropping trailing agents":
+        val cap = cs_roster_visible_capacity(600)
+        expect(cap).to_be_greater_than(6)
+        val w0 = cs_roster_window(20, 0, 6)
+        expect(w0.start_index).to_equal(0)
+        expect(w0.end_index).to_equal(6)
+        expect(w0.visible_count).to_equal(6)
+        val w_end = cs_roster_window(20, 50, 6)
+        expect(w_end.start_index).to_equal(14)
+        expect(w_end.end_index).to_equal(20)
+        expect(w_end.total_count).to_equal(20)
+
+        val d = _make_dashboard(12, "working")
+        var state = cs_native_state_from_dashboard(d, "software", false)
+        expect(state.render_count).to_equal(1)
+
+        val s_same = cs_native_rerender_if_dirty(state)
+        expect(s_same.render_count).to_equal(1)
+        expect(s_same.capture_skip_count).to_equal(1)
+
+        val (s_bg, hit_bg) = cs_native_click(s_same, 900, 100)
+        expect(hit_bg).to_equal("background")
+        expect(s_bg.render_count).to_equal(1)
+        expect(s_bg.capture_skip_count).to_equal(2)
+
+        val s_scrolled = cs_native_scroll_roster(s_bg, 5)
+        expect(s_scrolled.scroll_offset).to_equal(5)
+        expect(s_scrolled.render_count).to_equal(2)
+
+        val (s_card, hit_card) = cs_native_click(s_scrolled, 50, 95)
+        expect(hit_card).to_equal("roster_card_5")
+        expect(s_card.render_count).to_equal(3)
+
+        var s_last = s_card
+        s_last.dash.selected = 11
+        s_last = cs_native_ensure_selected_visible(s_last)
+        expect(s_last.scroll_offset + cap).to_equal(12)

@@ -1,0 +1,212 @@
+#![allow(primitive_api)] # SimpleOS headless server profile with separate web/db identities & WAL backup/restore (S01)
+# Headless Server Profile (S01)
+# MDSOC+: user-space server composition layer
+#
+# Invariant: ZERO imports of WM, compositor, desktop, GUI, or common.ui modules.
+
+use os.security.identity_service.{IdentityService}
+use os.services.init.init_service.{InitService, SystemProfile, services_for_profile}
+use os.services.database.simple_db_service.{SimpleDbService}
+use os.services.update.backup_restore_service.{BackupRestoreService, BackupArchive, make_backup_entry}
+use os.services.observability.journal_service.{JournalObservabilityService}
+use os.services.netstack.firewall_service.{FirewallService, FirewallProfile}
+
+struct HeadlessServerStatus:
+    running: bool
+    web_principal: text
+    db_principal: text
+    service_count: i32
+    db_tables: i64
+    db_rows: i64
+    restart_count: u64
+    journal_entries: i32
+    has_gui_dependency: bool
+
+class HeadlessServerProfile:
+    """Headless Simple Web + DB server profile under separate service identities."""
+    identities: IdentityService
+    init: InitService
+    db: SimpleDbService
+    persisted_wal: text
+    backup_svc: BackupRestoreService
+    archives: [BackupArchive]
+    journal: JournalObservabilityService
+    firewall: FirewallService
+    web_principal: text
+    db_principal: text
+    restart_count: u64
+    running: bool
+    service_count: i32
+    has_gui_dependency: bool
+
+impl HeadlessServerProfile:
+
+    static fn bootstrap(admin_pass: text) -> Result<HeadlessServerProfile, text>:
+        var ids = IdentityService.create()
+        val admin_res = ids.bootstrap_first_admin("admin", "s01-salt", admin_pass)
+        match admin_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val web_res = ids.register_service_principal("svc-web", ["net.http.listen", "db.query", "db.write"])
+        match web_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+        val db_res = ids.register_service_principal("svc-db", ["storage.wal.write", "storage.backup"])
+        match db_res:
+            case Err(e):
+                return Err(e)
+            case Ok(_):
+                pass_do_nothing
+
+        var init = InitService.new()
+        val defs = services_for_profile(SystemProfile.HeadlessServer)
+        var gui_found = false
+        for svc in defs:
+            if svc.name == "compositor" or svc.name == "wm" or svc.name == "desktop":
+                gui_found = true
+            init.register(svc)
+        val order_res = init.resolve_start_order_checked()
+        match order_res:
+            case Err(e):
+                return Err("init_dag_error:{e}")
+            case Ok(_):
+                pass_do_nothing
+
+        var fw = FirewallService.create()
+        fw.apply_profile(FirewallProfile.ServerSshWeb)
+        var journal = JournalObservabilityService.create(128u64, 32u64)
+        journal.append(1u64, 1u64, "INFO", "server", "bootstrapped headless server profile", true, true)
+        var db = SimpleDbService.new()
+        val wal = db.serialize_wal_sdn()
+
+        Ok(HeadlessServerProfile(
+            identities: ids,
+            init: init,
+            db: db,
+            persisted_wal: wal,
+            backup_svc: BackupRestoreService.create(),
+            archives: [],
+            journal: journal,
+            firewall: fw,
+            web_principal: "svc-web",
+            db_principal: "svc-db",
+            restart_count: 0u64,
+            running: false,
+            service_count: defs.len().to_i32(),
+            has_gui_dependency: gui_found
+        ))
+
+    me start() -> Result<bool, text>:
+        if self.has_gui_dependency:
+            return Err("headless_profile_contains_gui")
+        self.running = true
+        self.journal.append(1u64, 10u64, "INFO", "server", "started web={self.web_principal} db={self.db_principal}", false, true)
+        Ok(true)
+
+    me web_execute_write(caller_principal: text, command: text) -> Result<text, text>:
+        if not self.running:
+            return Err("server_not_running")
+        if caller_principal != self.web_principal or not self.identities.principal_has_cap(caller_principal, "db.write"):
+            self.journal.append(1u64, 20u64, "WARN", "server", "denied db.write caller={caller_principal}", true, false)
+            return Err("unauthorized_principal:{caller_principal}")
+        var db = self.db
+        val reply = db.execute(command)
+        self.db = db
+        if reply.starts_with("ERR"):
+            return Err(reply)
+        self.persisted_wal = db.serialize_wal_sdn()
+        self.journal.append(1u64, 21u64, "INFO", self.db_principal, "flushed wal tables={db.table_count()} rows={db.row_count()}", true, false)
+        self.journal.record_metric("db_rows", "headless", db.row_count())
+        Ok(reply)
+
+    me web_execute_query(caller_principal: text, table: text, key: text) -> Result<text, text>:
+        if not self.running:
+            return Err("server_not_running")
+        if caller_principal != self.web_principal and caller_principal != self.db_principal:
+            return Err("unauthorized_principal:{caller_principal}")
+        if not self.identities.principal_has_cap(caller_principal, "db.query") and caller_principal != self.db_principal:
+            return Err("missing_cap:db.query")
+        var db = self.db
+        val reply = db.execute("SELECT {table} {key}")
+        self.db = db
+        if reply.starts_with("ERR"):
+            return Err(reply)
+        Ok(reply)
+
+    me simulate_kill_and_reboot() -> Result<bool, text>:
+        # Wipe live in-memory DB completely, then recover strictly from persisted WAL.
+        self.db = SimpleDbService.new()
+        self.restart_count = self.restart_count + 1u64
+        val restored_res = SimpleDbService.restore_wal_sdn(self.persisted_wal)
+        match restored_res:
+            case Err(e):
+                self.running = false
+                self.journal.append(self.restart_count + 1u64, 30u64, "ERROR", self.db_principal, "wal restore failed: {e}", true, true)
+                return Err(e)
+            case Ok(restored_db):
+                self.db = restored_db
+                self.running = true
+                self.journal.append(self.restart_count + 1u64, 31u64, "INFO", "server", "reboot #{self.restart_count} restored rows={restored_db.row_count()}", false, true)
+                return Ok(true)
+
+    me create_independent_backup(backup_id: text, created_unix: u64) -> Result<BackupArchive, text>:
+        var db = self.db
+        self.persisted_wal = db.serialize_wal_sdn()
+        self.db = db
+        val entry = make_backup_entry("/var/lib/simpledb/wal.sdn", 0o600u32, 102u32, self.persisted_wal)
+        val arch_res = self.backup_svc.create_full_backup(backup_id, created_unix, [entry])
+        match arch_res:
+            case Err(e):
+                return Err(e)
+            case Ok(arch):
+                self.archives = self.archives.push(arch)
+                self.journal.append(self.restart_count + 1u64, 40u64, "INFO", "backup", "created backup={backup_id}", true, false)
+                return Ok(arch)
+
+    me restore_to_clean_db(archive: BackupArchive) -> Result<bool, text>:
+        val entries_res = self.backup_svc.restore_to_clean_target([archive])
+        match entries_res:
+            case Err(e):
+                self.journal.append(self.restart_count + 1u64, 41u64, "ERROR", "backup", "refused backup={archive.backup_id}: {e}", true, false)
+                return Err(e)
+            case Ok(entries):
+                var wal_payload = ""
+                for e in entries:
+                    if e.path == "/var/lib/simpledb/wal.sdn":
+                        wal_payload = e.content
+                if wal_payload == "":
+                    return Err("backup_missing_wal_entry")
+                val restored_res = SimpleDbService.restore_wal_sdn(wal_payload)
+                match restored_res:
+                    case Err(e):
+                        return Err(e)
+                    case Ok(restored_db):
+                        self.db = restored_db
+                        self.persisted_wal = wal_payload
+                        self.running = true
+                        self.journal.append(self.restart_count + 1u64, 42u64, "INFO", "backup", "restored backup={archive.backup_id} rows={restored_db.row_count()}", true, false)
+                        return Ok(true)
+
+    fn remote_status() -> HeadlessServerStatus:
+        var db = self.db
+        HeadlessServerStatus(
+            running: self.running,
+            web_principal: self.web_principal,
+            db_principal: self.db_principal,
+            service_count: self.service_count,
+            db_tables: db.table_count(),
+            db_rows: db.row_count(),
+            restart_count: self.restart_count,
+            journal_entries: self.journal.records.len().to_i32(),
+            has_gui_dependency: self.has_gui_dependency
+        )
+
+    fn remote_status_sdn() -> text:
+        val st = self.remote_status()
+        "running = {st.running}\nweb_principal = \"{st.web_principal}\"\ndb_principal = \"{st.db_principal}\"\nservice_count = {st.service_count}\ndb_tables = {st.db_tables}\ndb_rows = {st.db_rows}\nrestart_count = {st.restart_count}\nhas_gui_dependency = {st.has_gui_dependency}\n"
+
+export HeadlessServerStatus, HeadlessServerProfile

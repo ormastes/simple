@@ -1,0 +1,181 @@
+"""Regression spec for pure-Simple interpreter extern dispatch bindings."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_nullable, env_set_process}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.http_v2_tuple.{http_v2_response_from_runtime}
+use compiler.backend.interpreter_calls.{interp_guest_tuple_len}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.backend_types.{
+    Value, backend_value_array_v1, backend_value_tuple_v1
+}
+
+describe "interpreter_run_abi runtime extern dispatch":
+    it "binds rt_host_memory_headroom_bytes_v1 and validates arity":
+        val bad = interpreter_run_abi(
+            "rt_host_memory_headroom_bytes_v1", "lib.nogc_sync_mut.io.windows_memory_headroom_v1",
+            true, [Value.Int(1)], [])
+        expect(bad.?).to_equal(true)
+        expect(bad.unwrap().is_err()).to_equal(true)
+
+        val ok = interpreter_run_abi(
+            "rt_host_memory_headroom_bytes_v1", "lib.nogc_sync_mut.io.windows_memory_headroom_v1",
+            true, [], [])
+        expect(ok.?).to_equal(true)
+        val res = ok.unwrap()
+        expect(res.is_ok()).to_equal(true)
+        match res.unwrap():
+            case Value.Int(bytes):
+                if host_is_windows_host():
+                    expect(bytes).to_be_greater_than(0)
+                else:
+                    expect(bytes >= 0).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
+
+    it "binds rt_process_run_owned_observed_bounded_value dispatch and tuple schema":
+        val bad = interpreter_run_abi(
+            "rt_process_run_owned_observed_bounded_value",
+            "lib.nogc_sync_mut.io.resource_scope",
+            true,
+            [Value.String("only-one-arg")],
+            [])
+        expect(bad.?).to_equal(true)
+        expect(bad.unwrap().is_err()).to_equal(true)
+
+        val cmd = if host_is_windows_host(): "C:/WINDOWS/system32/cmd.exe" else: "/bin/sh"
+        val args = if host_is_windows_host():
+            [Value.String("/c"), Value.String("echo w6_observed_ok")]
+        else:
+            [Value.String("-c"), Value.String("echo w6_observed_ok")]
+        val call_res = interpreter_run_abi(
+            "rt_process_run_owned_observed_bounded_value",
+            "lib.nogc_sync_mut.io.resource_scope",
+            true,
+            [Value.String(cmd), backend_value_array_v1(args), Value.Int(5000), Value.Int(65536)],
+            [])
+        expect(call_res.?).to_equal(true)
+        val unwrapped = call_res.unwrap()
+        expect(unwrapped.is_ok()).to_equal(true)
+        match unwrapped.unwrap():
+            case Value.Option(Some(Value.Tuple(elems))):
+                expect(elems.len()).to_equal(3)
+                var has_stdout_str = false
+                match elems[0]:
+                    case Value.String(_):
+                        has_stdout_str = true
+                    case _:
+                        has_stdout_str = false
+                expect(has_stdout_str).to_equal(true)
+                var field_count = -1
+                match elems[2]:
+                    case Value.Array(fields):
+                        field_count = fields.len()
+                    case _:
+                        field_count = -1
+                expect(field_count).to_equal(30)
+            case Value.Option(None):
+                # Runtimes without native observed process capture return None cleanly.
+                expect(unwrapped.unwrap().type_name()).to_equal("option")
+            case _:
+                expect("unexpected value").to_equal("Option")
+
+    it "binds rt_http_request_v2 and checks arity and structured tuple result":
+        val bad = interpreter_run_abi(
+            "rt_http_request_v2", "lib.nogc_sync_mut.io.http_client_core",
+            true, [Value.String("GET")], [])
+        expect(bad.?).to_equal(true)
+        expect(bad.unwrap().is_err()).to_equal(true)
+
+        val body_vals: [Value] = []
+        val hdr_vals: [Value] = []
+        val res_opt = interpreter_run_abi(
+            "rt_http_request_v2", "lib.nogc_sync_mut.io.http_client_core",
+            true,
+            [
+                Value.String("GET"),
+                Value.String("http://127.0.0.1:1/w6_probe"),
+                backend_value_array_v1(hdr_vals),
+                backend_value_array_v1(body_vals),
+                Value.Int(500)
+            ],
+            [])
+        expect(res_opt.?).to_equal(true)
+        val res = res_opt.unwrap()
+        expect(res.is_ok()).to_equal(true)
+        match res.unwrap():
+            case Value.Tuple(elems):
+                expect(elems.len()).to_equal(5)
+            case _:
+                expect(false).to_equal(true)
+
+    it "binds rt_env_remove owner module and rejects other modules":
+        val wrong_owner = interpreter_run_abi(
+            "rt_env_remove", "other.module",
+            true, [Value.String("SIMPLE_W6_UNUSED")], [])
+        expect(wrong_owner.?).to_equal(false)
+
+        val test_key = "SIMPLE_W6_INTERP_ENV_REMOVE_TEST"
+        val _ = env_set_process(test_key, "present")
+        val rem_opt = interpreter_run_abi(
+            "rt_env_remove", "lib.sffi.system_env_core",
+            true, [Value.String(test_key)], [])
+        expect(rem_opt.?).to_equal(true)
+        expect(rem_opt.unwrap().is_ok()).to_equal(true)
+        expect(env_get_nullable(test_key)).to_be_nil()
+
+    it "binds rt_driver_* externs without swallowing argument type errors":
+        val bad_arity = interpreter_run_abi(
+            "rt_driver_create", "lib.nogc_async_mut.io.platform_event",
+            true, [], [])
+        expect(bad_arity.?).to_equal(true)
+        expect(bad_arity.unwrap().is_err()).to_equal(true)
+
+        val bad_type = interpreter_run_abi(
+            "rt_driver_create", "lib.nogc_async_mut.io.platform_event",
+            true, [Value.String("not_int")], [])
+        expect(bad_type.?).to_equal(true)
+        expect(bad_type.unwrap().is_err()).to_equal(true)
+
+        val unknown = interpreter_run_abi(
+            "rt_driver_nonexistent_w6", "lib.nogc_async_mut.io.platform_event",
+            true, [], [])
+        expect(unknown.?).to_equal(false)
+
+        val created = interpreter_run_abi(
+            "rt_driver_create", "lib.nogc_async_mut.io.platform_event",
+            true, [Value.Int(16)], [])
+        expect(created.?).to_equal(true)
+        expect(created.unwrap().is_ok()).to_equal(true)
+        match created.unwrap().unwrap():
+            case Value.Int(drv):
+                if drv > 0:
+                    val destroyed = interpreter_run_abi(
+                        "rt_driver_destroy", "lib.nogc_async_mut.io.platform_event",
+                        true, [Value.Int(drv)], [])
+                    expect(destroyed.?).to_equal(true)
+                    expect(destroyed.unwrap().is_ok()).to_equal(true)
+            case _:
+                expect(false).to_equal(true)
+
+        val bname = interpreter_run_abi(
+            "rt_driver_backend_name", "lib.nogc_async_mut.io.platform_event",
+            true, [Value.Int(0)], [])
+        expect(bname.?).to_equal(true)
+        expect(bname.unwrap().is_ok()).to_equal(true)
+
+    it "supports rt_tuple_len helper and http_v2_response_from_runtime":
+        val tup = backend_value_tuple_v1([
+            Value.Int(200), Value.String("OK"), Value.String("h: v"),
+            backend_value_array_v1([Value.Int(65)]), Value.String("")
+        ])
+        expect(interp_guest_tuple_len(tup).unwrap()).to_equal(Value.Int(5))
+        expect(interp_guest_tuple_len(backend_value_array_v1([Value.Int(1), Value.Int(2)])).unwrap()).to_equal(Value.Int(2))
+        expect(interp_guest_tuple_len(Value.Int(7)).unwrap()).to_equal(Value.Int(-1))
+
+        val resp = http_v2_response_from_runtime((200, "OK", "h: v", [65u8], ""))
+        expect(resp.0).to_equal(200)
+        expect(resp.1).to_equal("OK")
+        expect(resp.2).to_equal("h: v")
+        expect(resp.3.len()).to_equal(1)
+        expect(resp.4).to_equal("")

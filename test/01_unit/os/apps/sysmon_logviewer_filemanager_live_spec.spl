@@ -1,0 +1,86 @@
+use std.spec.{describe, it, expect}
+use os.services.observability.journal_service.{JournalObservabilityService}
+use os.services.pkg.pkg_service.{PkgCatalogEntry, PkgCatalogService}
+use os.services.launcher.launcher_catalog_projection.{launcher_reset_composition_policy_v1}
+use os.apps.system_monitor.system_monitor.{SystemMonitor, LiveProcessEntry}
+use os.apps.log_viewer.log_viewer.{LogViewerApp}
+use os.apps.file_manager.file_manager.{FileManager, FileEntry, FM_MAX_VISIBLE_ENTRIES}
+
+describe "SystemMonitor guarded termination (§6.3)":
+    it "denies critical tasks, unconfirmed kills, and recycled PIDs; terminates disposable tasks":
+        var mon = SystemMonitor.new()
+        mon.load_process_snapshots([
+            LiveProcessEntry(pid: 1u64, start_generation: 1u64, name: "init", critical: true, cpu_pct_tenths: 1, mem_kb: 512u64, alive: true, rights_summary: "root"),
+            LiveProcessEntry(pid: 42u64, start_generation: 7u64, name: "worker", critical: false, cpu_pct_tenths: 5, mem_kb: 2048u64, alive: true, rights_summary: "user")
+        ])
+        expect(mon.terminate_process(42u64, 7u64, false).is_err()).to_equal(true)
+        expect(mon.terminate_process(1u64, 1u64, true).is_err()).to_equal(true)
+        expect(mon.terminate_process(42u64, 6u64, true).is_err()).to_equal(true)
+        expect(mon.terminate_process(42u64, 7u64, true).is_ok()).to_equal(true)
+        expect(mon.processes[1].alive).to_equal(false)
+
+describe "LogViewerApp live journal & redaction (§6.3)":
+    it "filters records by severity and exports redacted crash bundle":
+        var j = JournalObservabilityService.create(32u64, 16u64)
+        j.append(1u64, 100u64, "INFO", "boot", "started", false, true)
+        j.append(1u64, 200u64, "ERROR", "auth", "login failed password=supersecret", true, false)
+
+        var lv = LogViewerApp.with_journal(j)
+        expect(lv.visible_records().len()).to_equal(2)
+        expect(lv.handle_action("filter_error")).to_equal(true)
+        expect(lv.visible_records().len()).to_equal(1)
+        expect(lv.handle_action("export_log")).to_equal(true)
+        expect(lv.exported_bundle.contains("supersecret")).to_equal(false)
+
+describe "FileManager paging, errors, trash, cancel & associations (§6.3)":
+    it "paginates 100+ items including Unicode names and distinguishes empty vs unreadable dirs":
+        var entries: [FileEntry] = []
+        var i: i64 = 0
+        while i < 100:
+            entries = entries.push(FileEntry(name: "file_{i}.txt", size: 100, is_dir: false, path: "/home/file_{i}.txt"))
+            i = i + 1
+        entries = entries.push(FileEntry(name: "한글_문서.md", size: 2048, is_dir: false, path: "/home/한글_문서.md"))
+
+        var fm = FileManager.new("/home")
+        fm.load_entries_snapshot("/home", entries, "")
+        expect(fm.handle_action("page_next")).to_equal(true)
+        expect(fm.scroll_offset).to_equal(FM_MAX_VISIBLE_ENTRIES)
+        expect(fm.handle_action("page_next")).to_equal(true)
+        expect(fm.handle_action("page_next")).to_equal(true)
+        expect(fm.render_html().contains("한글_문서.md")).to_equal(true)
+
+        # Empty dir shows honest Empty directory, never fake placeholder items.
+        fm.load_entries_snapshot("/empty", [], "")
+        val empty_html = fm.render_html()
+        expect(empty_html.contains("Empty directory")).to_equal(true)
+        expect(empty_html.contains("THEME.CSS")).to_equal(false)
+
+        # Unreadable dir shows explicit error.
+        fm.load_entries_snapshot("/secret", [], "permission_denied")
+        expect(fm.render_html().contains("Error: permission_denied")).to_equal(true)
+
+    it "supports rename, trash/restore, cancellable copy, and launcher association lookup":
+        launcher_reset_composition_policy_v1()
+        var pkg = PkgCatalogService.new(10000u64)
+        pkg.register_offline_package(PkgCatalogEntry(
+            pkg_id: "app.md", name: "MdEdit", version: "1.0.0", digest: "sha256:m1",
+            binary_path: "/sys/apps/mdedit", icon: "md", category: "Office",
+            description: "Markdown", file_extensions: [".md"], disk_bytes: 500u64,
+            is_recovery: false, user_data_path: ""
+        ))
+        expect(pkg.install_or_upgrade_tx("tx-fm1", "app.md", "").is_ok()).to_equal(true)
+
+        var fm = FileManager.new("/docs")
+        fm.load_entries_snapshot("/docs", [FileEntry(name: "draft.md", size: 64, is_dir: false, path: "/docs/draft.md")], "")
+        expect(fm.resolve_open_app("draft.md")).to_equal("/sys/apps/mdedit")
+        expect(fm.rename_in_view("draft.md", "final.md")).to_equal(true)
+        expect(fm.move_to_trash("final.md")).to_equal(true)
+        expect(fm.cached_entries.len()).to_equal(0)
+        expect(fm.restore_from_trash("final.md")).to_equal(true)
+        expect(fm.cached_entries.len()).to_equal(1)
+
+        fm.start_copy("/docs/final.md", "/backup/final.md", 1000u64)
+        expect(fm.advance_copy(400u64)).to_equal(true)
+        expect(fm.cancel_copy()).to_equal(true)
+        expect(fm.copy_cancelled).to_equal(true)
+        expect(fm.copy_completed).to_equal(false)

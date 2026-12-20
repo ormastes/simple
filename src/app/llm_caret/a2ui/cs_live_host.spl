@@ -91,6 +91,28 @@ pub class CaretA2uiHost:
     handler_variant_label: text
     action_variants: [IdeA2uiHandlerVariant]
     next_grant_seq: i64
+    view_attached: bool
+    explicitly_stopped: bool
+    surviving_session_id: text
+    surviving_child_pid: i64
+    owner_generation: i64
+    attention_session_ids: [text]
+    last_attention_cursor: i64
+    last_sync_data_rev: i64
+    last_sync_comp_rev: i64
+    last_sync_pol_rev: i64
+    last_sync_search: text
+    last_sync_selected_key: text
+    last_sync_outcome: text
+    last_sync_pane_auth: bool
+    last_sync_agent_count: i64
+    last_sync_selected_idx: i64
+    last_sync_screen_sig: text
+    last_sync_manager_status: text
+    last_sync_attention_sig: text
+    last_cached_tree: [UITree]
+    sync_rebuild_count: i64
+    sync_skip_count: i64
 
     static fn create(
         session_name: text,
@@ -150,23 +172,92 @@ pub class CaretA2uiHost:
             last_outcome_summary: "Draft",
             handler_variant_label: "v1_standard",
             action_variants: [],
-            next_grant_seq: 1
+            next_grant_seq: 1,
+            view_attached: true,
+            explicitly_stopped: false,
+            surviving_session_id: session_name,
+            surviving_child_pid: 0,
+            owner_generation: 1,
+            attention_session_ids: [],
+            last_attention_cursor: -1,
+            last_sync_data_rev: -1,
+            last_sync_comp_rev: -1,
+            last_sync_pol_rev: -1,
+            last_sync_search: "",
+            last_sync_selected_key: "",
+            last_sync_outcome: "",
+            last_sync_pane_auth: false,
+            last_sync_agent_count: -1,
+            last_sync_selected_idx: -1,
+            last_sync_screen_sig: "",
+            last_sync_manager_status: "",
+            last_sync_attention_sig: "",
+            last_cached_tree: [],
+            sync_rebuild_count: 0,
+            sync_skip_count: 0
         ))
 
     # Project Caret dashboard + SessionViews through authorized QueryIR into a UITree.
+    # Revision-gated: skips query rebuild, UpdateComponents, and redundant
+    # UpdateDataModel ops when revisions and snapshot inputs are unchanged.
     me sync_dashboard(
         d: CsDashboard,
         sessions: [SessionView],
         pane_authorized: bool,
         now_ms: i64
     ) -> Result<UITree, text>:
-        val snap_pair = caret_build_roster_snapshot(d, sessions, self.runtime.revisions.data_revision)
-        val snap = snap_pair.0
-        self.key_bindings = snap_pair.1
-
         val search_filter = match a2ui_obj_get(self.runtime.draft.fields, "/draft/search"):
             case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
             case A2uiArgPresence.Omitted: ""
+
+        var screen_sig = d.screen.len().to_text()
+        if d.screen.len() > 0:
+            screen_sig = screen_sig + "|" + d.screen[0] + "|" + d.screen[d.screen.len() - 1]
+        var next_attention: [text] = []
+        var si_att = 0
+        while si_att < sessions.len():
+            if sessions[si_att].needs_attention:
+                next_attention.push(sessions[si_att].id.value)
+            si_att = si_att + 1
+        if next_attention.len() == 0:
+            var ai_att = 0
+            while ai_att < d.agents.len():
+                val ast = d.agents[ai_att].status.to_lower()
+                if ast == "waiting_approval" or ast == "waiting_answer":
+                    next_attention.push(d.agents[ai_att].agent_id)
+                ai_att = ai_att + 1
+        val attention_sig = next_attention.join(",")
+        val cur_data_rev = self.runtime.revisions.data_revision
+        val cur_comp_rev = self.runtime.revisions.composition_revision
+        val cur_pol_rev = self.runtime.revisions.policy_revision
+        val unchanged = (
+            self.last_cached_tree.len() > 0 and
+            self.last_sync_data_rev == cur_data_rev and
+            self.last_sync_comp_rev == cur_comp_rev and
+            self.last_sync_pol_rev == cur_pol_rev and
+            self.last_sync_search == search_filter and
+            self.last_sync_selected_key == self.selected_key and
+            self.last_sync_outcome == self.last_outcome_summary and
+            self.last_sync_pane_auth == pane_authorized and
+            self.last_sync_agent_count == d.agents.len() and
+            self.last_sync_selected_idx == d.selected and
+            self.last_sync_screen_sig == screen_sig and
+            self.last_sync_manager_status == d.manager_status and
+            self.last_sync_attention_sig == attention_sig
+        )
+        if unchanged:
+            self.sync_skip_count = self.sync_skip_count + 1
+            return Ok(self.last_cached_tree[0])
+
+        self.attention_session_ids = next_attention
+        if d.selected >= 0 and d.selected < d.agents.len() and d.agents[d.selected].pid > 0:
+            self.surviving_child_pid = d.agents[d.selected].pid
+        if d.session != "":
+            self.surviving_session_id = d.session
+
+        val snap_pair = caret_build_roster_snapshot(d, sessions, cur_data_rev)
+        val snap = snap_pair.0
+        self.key_bindings = snap_pair.1
 
         val owner = "caret_app:" + self.session_name
         val qgen = self.runtime.begin_query_generation()
@@ -211,12 +302,10 @@ pub class CaretA2uiHost:
                 sel_summary = wanted_id + " (" + d.agents[d.selected].spec + ")"
         val preview_txt = caret_selected_preview(d.screen, pane_authorized, 16384)
 
-        val comp_rev = self.runtime.revisions.composition_revision
-        val pol_rev = self.runtime.revisions.policy_revision
-        self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/status/summary", A2uiValue.Text(value: status_txt))?
-        self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/selected/summary", A2uiValue.Text(value: sel_summary))?
-        self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/selected/output", A2uiValue.Text(value: preview_txt))?
-        self.runtime.publish_view_result(qgen, comp_rev, pol_rev, "/view/outcome/summary", A2uiValue.Text(value: self.last_outcome_summary))?
+        self.runtime.publish_view_result(qgen, cur_comp_rev, cur_pol_rev, "/view/status/summary", A2uiValue.Text(value: status_txt))?
+        self.runtime.publish_view_result(qgen, cur_comp_rev, cur_pol_rev, "/view/selected/summary", A2uiValue.Text(value: sel_summary))?
+        self.runtime.publish_view_result(qgen, cur_comp_rev, cur_pol_rev, "/view/selected/output", A2uiValue.Text(value: preview_txt))?
+        self.runtime.publish_view_result(qgen, cur_comp_rev, cur_pol_rev, "/view/outcome/summary", A2uiValue.Text(value: self.last_outcome_summary))?
 
         self.surface_registry.apply_op(owner, A2uiSurfaceOp.UpdateDataModel(
             surface_id: self.surface_id, path: "/view/status/summary",
@@ -238,7 +327,22 @@ pub class CaretA2uiHost:
         val surf = match self.surface_registry.get_surface(owner, self.surface_id):
             case Some(s): s
             case None: return Err("caret_surface_missing")
-        a2ui_surface_to_ui_tree(surf)
+        val tree = a2ui_surface_to_ui_tree(surf)?
+        self.last_sync_data_rev = self.runtime.revisions.data_revision
+        self.last_sync_comp_rev = self.runtime.revisions.composition_revision
+        self.last_sync_pol_rev = self.runtime.revisions.policy_revision
+        self.last_sync_search = search_filter
+        self.last_sync_selected_key = self.selected_key
+        self.last_sync_outcome = self.last_outcome_summary
+        self.last_sync_pane_auth = pane_authorized
+        self.last_sync_agent_count = d.agents.len()
+        self.last_sync_selected_idx = d.selected
+        self.last_sync_screen_sig = screen_sig
+        self.last_sync_manager_status = d.manager_status
+        self.last_sync_attention_sig = attention_sig
+        self.last_cached_tree = [tree]
+        self.sync_rebuild_count = self.sync_rebuild_count + 1
+        Ok(tree)
 
     me register_action_variant(
         variant_label: text,
@@ -361,6 +465,76 @@ pub class CaretA2uiHost:
                         summary: self.last_outcome_summary, error_code: "",
                         domain_revision: self.runtime.revisions.data_revision + 1
                     ))
+        elif action_name == "caret.agent.next_attention" or action_name == "caret.next_attention":
+            if self.attention_session_ids.len() == 0:
+                self.last_outcome_summary = "No agent needs attention " + gen_tag
+                result = Ok(CommandOutcome(
+                    request_id: request_id, command_id: "caret.agent.next_attention",
+                    delivery: CommandDeliveryState.Acknowledged,
+                    summary: self.last_outcome_summary, error_code: "",
+                    domain_revision: self.runtime.revisions.data_revision
+                ))
+            else:
+                val next_idx = (self.last_attention_cursor + 1) % self.attention_session_ids.len()
+                val target_id = self.attention_session_ids[next_idx]
+                self.last_attention_cursor = next_idx
+                var found_key = ""
+                var found_lbl = target_id
+                var bi = 0
+                while bi < self.key_bindings.len():
+                    if self.key_bindings[bi].session.value == target_id:
+                        found_key = self.key_bindings[bi].opaque_key
+                        found_lbl = self.key_bindings[bi].label
+                        break
+                    bi = bi + 1
+                if found_key != "":
+                    self.selected_key = found_key
+                self.last_outcome_summary = "Attention " + found_lbl + " " + gen_tag
+                result = Ok(CommandOutcome(
+                    request_id: request_id, command_id: "caret.agent.next_attention",
+                    delivery: CommandDeliveryState.Acknowledged,
+                    summary: self.last_outcome_summary, error_code: "",
+                    domain_revision: self.runtime.revisions.data_revision + 1
+                ))
+        elif action_name == "caret.view.detach":
+            self.view_attached = false
+            self.last_outcome_summary = "Detached view; session " + self.surviving_session_id + " preserved " + gen_tag
+            result = Ok(CommandOutcome(
+                request_id: request_id, command_id: "caret.view.detach",
+                delivery: CommandDeliveryState.Acknowledged,
+                summary: self.last_outcome_summary, error_code: "",
+                domain_revision: self.runtime.revisions.data_revision
+            ))
+        elif action_name == "caret.view.rejoin":
+            if self.explicitly_stopped:
+                result = Ok(CommandOutcome(
+                    request_id: request_id, command_id: "caret.view.rejoin",
+                    delivery: CommandDeliveryState.Rejected,
+                    summary: "Rejected: session_stopped " + gen_tag,
+                    error_code: "session_stopped",
+                    domain_revision: self.runtime.revisions.data_revision
+                ))
+            else:
+                self.view_attached = true
+                self.last_outcome_summary = "Rejoined session " + self.surviving_session_id + " " + gen_tag
+                result = Ok(CommandOutcome(
+                    request_id: request_id, command_id: "caret.view.rejoin",
+                    delivery: CommandDeliveryState.Acknowledged,
+                    summary: self.last_outcome_summary, error_code: "",
+                    domain_revision: self.runtime.revisions.data_revision
+                ))
+        elif action_name == "caret.session.stop":
+            self.explicitly_stopped = true
+            self.view_attached = false
+            self.surviving_child_pid = 0
+            self.owner_generation = self.owner_generation + 1
+            self.last_outcome_summary = "Stopped session " + self.surviving_session_id + " " + gen_tag
+            result = Ok(CommandOutcome(
+                request_id: request_id, command_id: "caret.session.stop",
+                delivery: CommandDeliveryState.Acknowledged,
+                summary: self.last_outcome_summary, error_code: "",
+                domain_revision: self.runtime.revisions.data_revision + 1
+            ))
         elif action_name == "caret.send":
             match send_ctx_opt:
                 case None:
@@ -474,6 +648,46 @@ pub class CaretA2uiHost:
 
     me edit_draft_text(caller_principal: text, caller_surface: text, path: text, new_value: text) -> Result<i64, text>:
         self.runtime.apply_draft_edit(caller_principal, caller_surface, path, new_value)
+
+    me record_surviving_child(session_id: text, pid: i64):
+        if session_id != "":
+            self.surviving_session_id = session_id
+        if pid > 0:
+            self.surviving_child_pid = pid
+
+    me detach_view(request_id: text, now_ms: i64) -> Result<CommandOutcome, text>:
+        self.dispatch_action("caret.view.detach", [], true, None, CaretTransportDelivery.Sent, request_id, now_ms)
+
+    me rejoin_view(request_id: text, now_ms: i64) -> Result<CommandOutcome, text>:
+        self.dispatch_action("caret.view.rejoin", [], true, None, CaretTransportDelivery.Sent, request_id, now_ms)
+
+    me stop_session_explicit(request_id: text, now_ms: i64) -> Result<CommandOutcome, text>:
+        self.dispatch_action("caret.session.stop", [], true, None, CaretTransportDelivery.Sent, request_id, now_ms)
+
+    me bump_data_revision() -> i64:
+        self.runtime.revisions.data_revision = self.runtime.revisions.data_revision + 1
+        self.runtime.revisions.data_revision
+
+    fn is_view_attached(self) -> bool:
+        self.view_attached
+
+    fn is_explicitly_stopped(self) -> bool:
+        self.explicitly_stopped
+
+    fn surviving_session(self) -> text:
+        self.surviving_session_id
+
+    fn surviving_pid(self) -> i64:
+        self.surviving_child_pid
+
+    fn current_owner_generation(self) -> i64:
+        self.owner_generation
+
+    fn sync_rebuilds(self) -> i64:
+        self.sync_rebuild_count
+
+    fn sync_skips(self) -> i64:
+        self.sync_skip_count
 
     fn render_summary_line(tree: UITree) -> text:
         "cs-a2ui: session=" + self.session_name +
@@ -615,6 +829,8 @@ pub fn caret_ide_default_action_handler(action_name: text, args: [A2uiObjectEntr
             case A2uiArgPresence.Present(v): a2ui_value_as_text(v)
             case A2uiArgPresence.Omitted: ""
         return Ok("caret.refresh:" + search)
+    if action_name == "caret.agent.next_attention" or action_name == "caret.next_attention":
+        return Ok("caret.agent.next_attention")
     Err("unknown_caret_action:" + action_name)
 
 fn _caret_mount_ide_surface(

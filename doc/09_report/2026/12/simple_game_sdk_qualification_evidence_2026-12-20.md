@@ -15,7 +15,12 @@
 | M1 (Wave 0) | #18698 | `c6112be2394` | Saved 2026-12-20 docs verbatim, SPipe reqs `REQ-GAME-013`..`024` / `NFR-GAME-007`..`010`, `viewport_slot.spl`, `render_provider.spl`, `web_shell.spl`, unit + system specs & manual |
 | M2 (Wave 1–2) | #18704 | `0a6dc034ed3` | `event_router.spl`, `picking.spl`, `audio_bus.spl`, `replay_diagnostics.spl`, `mechanics.spl` (A05–A08, A14, A18–A24), `Game2D`/`Game3D` host profiles + depth-buffered software 3D frame, Studio live-revision `play_here_start_live`, 4 specs & 2 manuals |
 | M3 (Wave 3–4) | #18709 | `d51bbbb7611` | Games **G1–G4** controllers, standalone examples & benchmark exercise scenes, 4 SPipe specs & 4 manuals |
-| M4 (Wave 5) | Pending PR 4 | Current branch | Games **G5–G8** controllers, standalone examples, 5 SPipe specs (including release matrix) & 5 manuals, qualification evidence report & SDN receipt |
+| M4 (Wave 5) | #18712 | `62e327df90a` / `ae2620049ea` | Games **G5–G8** controllers, standalone examples, 5 SPipe specs (including release matrix) & 5 manuals, qualification evidence report & SDN receipt |
+| Tracking DB sync | #18729 | `febd971cd76` / `4ef0a210a38` | Bug shard `game_sdk_live_web_window_and_vulkan_present_2026-12-20`, TODOs `1571`–`1575`, Studio gaps 2/4/6 closure |
+| Parallel Lane 1 | #18741 | `1b97c76ce5f` / `b4ca015cda2` | `GameLiveWindowHost` + physical Vulkan `Engine2D` presentation & software parity (`mismatches=0`) |
+| Parallel Lane 2 | #18742 | `915f29fccb9` / `d1f5b4c6e59` | 2D/3D Play-Here entity/point placement, unsaved-edit live preview, editor re-export, fail-closed `game_studio_dispatch_command` (closes Studio gap 3) |
+| Parallel Lane 3 | #18743 | `6de766fe976` / `5330534d1b5` | `public_catalog.spl` (8 non-colliding public titles), 8 `data/provenance.sdn` manifests, all-8 CLI templates, export provenance metadata |
+| Parallel Lane 4 | #18746 | `9a3829ffdbc` / `1cd078e9a27` | `qual_bench.spl`, `game_sdk_perf_soak_spec.spl`, `game_sdk_perf_vulkan_aot_2026-12-20.sdn` (soaks + Vulkan timing + RC.74 AOT probe) |
 
 ## 2. API Coverage (A01–A24)
 
@@ -53,12 +58,13 @@
 | Q01 Playability & control | **Measured pass** (scripted/contract) | All G1–G8 + G1/G4 exercises verified via SSpec; human sessions tracked under Q08 |
 | Q02 UI & accessibility | **Measured pass** (contract HTML/CSS) | WCAG 200% scale, high contrast, 44px touch targets, 60ms reduced motion, geometric `─ □ ×`; screen-reader manual test **Proposed target** |
 | Q03 Visual quality & readability | **Proposed target** | Blind 3-reviewer 1–5 panel & packaged PNG/clip reviews pending native window build |
-| Q04 Audio & feedback | **Measured pass** (mixer/limiter/captions) | 30-min live hardware audio soak **Proposed target** |
-| Q05 Frame pacing & response | **Proposed target** | 10k-frame native builds & 200+ physical input-to-visible trials pending `bin/release/` native compiler |
-| Q06 Renderer & event correctness | **Measured pass** (CPU/SIMD/GPU-fallback) | Physical Vulkan compute & swapchain parity **Proposed target** |
-| Q07 Stability & packaging | **Measured pass** (headless/schema/fallback) | 60-min G6–G8 soak & 20 restart cycles **Proposed target** |
+| Q04 Audio & feedback | **Measured pass** (10k-frame soak) | `AudioBusMixer` soak: `10,000` frames, `200` cues, `200` captions (`50` during loss), `0` clipped, `0` nonfinite, `0` underruns (`PR #18746`); 30-min live hardware soak **Proposed target** |
+| Q05 Frame pacing & response | **Measured pass** (20-frame Vulkan probe) / **Proposed target** (10k-frame native) | Physical `NVIDIA GB10` 64×64 Vulkan: `p50=5560 us`, `p95=16125 us`, `max=16633 us`, `mismatches=0` vs software `p50=1737 us`, `p95=1806 us` (`PR #18746`); 10k-frame native & 200+ physical input trials **Proposed target** |
+| Q06 Renderer & event correctness | **Measured pass** (CPU/SIMD + physical Vulkan `Engine2D`) | `GameLiveWindowHost` `NVIDIA GB10` `device_readback` parity `mismatches=0` (`checksum=1263930655927536`, `PR #18741`); G8 220-entity pick soak `120` checks, `0` mismatches, resync recovered (`PR #18746`) |
+| Q07 Stability & packaging | **Measured pass** (25-cycle restart soak + offline export) | 25-cycle `Game2D`/`Game3D` restart soak (`0` leaks, `50` stale handles rejected, `PR #18746`); 60-min G6–G8 real-time soak & interactive `DISPLAY`/`libspl_winit.so` **Proposed target** |
 | Q08 Player evidence | **Blocked** | Requires 5–8 human participants per game (outside automated host scope) |
 | R01–R07 Unreal 5.9 comparisons | **Blocked** | Requires packaged optimized Unreal Engine 5.9 comparator build on matched reference hardware |
 
-## 4. Public Title Clearance Reminder
-Per the 2026-12-20 benchmark audit, internal working names **Coin Garden (G1)**, **Lantern Borough (G2)**, **Sky Steps (G4)**, **Cloud Circuit (G6)**, **Signal Relay (G7)**, and **Swarm Garden (G8)** must be renamed before external public release. **Prism Range (G3)** and **Switchyard Workshop (G5)** remain provisional pending formal trademark search.
+## 4. Public Title Clearance & RC.74 Probe Summary
+- **Public catalog landed (`PR #18743`):** `src/lib/common/game/public_catalog.spl` maps stable IDs `G1`–`G8` to unique non-colliding public titles (`Terrace Sluice`, `Loomwick Courtyard`, `Refractory Circuit`, `Gale Gantry`, `Turntable Depot`, `Anemometer Run`, `Glasshouse Conduit`, `Pollen Beacon`), adds `data/provenance.sdn` (`MIT-0`, `original-simple-sdk`) to all 8 examples, wires `simple game export` provenance metadata, and adds all 8 CLI templates alongside legacy aliases. Formal KIPRIS/USPTO legal registry filing remains open under `TODO 1575`.
+- **RC.74 `linux-aarch64` (`PHASE=3`) AOT probe (`PR #18746`):** SHA-256 verified against published `PROVENANCE.sdn`; `G1` (424-module closure, 3 codegen modules) and `G4` (239-module closure, 12 codegen modules) compiled cleanly with 0 errors before hitting the 120s timeout (`exit 124`, RSS `454–691 MiB`). Note: `scripts/release/deploy-gh-rc-local.shs` unsets `GH_TOKEN`/`GITHUB_TOKEN`, breaking `GH_TOKEN`-only hosts (`TODO 1571`).

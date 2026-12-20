@@ -1,0 +1,453 @@
+#![allow(primitive_api)] # SimpleOS D31 application compatibility matrix and isolated Linux-personality worker uses primitive byte/fd/count limits
+
+# SimpleOS P3 Application Compatibility Worker (D31)
+#
+# Provides a versioned application compatibility matrix and an isolated
+# Linux-personality worker with explicit memory, file-descriptor, and
+# filesystem limits. Tracks full app lifecycle (install, launch, open, edit,
+# save, print/export, restart, uninstall) through DurableJobJournal and reports
+# unsupported operations explicitly as Unsupported(<reason>).
+
+use os.services.extension_job_journal.{
+    JobKey, JobPrecondition, DurableJobJournal
+}
+
+enum CompatTier:
+    NativeSdk
+    SosixPosix
+    LinuxPersonality
+
+enum CompatOpKind:
+    Install
+    Launch
+    Open
+    Edit
+    Save
+    Print
+    Export
+    Restart
+    Uninstall
+
+enum CompatOpStatus:
+    Supported
+    Unsupported
+    Failed
+
+struct CompatOpOutcome:
+    op: CompatOpKind
+    status: CompatOpStatus
+    label: text
+    reason: text
+    job_id: u64
+
+struct CompatOpSupport:
+    op: CompatOpKind
+    supported: bool
+    reason: text
+
+struct CompatMatrixEntry:
+    app_id: text
+    app_name: text
+    app_version: text
+    matrix_version: text
+    tier: CompatTier
+    package_id: text
+    ops: [CompatOpSupport]
+
+struct WorkerLimits:
+    max_memory_bytes: u64
+    max_fds: u64
+    max_fs_bytes: u64
+    network_allowed: bool
+    graphics_isolated: bool
+    audio_isolated: bool
+
+struct WorkerUsage:
+    memory_bytes: u64
+    open_fds: u64
+    fs_bytes: u64
+
+struct CompatAppState:
+    app_id: text
+    app_version: text
+    tier: CompatTier
+    installed: bool
+    running: bool
+    opened_doc: text
+    doc_dirty: bool
+    doc_revision: u64
+    saved_revision: u64
+    last_export_ref: text
+    restarts: u64
+    generation: u64
+
+fn compat_op_name(op: CompatOpKind) -> text:
+    match op:
+        case CompatOpKind.Install: "install"
+        case CompatOpKind.Launch: "launch"
+        case CompatOpKind.Open: "open"
+        case CompatOpKind.Edit: "edit"
+        case CompatOpKind.Save: "save"
+        case CompatOpKind.Print: "print"
+        case CompatOpKind.Export: "export"
+        case CompatOpKind.Restart: "restart"
+        case CompatOpKind.Uninstall: "uninstall"
+
+fn compat_tier_name(tier: CompatTier) -> text:
+    match tier:
+        case CompatTier.NativeSdk: "native-sdk"
+        case CompatTier.SosixPosix: "sosix-posix"
+        case CompatTier.LinuxPersonality: "linux-personality"
+
+fn compat_outcome_ok(op: CompatOpKind, detail: text, job_id: u64) -> CompatOpOutcome:
+    CompatOpOutcome(
+        op: op,
+        status: CompatOpStatus.Supported,
+        label: "Supported({detail})",
+        reason: "",
+        job_id: job_id
+    )
+
+fn compat_outcome_unsupported(op: CompatOpKind, reason: text) -> CompatOpOutcome:
+    CompatOpOutcome(
+        op: op,
+        status: CompatOpStatus.Unsupported,
+        label: "Unsupported({reason})",
+        reason: reason,
+        job_id: 0u64
+    )
+
+fn compat_outcome_failed(op: CompatOpKind, reason: text, job_id: u64) -> CompatOpOutcome:
+    CompatOpOutcome(
+        op: op,
+        status: CompatOpStatus.Failed,
+        label: "Failed({reason})",
+        reason: reason,
+        job_id: job_id
+    )
+
+class AppCompatWorker:
+    worker_id: text
+    matrix_version: text
+    limits: WorkerLimits
+    usage: WorkerUsage
+    loader_isolated: bool
+    process_isolated: bool
+    fs_isolated: bool
+    matrix: [CompatMatrixEntry]
+    apps: [CompatAppState]
+    journal: DurableJobJournal
+    policy_revision: u64
+    next_req_seq: u64
+    last_error: text
+
+    static fn new(worker_id: text, matrix_version: text, limits: WorkerLimits) -> AppCompatWorker:
+        AppCompatWorker(
+            worker_id: worker_id,
+            matrix_version: matrix_version,
+            limits: limits,
+            usage: WorkerUsage(memory_bytes: 0u64, open_fds: 0u64, fs_bytes: 0u64),
+            loader_isolated: true,
+            process_isolated: true,
+            fs_isolated: true,
+            matrix: [],
+            apps: [],
+            journal: DurableJobJournal.new(),
+            policy_revision: 1u64,
+            next_req_seq: 1u64,
+            last_error: ""
+        )
+
+    fn _find_matrix(app_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.matrix.len():
+            if self.matrix[i].app_id == app_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_app(app_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.apps.len():
+            if self.apps[i].app_id == app_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _lookup_op_support(entry: CompatMatrixEntry, op: CompatOpKind) -> CompatOpSupport:
+        val target = compat_op_name(op)
+        var i: i64 = 0
+        while i < entry.ops.len():
+            if compat_op_name(entry.ops[i].op) == target:
+                return entry.ops[i]
+            i = i + 1
+        CompatOpSupport(op: op, supported: false, reason: "not_declared_in_matrix")
+
+    fn is_fully_isolated() -> bool:
+        self.loader_isolated and self.process_isolated and self.fs_isolated and self.limits.graphics_isolated and self.limits.audio_isolated
+
+    me register_matrix_entry(entry: CompatMatrixEntry) -> Result<text, text>:
+        if entry.app_id == "" or entry.app_version == "":
+            return Err("invalid_matrix_entry")
+        if entry.matrix_version != self.matrix_version:
+            return Err("matrix_version_mismatch")
+        val existing = self._find_matrix(entry.app_id)
+        if existing >= 0:
+            self.matrix[existing] = entry
+            return Ok("updated")
+        self.matrix.push(entry)
+        Ok("registered")
+
+    fn get_matrix_entry(app_id: text) -> Option<CompatMatrixEntry>:
+        val idx = self._find_matrix(app_id)
+        if idx < 0:
+            return None
+        Some(self.matrix[idx])
+
+    fn get_app_state(app_id: text) -> Option<CompatAppState>:
+        val idx = self._find_app(app_id)
+        if idx < 0:
+            return None
+        Some(self.apps[idx])
+
+    fn list_unsupported_ops(app_id: text) -> [text]:
+        val idx = self._find_matrix(app_id)
+        if idx < 0:
+            return ["Unsupported(app_not_in_matrix)"]
+        val entry = self.matrix[idx]
+        var out: [text] = []
+        var i: i64 = 0
+        while i < entry.ops.len():
+            val s = entry.ops[i]
+            if not s.supported:
+                val op_lbl = compat_op_name(s.op)
+                out.push("{op_lbl}:Unsupported({s.reason})")
+            i = i + 1
+        out
+
+    me _next_req_id(prefix: text) -> text:
+        val seq = self.next_req_seq
+        self.next_req_seq = self.next_req_seq + 1u64
+        "{prefix}-{seq}"
+
+    me _record_job(app_id: text, op: CompatOpKind, generation: u64, data_rev: u64, output_ref: text, digest: text) -> u64:
+        val op_name = compat_op_name(op)
+        val req_id = self._next_req_id(op_name)
+        val key = JobKey(
+            target_id: self.worker_id,
+            owner_id: "compat-worker",
+            operation_id: "compat.{op_name}",
+            request_id: req_id
+        )
+        val pre = JobPrecondition(
+            resource_id: app_id,
+            generation: generation,
+            data_revision: data_rev,
+            policy_revision: self.policy_revision
+        )
+        val sub = self.journal.submit(key, digest, pre, self.worker_id, self.matrix_version, 60000u64, generation, data_rev, self.policy_revision)
+        if not sub.accepted:
+            return 0u64
+        self.journal.advance_progress(sub.job_id, op_name, 1u64, 1u64, 1u64, true)
+        self.journal.mark_committed(sub.job_id, output_ref, data_rev)
+        sub.job_id
+
+    me _check_isolation_and_op(app_id: text, op: CompatOpKind) -> Result<CompatMatrixEntry, CompatOpOutcome>:
+        if not self.is_fully_isolated():
+            self.last_error = "worker_isolation_boundary_incomplete"
+            return Err(compat_outcome_failed(op, "worker_isolation_boundary_incomplete", 0u64))
+        val m_idx = self._find_matrix(app_id)
+        if m_idx < 0:
+            self.last_error = "Unsupported(app_not_in_matrix)"
+            return Err(compat_outcome_unsupported(op, "app_not_in_matrix"))
+        val entry = self.matrix[m_idx]
+        val sup = self._lookup_op_support(entry, op)
+        if not sup.supported:
+            self.last_error = "Unsupported({sup.reason})"
+            return Err(compat_outcome_unsupported(op, sup.reason))
+        Ok(entry)
+
+    me _check_limits(mem_delta: u64, fd_delta: u64, fs_delta: u64) -> Result<bool, text>:
+        if self.usage.memory_bytes + mem_delta > self.limits.max_memory_bytes:
+            return Err("memory_limit_exceeded")
+        if self.usage.open_fds + fd_delta > self.limits.max_fds:
+            return Err("fd_limit_exceeded")
+        if self.usage.fs_bytes + fs_delta > self.limits.max_fs_bytes:
+            return Err("fs_limit_exceeded")
+        Ok(true)
+
+    me install(app_id: text, fs_bytes: u64) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Install)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val entry = chk.unwrap()
+        val lim = self._check_limits(0u64, 0u64, fs_bytes)
+        if lim.is_err():
+            val reason = lim.unwrap_err()
+            self.last_error = reason
+            return compat_outcome_failed(CompatOpKind.Install, reason, 0u64)
+        self.usage.fs_bytes = self.usage.fs_bytes + fs_bytes
+        val existing = self._find_app(app_id)
+        var gen_id = 1u64
+        if existing >= 0:
+            var st = self.apps[existing]
+            st.installed = true
+            st.app_version = entry.app_version
+            st.generation = st.generation + 1u64
+            gen_id = st.generation
+            self.apps[existing] = st
+        else:
+            self.apps.push(CompatAppState(
+                app_id: app_id,
+                app_version: entry.app_version,
+                tier: entry.tier,
+                installed: true,
+                running: false,
+                opened_doc: "",
+                doc_dirty: false,
+                doc_revision: 0u64,
+                saved_revision: 0u64,
+                last_export_ref: "",
+                restarts: 0u64,
+                generation: 1u64
+            ))
+        val jid = self._record_job(app_id, CompatOpKind.Install, gen_id, 0u64, "installed:{entry.package_id}", "install:{app_id}:{entry.app_version}")
+        compat_outcome_ok(CompatOpKind.Install, entry.package_id, jid)
+
+    me launch(app_id: text, mem_bytes: u64, fds: u64) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Launch)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].installed:
+            return compat_outcome_failed(CompatOpKind.Launch, "app_not_installed", 0u64)
+        val lim = self._check_limits(mem_bytes, fds, 0u64)
+        if lim.is_err():
+            val reason = lim.unwrap_err()
+            self.last_error = reason
+            return compat_outcome_failed(CompatOpKind.Launch, reason, 0u64)
+        self.usage.memory_bytes = self.usage.memory_bytes + mem_bytes
+        self.usage.open_fds = self.usage.open_fds + fds
+        var st = self.apps[idx]
+        st.running = true
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, CompatOpKind.Launch, st.generation, st.doc_revision, "pid:{app_id}", "launch:{app_id}:{st.generation}")
+        compat_outcome_ok(CompatOpKind.Launch, compat_tier_name(st.tier), jid)
+
+    me open_document(app_id: text, doc_path: text, fd_cost: u64) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Open)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].running:
+            return compat_outcome_failed(CompatOpKind.Open, "app_not_running", 0u64)
+        val lim = self._check_limits(0u64, fd_cost, 0u64)
+        if lim.is_err():
+            val reason = lim.unwrap_err()
+            self.last_error = reason
+            return compat_outcome_failed(CompatOpKind.Open, reason, 0u64)
+        self.usage.open_fds = self.usage.open_fds + fd_cost
+        var st = self.apps[idx]
+        st.opened_doc = doc_path
+        st.doc_dirty = false
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, CompatOpKind.Open, st.generation, st.doc_revision, doc_path, "open:{doc_path}")
+        compat_outcome_ok(CompatOpKind.Open, doc_path, jid)
+
+    me edit_document(app_id: text, edit_tag: text) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Edit)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].running or self.apps[idx].opened_doc == "":
+            return compat_outcome_failed(CompatOpKind.Edit, "no_open_document", 0u64)
+        var st = self.apps[idx]
+        st.doc_revision = st.doc_revision + 1u64
+        st.doc_dirty = true
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, CompatOpKind.Edit, st.generation, st.doc_revision, edit_tag, "edit:{app_id}:{st.doc_revision}:{edit_tag}")
+        compat_outcome_ok(CompatOpKind.Edit, "rev-{st.doc_revision}", jid)
+
+    me save_document(app_id: text, delta_fs_bytes: u64) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Save)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or self.apps[idx].opened_doc == "":
+            return compat_outcome_failed(CompatOpKind.Save, "no_open_document", 0u64)
+        val lim = self._check_limits(0u64, 0u64, delta_fs_bytes)
+        if lim.is_err():
+            val reason = lim.unwrap_err()
+            self.last_error = reason
+            return compat_outcome_failed(CompatOpKind.Save, reason, 0u64)
+        self.usage.fs_bytes = self.usage.fs_bytes + delta_fs_bytes
+        var st = self.apps[idx]
+        st.saved_revision = st.doc_revision
+        st.doc_dirty = false
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, CompatOpKind.Save, st.generation, st.saved_revision, st.opened_doc, "save:{app_id}:{st.saved_revision}")
+        compat_outcome_ok(CompatOpKind.Save, "saved-rev-{st.saved_revision}", jid)
+
+    me print_or_export(app_id: text, is_print: bool, target_ref: text) -> CompatOpOutcome:
+        var op = CompatOpKind.Export
+        if is_print:
+            op = CompatOpKind.Print
+        val chk = self._check_isolation_and_op(app_id, op)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].running:
+            return compat_outcome_failed(op, "app_not_running", 0u64)
+        var st = self.apps[idx]
+        st.last_export_ref = target_ref
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, op, st.generation, st.saved_revision, target_ref, "out:{app_id}:{target_ref}")
+        compat_outcome_ok(op, target_ref, jid)
+
+    me restart(app_id: text) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Restart)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].installed:
+            return compat_outcome_failed(CompatOpKind.Restart, "app_not_installed", 0u64)
+        var st = self.apps[idx]
+        st.running = true
+        st.restarts = st.restarts + 1u64
+        st.doc_dirty = false
+        self.apps[idx] = st
+        val jid = self._record_job(app_id, CompatOpKind.Restart, st.generation, st.saved_revision, "restarted:{st.restarts}", "restart:{app_id}:{st.restarts}")
+        compat_outcome_ok(CompatOpKind.Restart, "restarts-{st.restarts}", jid)
+
+    me uninstall(app_id: text, reclaim_mem: u64, reclaim_fds: u64, reclaim_fs: u64) -> CompatOpOutcome:
+        val chk = self._check_isolation_and_op(app_id, CompatOpKind.Uninstall)
+        if chk.is_err():
+            return chk.unwrap_err()
+        val idx = self._find_app(app_id)
+        if idx < 0 or not self.apps[idx].installed:
+            return compat_outcome_failed(CompatOpKind.Uninstall, "app_not_installed", 0u64)
+        var st = self.apps[idx]
+        st.installed = false
+        st.running = false
+        st.opened_doc = ""
+        st.doc_dirty = false
+        self.apps[idx] = st
+        if self.usage.memory_bytes >= reclaim_mem:
+            self.usage.memory_bytes = self.usage.memory_bytes - reclaim_mem
+        else:
+            self.usage.memory_bytes = 0u64
+        if self.usage.open_fds >= reclaim_fds:
+            self.usage.open_fds = self.usage.open_fds - reclaim_fds
+        else:
+            self.usage.open_fds = 0u64
+        if self.usage.fs_bytes >= reclaim_fs:
+            self.usage.fs_bytes = self.usage.fs_bytes - reclaim_fs
+        else:
+            self.usage.fs_bytes = 0u64
+        val jid = self._record_job(app_id, CompatOpKind.Uninstall, st.generation, st.saved_revision, "uninstalled:{app_id}", "uninstall:{app_id}")
+        compat_outcome_ok(CompatOpKind.Uninstall, "uninstalled", jid)
+
+export CompatTier, CompatOpKind, CompatOpStatus, CompatOpOutcome, CompatOpSupport
+export CompatMatrixEntry, WorkerLimits, WorkerUsage, CompatAppState
+export compat_op_name, compat_tier_name, compat_outcome_ok, compat_outcome_unsupported, compat_outcome_failed
+export AppCompatWorker

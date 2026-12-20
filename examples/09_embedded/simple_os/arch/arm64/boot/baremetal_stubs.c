@@ -3538,13 +3538,16 @@ RuntimeValue rt_arm_virtio_blk_set_mmio_base(RuntimeValue base_val)
     return NIL_VALUE;
 }
 
+/* The fixed descriptor, available and used ring offsets assume 128 slots. */
+#define ARM_BOOT_BLK_QUEUE_SIZE 128U
+
 RuntimeValue rt_arm_virtio_blk_configure_queue(RuntimeValue version_val)
 {
     uint32_t version = (uint32_t)(uint64_t)version_val;
     uint64_t queue = (uint64_t)(uintptr_t)g_arm_virtq_storage;
     volatile uint32_t *mmio = (volatile uint32_t *)(uintptr_t)g_arm_virtio_blk_mmio_base;
     mmio[0x030U / 4U] = 0U;
-    mmio[0x038U / 4U] = 128U;
+    mmio[0x038U / 4U] = ARM_BOOT_BLK_QUEUE_SIZE;
     if (version == 1U) {
         mmio[0x028U / 4U] = 4096U;
         mmio[0x03cU / 4U] = 4096U;
@@ -4512,6 +4515,8 @@ static int arm64_net_setup_queue(volatile uint32_t *mmio, uint32_t queue,
     return mmio[VMMIO_QUEUE_READY / 4U] == 1U;
 }
 
+#include "virtio_gpu_mmio.inc.h"
+
 RuntimeValue rt_arm64_virtio_net_init(void)
 {
     g_arm64_net_ready = 0U;
@@ -5200,8 +5205,8 @@ static int _simpleos_blk_bringup(void)
 {
     if (g_simpleos_blk_ready) return 1;
 
-    g_arm_virtio_blk_mmio_base = SIMPLEOS_ARM_VIRTIO_BLK_MMIO_BASE_DEFAULT;
-
+    /* The initial default is slot 31. Preserve the probe's selected slot
+     * when another VirtIO device occupies that address. */
     uint32_t magic = _simpleos_blk_reg_rd32(0x000U);
     if (magic == 0U) {
         serial_puts("[nvme-c] virtio fail stage=magic_zero\r\n");
@@ -5250,11 +5255,11 @@ static int _simpleos_blk_bringup(void)
     /* queue 0 setup */
     _simpleos_blk_reg_wr32(0x030U, 0U);          /* QueueSel = 0 */
     uint32_t max_queue = _simpleos_blk_reg_rd32(0x034U); /* QueueNumMax */
-    if (max_queue == 0U) {
+    if (max_queue < ARM_BOOT_BLK_QUEUE_SIZE) {
+        _simpleos_blk_reg_wr32(0x070U, status | 128U); /* FAILED */
         serial_puts("[nvme-c] virtio fail stage=max_queue\r\n");
         return 0;
     }
-    _simpleos_blk_reg_wr32(0x038U, 128U);        /* QueueNum = 128 */
 
     /* zero the shared virtqueue storage, then program queue addresses via the
      * existing configure_queue helper (handles legacy vs modern layout). */

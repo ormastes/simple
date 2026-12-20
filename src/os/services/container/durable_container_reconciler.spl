@@ -1,0 +1,388 @@
+#![allow(primitive_api)] # SimpleOS durable container reconciler, resource limits, mounts & OCI v2 contract (S13)
+# Durable Container Reconciler (S13)
+# MDSOC+: user-space headless container lifecycle controller
+#
+# Reconciles persistent journaled container records across controller loss
+# without spawning duplicate workers, enforces CPU/memory/PID limits, tracks
+# persistent mounts with zero orphan mounts on teardown, and advertises only
+# tested OCI operations. Zero UI/WM imports.
+
+use std.common.contracts.container.runtime_v1.{RuntimeProviderContractV1}
+
+pub val OCI_SUPPORTED_OPS: [text] = ["create", "start", "state", "kill", "delete", "logs", "recover"]
+
+pub fn simpleos_durable_container_contract_v2() -> RuntimeProviderContractV1:
+    RuntimeProviderContractV1(
+        provider_id: "simpleos-durable-container-v2",
+        version: 2,
+        supports_recovery: true,
+        supports_logs: true
+    )
+
+pub fn is_oci_op_supported(op: text) -> bool:
+    for s in OCI_SUPPORTED_OPS:
+        if s == op:
+            return true
+    false
+
+struct PersistentMountSpec:
+    volume_name: text
+    target_path: text
+    read_only: bool
+
+struct OciContainerSpec:
+    container_id: text
+    image_digest: text
+    cpu_millicores_limit: u64
+    memory_mb_limit: u64
+    pids_limit: u64
+    mounts: [PersistentMountSpec]
+    virtual_net_cidr: text
+    restart_policy: text
+
+struct DurableContainerRecord:
+    spec: OciContainerSpec
+    phase: text
+    worker_pid: u64
+    generation: u64
+    cpu_used_millicores: u64
+    mem_used_mb: u64
+    pids_used: u64
+    active_mounts: [text]
+    logs: [text]
+
+fn _u64_in_list(items: [u64], needle: u64) -> bool:
+    for it in items:
+        if it == needle:
+            return true
+    false
+
+fn _parse_u64_s13(s: text) -> u64:
+    var acc: u64 = 0u64
+    var i: i64 = 0
+    while i < s.len().to_i64():
+        val ch = s.slice(i, i + 1)
+        var d: u64 = 99u64
+        if ch == "0": d = 0u64
+        elif ch == "1": d = 1u64
+        elif ch == "2": d = 2u64
+        elif ch == "3": d = 3u64
+        elif ch == "4": d = 4u64
+        elif ch == "5": d = 5u64
+        elif ch == "6": d = 6u64
+        elif ch == "7": d = 7u64
+        elif ch == "8": d = 8u64
+        elif ch == "9": d = 9u64
+        if d > 9u64:
+            break
+        acc = acc * 10u64 + d
+        i = i + 1
+    acc
+
+fn _unquote_s13(raw: text) -> text:
+    if raw.starts_with("\"") and raw.ends_with("\"") and raw.len() >= 2:
+        return raw.slice(1, raw.len() - 1)
+    raw
+
+class DurableContainerReconciler:
+    """Journal-backed container reconciler preventing duplicates and orphan mounts."""
+    host_cpu_budget: u64
+    host_mem_budget_mb: u64
+    records: [DurableContainerRecord]
+    next_pid: u64
+    duplicate_spawns_prevented: u64
+    reconcile_runs: u64
+
+impl DurableContainerReconciler:
+
+    static fn new(host_cpu_budget: u64, host_mem_budget_mb: u64) -> DurableContainerReconciler:
+        DurableContainerReconciler(
+            host_cpu_budget: host_cpu_budget,
+            host_mem_budget_mb: host_mem_budget_mb,
+            records: [],
+            next_pid: 200u64,
+            duplicate_spawns_prevented: 0u64,
+            reconcile_runs: 0u64
+        )
+
+    fn _find_idx(container_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            if self.records[i].spec.container_id == container_id:
+                return i
+            i = i + 1
+        -1
+
+    me _replace_at(idx: i64, rec: DurableContainerRecord):
+        var updated: [DurableContainerRecord] = []
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            if i == idx:
+                updated = updated.push(rec)
+            else:
+                updated = updated.push(self.records[i])
+            i = i + 1
+        self.records = updated
+
+    fn _used_budgets() -> (u64, u64):
+        var cpu: u64 = 0u64
+        var mem: u64 = 0u64
+        for r in self.records:
+            if r.phase == "running":
+                cpu = cpu + r.spec.cpu_millicores_limit
+                mem = mem + r.spec.memory_mb_limit
+        (cpu, mem)
+
+    me invoke_oci_op(op: text) -> Result<bool, text>:
+        if not is_oci_op_supported(op):
+            return Err("oci_op_unsupported:{op}")
+        Ok(true)
+
+    me create_and_start(spec: OciContainerSpec) -> Result<DurableContainerRecord, text>:
+        if spec.container_id == "":
+            return Err("invalid_container_id")
+        if not (spec.image_digest.starts_with("sha256:") or spec.image_digest.starts_with("blake3:")):
+            return Err("invalid_image_digest")
+        if spec.cpu_millicores_limit == 0u64 or spec.memory_mb_limit == 0u64 or spec.pids_limit == 0u64:
+            return Err("resource_limits_required")
+
+        val existing_idx = self._find_idx(spec.container_id)
+        if existing_idx >= 0:
+            val cur = self.records[existing_idx]
+            if cur.phase == "running":
+                self.duplicate_spawns_prevented = self.duplicate_spawns_prevented + 1u64
+                return Ok(cur)
+
+        val used = self._used_budgets()
+        if used.0 + spec.cpu_millicores_limit > self.host_cpu_budget:
+            return Err("host_cpu_budget_exceeded")
+        if used.1 + spec.memory_mb_limit > self.host_mem_budget_mb:
+            return Err("host_mem_budget_exceeded")
+
+        var mount_paths: [text] = []
+        for m in spec.mounts:
+            mount_paths = mount_paths.push("{m.volume_name}:{m.target_path}")
+        val pid = self.next_pid
+        self.next_pid = self.next_pid + 1u64
+        val gen = if existing_idx >= 0: self.records[existing_idx].generation + 1u64 else: 1u64
+        val rec = DurableContainerRecord(
+            spec: spec,
+            phase: "running",
+            worker_pid: pid,
+            generation: gen,
+            cpu_used_millicores: 0u64,
+            mem_used_mb: 0u64,
+            pids_used: 1u64,
+            active_mounts: mount_paths,
+            logs: ["started pid={pid} gen={gen}"]
+        )
+        if existing_idx >= 0:
+            self._replace_at(existing_idx, rec)
+        else:
+            self.records = self.records.push(rec)
+        Ok(rec)
+
+    me enforce_usage(container_id: text, cpu_mc: u64, mem_mb: u64, pids: u64) -> Result<bool, text>:
+        val idx = self._find_idx(container_id)
+        if idx < 0:
+            return Err("container_not_found:{container_id}")
+        val cur = self.records[idx]
+        if cur.phase != "running":
+            return Err("container_not_running:{container_id}")
+        if cpu_mc > cur.spec.cpu_millicores_limit:
+            return Err("resource_limit_exceeded:cpu")
+        if mem_mb > cur.spec.memory_mb_limit:
+            return Err("resource_limit_exceeded:memory")
+        if pids > cur.spec.pids_limit:
+            return Err("resource_limit_exceeded:pids")
+        self._replace_at(idx, DurableContainerRecord(
+            spec: cur.spec,
+            phase: cur.phase,
+            worker_pid: cur.worker_pid,
+            generation: cur.generation,
+            cpu_used_millicores: cpu_mc,
+            mem_used_mb: mem_mb,
+            pids_used: pids,
+            active_mounts: cur.active_mounts,
+            logs: cur.logs
+        ))
+        Ok(true)
+
+    me append_log(container_id: text, line: text) -> bool:
+        val idx = self._find_idx(container_id)
+        if idx < 0:
+            return false
+        val cur = self.records[idx]
+        var next_logs: [text] = []
+        val start = if cur.logs.len() >= 64: cur.logs.len() - 63 else: 0
+        var i: i64 = start
+        while i < cur.logs.len().to_i64():
+            next_logs = next_logs.push(cur.logs[i])
+            i = i + 1
+        next_logs = next_logs.push(line)
+        self._replace_at(idx, DurableContainerRecord(
+            spec: cur.spec,
+            phase: cur.phase,
+            worker_pid: cur.worker_pid,
+            generation: cur.generation,
+            cpu_used_millicores: cur.cpu_used_millicores,
+            mem_used_mb: cur.mem_used_mb,
+            pids_used: cur.pids_used,
+            active_mounts: cur.active_mounts,
+            logs: next_logs
+        ))
+        true
+
+    fn read_logs(container_id: text) -> [text]:
+        val idx = self._find_idx(container_id)
+        if idx < 0:
+            return []
+        self.records[idx].logs
+
+    me stop_and_delete(container_id: text) -> Result<bool, text>:
+        val idx = self._find_idx(container_id)
+        if idx < 0:
+            return Err("container_not_found:{container_id}")
+        val cur = self.records[idx]
+        self._replace_at(idx, DurableContainerRecord(
+            spec: cur.spec,
+            phase: "deleted",
+            worker_pid: 0u64,
+            generation: cur.generation,
+            cpu_used_millicores: 0u64,
+            mem_used_mb: 0u64,
+            pids_used: 0u64,
+            active_mounts: [],
+            logs: cur.logs
+        ))
+        Ok(true)
+
+    fn orphan_mount_count() -> i32:
+        var count: i32 = 0
+        for r in self.records:
+            if r.phase != "running" and r.active_mounts.len() > 0:
+                count = count + 1
+        count
+
+    fn export_journal_sdn() -> text:
+        var out = "container_count = {self.records.len()}\nnext_pid = {self.next_pid}\n"
+        var i: i64 = 0
+        while i < self.records.len().to_i64():
+            val r = self.records[i]
+            val p = "c.{i}."
+            val m_csv = r.active_mounts.join(",")
+            out = "{out}{p}id = \"{r.spec.container_id}\"\n"
+            out = "{out}{p}digest = \"{r.spec.image_digest}\"\n"
+            out = "{out}{p}cpu = {r.spec.cpu_millicores_limit}\n"
+            out = "{out}{p}mem = {r.spec.memory_mb_limit}\n"
+            out = "{out}{p}pids = {r.spec.pids_limit}\n"
+            out = "{out}{p}net = \"{r.spec.virtual_net_cidr}\"\n"
+            out = "{out}{p}restart = \"{r.spec.restart_policy}\"\n"
+            out = "{out}{p}phase = \"{r.phase}\"\n"
+            out = "{out}{p}pid = {r.worker_pid}\n"
+            out = "{out}{p}gen = {r.generation}\n"
+            out = "{out}{p}mounts = \"{m_csv}\"\n"
+            i = i + 1
+        out
+
+    static fn recover_after_controller_loss(
+        journal_sdn: text,
+        live_worker_pids: [u64],
+        host_cpu_budget: u64,
+        host_mem_budget_mb: u64
+    ) -> DurableContainerReconciler:
+        var rec = DurableContainerReconciler.new(host_cpu_budget, host_mem_budget_mb)
+        val lines = "{journal_sdn}\n".split("\n")
+        var count: i64 = 0
+        for line in lines:
+            val t = line.trim()
+            if t.starts_with("container_count = "):
+                count = _parse_u64_s13(t.slice(18, t.len()).trim()).to_i64()
+            elif t.starts_with("next_pid = "):
+                val np = _parse_u64_s13(t.slice(11, t.len()).trim())
+                if np > rec.next_pid:
+                    rec.next_pid = np
+        var i: i64 = 0
+        while i < count:
+            val p = "c.{i}."
+            var cid = ""
+            var digest = ""
+            var cpu: u64 = 100u64
+            var mem: u64 = 64u64
+            var pids: u64 = 16u64
+            var net = ""
+            var restart = "no"
+            var phase = "stopped"
+            var pid: u64 = 0u64
+            var gen: u64 = 1u64
+            var mounts_raw = ""
+            for line in lines:
+                val t = line.trim()
+                if t.starts_with("{p}id = "): cid = _unquote_s13(t.slice("{p}id = ".len(), t.len()).trim())
+                elif t.starts_with("{p}digest = "): digest = _unquote_s13(t.slice("{p}digest = ".len(), t.len()).trim())
+                elif t.starts_with("{p}cpu = "): cpu = _parse_u64_s13(t.slice("{p}cpu = ".len(), t.len()).trim())
+                elif t.starts_with("{p}mem = "): mem = _parse_u64_s13(t.slice("{p}mem = ".len(), t.len()).trim())
+                elif t.starts_with("{p}pids = "): pids = _parse_u64_s13(t.slice("{p}pids = ".len(), t.len()).trim())
+                elif t.starts_with("{p}net = "): net = _unquote_s13(t.slice("{p}net = ".len(), t.len()).trim())
+                elif t.starts_with("{p}restart = "): restart = _unquote_s13(t.slice("{p}restart = ".len(), t.len()).trim())
+                elif t.starts_with("{p}phase = "): phase = _unquote_s13(t.slice("{p}phase = ".len(), t.len()).trim())
+                elif t.starts_with("{p}pid = "): pid = _parse_u64_s13(t.slice("{p}pid = ".len(), t.len()).trim())
+                elif t.starts_with("{p}gen = "): gen = _parse_u64_s13(t.slice("{p}gen = ".len(), t.len()).trim())
+                elif t.starts_with("{p}mounts = "): mounts_raw = _unquote_s13(t.slice("{p}mounts = ".len(), t.len()).trim())
+            if cid != "":
+                val spec = OciContainerSpec(
+                    container_id: cid,
+                    image_digest: digest,
+                    cpu_millicores_limit: cpu,
+                    memory_mb_limit: mem,
+                    pids_limit: pids,
+                    mounts: [],
+                    virtual_net_cidr: net,
+                    restart_policy: restart
+                )
+                val active_mounts = if mounts_raw == "": [] else: mounts_raw.split(",")
+                if phase == "running" and _u64_in_list(live_worker_pids, pid):
+                    # Adopt live worker directly — zero duplicate spawns.
+                    rec.records = rec.records.push(DurableContainerRecord(
+                        spec: spec,
+                        phase: "running",
+                        worker_pid: pid,
+                        generation: gen,
+                        cpu_used_millicores: 0u64,
+                        mem_used_mb: 0u64,
+                        pids_used: 1u64,
+                        active_mounts: active_mounts,
+                        logs: ["adopted live pid={pid}"]
+                    ))
+                elif phase == "running" and restart == "always":
+                    val next_p = rec.next_pid
+                    rec.next_pid = rec.next_pid + 1u64
+                    rec.records = rec.records.push(DurableContainerRecord(
+                        spec: spec,
+                        phase: "running",
+                        worker_pid: next_p,
+                        generation: gen + 1u64,
+                        cpu_used_millicores: 0u64,
+                        mem_used_mb: 0u64,
+                        pids_used: 1u64,
+                        active_mounts: active_mounts,
+                        logs: ["restarted pid={next_p}"]
+                    ))
+                else:
+                    rec.records = rec.records.push(DurableContainerRecord(
+                        spec: spec,
+                        phase: if phase == "deleted": "deleted" else: "stopped",
+                        worker_pid: 0u64,
+                        generation: gen,
+                        cpu_used_millicores: 0u64,
+                        mem_used_mb: 0u64,
+                        pids_used: 0u64,
+                        active_mounts: [],
+                        logs: ["recovered phase={phase}"]
+                    ))
+            i = i + 1
+        rec.reconcile_runs = 1u64
+        rec
+
+export OCI_SUPPORTED_OPS, simpleos_durable_container_contract_v2, is_oci_op_supported
+export PersistentMountSpec, OciContainerSpec, DurableContainerRecord, DurableContainerReconciler

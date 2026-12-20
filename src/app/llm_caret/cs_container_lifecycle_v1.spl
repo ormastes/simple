@@ -24,7 +24,8 @@ use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{MacosSeatbelt
     macos_seatbelt_canonical_path_v1, macos_seatbelt_compile_profile_v1,
     macos_seatbelt_run_argv_v1}
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_join_path_for_v1}
-use app.llm_caret.cs_container.{CsContainerRequest, cs_container_owner,
+use app.orchestrator.caret_worker_close_v1.{caret_worker_close_binding_v1, caret_worker_close_refusal_v1}
+use app.llm_caret.cs_container.{CsContainerRequest, cs_container_owner, cs_container_instance,
     cs_container_name, cs_container_rw_refusal, cs_container_normal_path,
     cs_container_reap_recorded}
 use app.llm_caret.pane_backend.{posix_quote_arg, posix_command_line,
@@ -52,6 +53,7 @@ pub struct CsContainerSessionRecordV1:
     pane_id: text
     pid: i64
     instance: text
+    close_binding: text = ""
     network: text
     mounts: [text] = []
     env: [text]
@@ -224,6 +226,7 @@ fn _cs_rec_encode_v1(rec: CsContainerSessionRecordV1) -> text:
         "paneId": SdnValue.String(rec.pane_id),
         "pid": SdnValue.Int(rec.pid),
         "instance": SdnValue.String(rec.instance),
+        "closeBinding": SdnValue.String(rec.close_binding),
         "network": SdnValue.String(rec.network),
         "mounts": SdnValue.Array(mount_vals),
         "env": SdnValue.Array(env_vals),
@@ -290,6 +293,7 @@ fn _cs_rec_decode_v1(source: text) -> Result<CsContainerSessionRecordV1, text>:
         pane_id: _cs_rec_str_v1(d, "paneId"),
         pid: _cs_rec_int_v1(d, "pid", -1),
         instance: _cs_rec_str_v1(d, "instance"),
+        close_binding: _cs_rec_str_v1(d, "closeBinding"),
         network: _cs_rec_str_v1(d, "network"),
         mounts: _cs_rec_arr_v1(d, "mounts"),
         env: _cs_rec_arr_v1(d, "env"),
@@ -535,6 +539,62 @@ fn _cs_container_remove_record_v1(session: text, rec: CsContainerSessionRecordV1
             return (false, "could not remove attempt files for " + rec.name)
     (true, "cleaned container " + rec.name + ", worktree and temp files")
 
+# Worker RPCs never re-resolve a reusable agent name through the dashboard.
+# Only bind the unique Podman record from this process and this exact pane.
+fn _cs_worker_attempt_v1(session: text, agent: text, name: text, pane: text,
+        stderr: text) -> Result<CsContainerSessionRecordV1, text>:
+    val root = cs_container_session_store_root_v1(session)
+    if agent == "" or pane == "" or name != cs_container_name(session, agent):
+        return Err("worker-close-target-mismatch")
+    val attempt = root + "/containers/" + name
+    var matches: [CsContainerSessionRecordV1] = []
+    for rec in cs_container_records_load_v1(session):
+        if rec.agent_id == agent or rec.name == name:
+            matches.push(rec)
+    if matches.len() != 1: return Err("worker-close-record-not-unique")
+    val rec = matches[0]
+    if (rec.session != session or rec.owner != cs_container_owner(session) or rec.agent_id != agent or
+            rec.name != name or rec.instance != cs_container_instance() or rec.backend != "podman" or
+            rec.worktree_owned or rec.worktree_path != "" or rec.stderr_path != stderr or
+            rec.attempt_dir != attempt or (rec.pane_id != "" and rec.pane_id != pane) or
+            (file_canonicalize(attempt) ?? "") != attempt or
+            (file_canonicalize(attempt + "/session.sdn") ?? "") != attempt + "/session.sdn"):
+        return Err("worker-close-record-mismatch")
+    Ok(rec)
+
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_worker_bind_close_v1(session: text, agent: text, name: text, pane: text,
+        stderr: text, receipt: text) -> bool:
+    var rec = match _cs_worker_attempt_v1(session, agent, name, pane, stderr):
+        case Ok(value): value
+        case Err(_): return false
+    if rec.close_binding != "" or rec.pane_id != pane: return false
+    rec.close_binding = caret_worker_close_binding_v1(receipt, rec.instance, rec.attempt_dir, stderr)
+    cs_container_record_save_v1(rec)
+
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_worker_close_finished_v1(session: text, agent: text, name: text, pane: text,
+        stderr: text, receipt: text, live_panes: [text]) -> Result<bool, text>:
+    val rec = _cs_worker_attempt_v1(session, agent, name, pane, stderr)?
+    val bound = caret_worker_close_binding_v1(receipt, rec.instance, rec.attempt_dir, stderr)
+    val live = live_panes.contains(pane) or (rec.pid > 0 and process_is_running(rec.pid))
+    val refusal = caret_worker_close_refusal_v1(rec.close_binding, bound, rec.instance,
+        cs_container_instance(), rec.state, rec.exit_code, live, rec.worktree_owned or rec.worktree_path != "")
+    if refusal != "": return Err(refusal)
+    val exit_path = rec.attempt_dir + "/exit_code"
+    if (file_canonicalize(exit_path) ?? "") != exit_path or file_read(exit_path).trim() != "0":
+        return Err("worker-close-exit-unproven")
+    # Compare the complete latest record immediately before consuming that record.
+    val current = _cs_worker_attempt_v1(session, agent, name, pane, stderr)?
+    if _cs_rec_encode_v1(current) != _cs_rec_encode_v1(rec): return Err("worker-close-record-changed")
+    val (ok, _) = _cs_container_remove_record_v1(session, rec)
+    if not ok or dir_exists(rec.attempt_dir) or file_exists(rec.attempt_dir) or
+            (stderr != "" and (file_exists(stderr) or dir_exists(stderr))):
+        return Err("worker-close-cleanup-uncertain")
+    Ok(true)
+
 pub fn cs_container_close_record_v1(session: text, key: text, live_pane_ids: [text],
         force_reap: bool) -> (bool, text):
     val records = cs_container_reconcile_v1(session, live_pane_ids)
@@ -608,6 +668,7 @@ pub fn cs_container_prepare_relaunch_for_os_v1(session: text, key: text, overrid
             var rec = rec0
             if override_args.len() > 0:
                 rec.argv = override_args
+            rec.close_binding = ""
             rec.instance = new_instance
             rec.state = "running"
             rec.exit_code = -1

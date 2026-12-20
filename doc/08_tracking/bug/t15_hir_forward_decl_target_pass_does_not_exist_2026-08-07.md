@@ -179,3 +179,15 @@ post-1.0 zero-cost-layers C2 milestone.
 - Acceptance Test SSpec: `test/03_system/compiler/hir/hir_forward_decl_acceptance_spec.spl` — 4/4 PASS
 - Mirrored Scenario Manual: `doc/06_spec/03_system/compiler/hir/hir_forward_decl_acceptance_spec.md` (0 stubs)
 - Stage II follow-up (`TODO-F4`): land native C2/M4 parser grammar (`alias fn/me` / `fn name = target`), wire HIR lowering + MIR forwarding-collapse pass, retire `src/app/desugar/forwarding.spl` phase-by-phase, and verify under the pure-Simple self-hosted release binary before transitioning out of `blocked`.
+
+## 2026-12-20 addendum (`rel100-bug-lane-2`)
+
+- **Disposition:** honestly kept **`open`** (NOT deleted, NOT closed). Linked
+  TODO: `#1242`.
+- Parser grammar for `alias fn/me` / bare `fn name = target` and the MIR
+  forwarding-collapse pass remain unimplemented multi-week post-1.0.0 C2/M4
+  feature work. `HirForwardDecl` is preserved per design doc §4 + §6.4.
+- **Re-verified on `linux_aarch64`** (Dec-16 `bin/local/simple`
+  `sha256:8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`,
+  `--mode=interpreter`): `hir_forward_decl_spec` 4/4 PASS,
+  `hir_forward_lowering_spec` 14/14 PASS.
