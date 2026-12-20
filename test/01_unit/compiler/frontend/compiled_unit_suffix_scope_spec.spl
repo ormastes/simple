@@ -29,6 +29,21 @@ fn diag(src: text) -> text:
     unit_library_set_base("")
     errs.join("\n")
 
+fn queue_literal_target(source: text, path: text) -> text:
+    val parsed = parse_and_build_module(source, path)
+    expect(parser_get_errors().join("\n")).to_equal("")
+    val declaration = parsed.functions["make_id"]
+    match declaration.body.stmts[0].kind:
+        case StmtKind.Expr(expression):
+            match expression.kind:
+                case ExprKind.Cast(_, target):
+                    match target.kind:
+                        case TypeKind.Named(name, _): return name
+                        case _: ()
+                case _: ()
+        case _: ()
+    ""
+
 describe "compiled frontend unit suffix scope":
     it "rejects a library suffix that is not imported":
         expect(diag("fn main() -> i64:\n    val s = 60_kmph\n    0")).to_contain("unit suffix 'kmph' is not in scope; add " + r"`use unit.velocity.{kmph}`")
@@ -51,22 +66,16 @@ describe "compiled frontend unit suffix scope":
     it "accepts a suffix declared in the same file":
         expect(diag("unit MyKm: i64 as kmph\nfn main() -> i64:\n    val s = 7_kmph\n    0")).not_to_contain("not in scope")
 
-    it "lowers a local suffix to the nominal type declared by the file":
-        val source = "unit QueueId: i64 as qid\nfn make_id() -> QueueId:\n    7_qid\n"
-        val parsed = parse_and_build_module(source, "compiled_unit_suffix_nominal_probe.spl")
-        expect(parser_get_errors().join("\n")).to_equal("")
-        val declaration = parsed.functions["make_id"]
-        var cast_target = ""
-        match declaration.body.stmts[0].kind:
-            case StmtKind.Expr(expression):
-                match expression.kind:
-                    case ExprKind.Cast(_, target):
-                        match target.kind:
-                            case TypeKind.Named(name, _): cast_target = name
-                            case _: ()
-                    case _: ()
-            case _: ()
-        expect(cast_target).to_equal("QueueId")
+    it "resolves the same suffix to each file's own nominal queue type":
+        val submission = "unit QueueId: i64 as qid\nfn make_id() -> QueueId:\n    7_qid\n"
+        val completion = "unit CompletionId: i64 as qid\nfn make_id() -> CompletionId:\n    7_qid\n"
+        expect(queue_literal_target(submission, "submission_queue.spl")).to_equal("QueueId")
+        expect(queue_literal_target(completion, "completion_queue.spl")).to_equal("CompletionId")
+
+    it "rejects an ambiguous local queue suffix at the literal":
+        # @req REQ-UNIT-DECL-03
+        val source = "unit QueueId: i64 as qid\nunit QueueDepth: i64 as qid\nfn make_id() -> QueueId:\n    7_qid"
+        expect(diag(source)).to_contain("SPL-UNIT-004: unit suffix `_qid` is already declared by `QueueId`; `QueueDepth` must use a distinct suffix")
 
     it "leaves a non-library suffix alone":
         expect(diag("fn main() -> i64:\n    val b = 5_i32\n    0")).not_to_contain("not in scope")
