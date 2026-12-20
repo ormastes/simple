@@ -6,6 +6,8 @@ The [pilot declaration](../../../../../08_tracking/trace/features/queue_ctrl_pil
 
 **REQ-QUEUE-0042 · AC-QUEUE-01**. Enqueue one command and observe a busy controller. Call `queue_ctrl_reset_v1` and verify that the state returns to Idle, the pending count reaches zero and the idle invariant holds.
 
+## S2-reset-pending
+
 ## S2 reset pending
 
 **REQ-QUEUE-0043 · AC-QUEUE-02**. Enqueue three commands and complete one. Dispatch Reset through `queue_ctrl_apply_cmd_v1`. Verify that all three commands have completed, none remain pending and none were rejected. A second reset must leave the completion count at three.
