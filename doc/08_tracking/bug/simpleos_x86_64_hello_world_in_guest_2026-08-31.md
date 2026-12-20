@@ -1,5 +1,13 @@
 # SimpleOS x86_64 hello-world in-guest: what blocks each half (2026-08-31)
-## Open 2026-09-16 — needs owner triage
+## Native half verified 2026-12-20 (PR #18888); interpreter half (B3) still open
+
+`sh scripts/check/check-simpleos-hello-world-in-guest-ovmf.shs` PASS — 7 rung(s)
+green (L1-L7, `HELLO_NATIVE_SIMPLEOS_X86_64_OK`, `native program exited rc=0`),
+real OVMF pflash -> GRUB-EFI -> multiboot1, seed native-build, WSL x86_64 host.
+Fixes landed in #18888 (paging asm, KMAP VA, optional-manifest binding, CPUID C
+bridge, entry `boot_kernel_end`, `rt_closure_new` stub shadowing, PMM
+Option round-trip). The interpreter half still needs
+`bin/release/x86_64-unknown-simpleos/simple` (B3). Board run not done.
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
