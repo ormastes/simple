@@ -65,7 +65,7 @@ describe "TLDR sections respect multiline string ownership":
             case Err(error): fail("private cache setup failed: " + error)
         val source = "\"\"\"\nclass Phantom:\n    fake: text\n\"\"\"\nclass Live:\n    actual: i64\n"
         val current = tldr_summary_produce_v1("owner", source)
-        val old = current.replace("tldr-summary-v1.6\n", "tldr-summary-v1.5\n")
+        val old = current.replace("tldr-summary-v1.7\n", "tldr-summary-v1.6\n")
         val path = tldr_summary_path_v1(root, "owner")
         val published = tldr_summary_publish_v1(path, old)
         val old_rejected = tldr_summary_parse_v1(file_read(path)).is_none()
@@ -76,7 +76,7 @@ describe "TLDR sections respect multiline string ownership":
         expect(published).to_equal(true)
         expect(old_rejected).to_equal(true)
         expect(regenerated.is_some()).to_equal(true)
-        expect(disk.starts_with("tldr-summary-v1.6\n")).to_equal(true)
+        expect(disk.starts_with("tldr-summary-v1.7\n")).to_equal(true)
         expect(unit_tldr_required_nominals_v1(regenerated.unwrap())).to_equal(["class Live"])
         expect(removed_file).to_equal(true)
         expect(removed_root).to_equal(true)
@@ -146,3 +146,46 @@ describe "TLDR sections respect multiline string ownership":
         val bad_src = "var bad: [i64] = [\n    1\n"
         val bad_rows = tldr_summary_entries_v1("pkg.bad", bad_src)
         expect(bad_rows.contains("fallback|unclosed-header")).to_equal(true)
+
+    it "supports unit declarations and multiline trailing-comma exports":
+        val unit_src = "unit ByteSize: i64\npub unit Port: u16 in 1..=65535\nunit Speed = Meter / Second\n"
+        val unit_rows = tldr_summary_entries_v1("pkg.units", unit_src)
+        val unit_joined = unit_rows.join("\n")
+        expect(unit_joined.contains("fallback|")).to_equal(false)
+        expect(unit_joined.contains("decl|type ByteSize ")).to_equal(true)
+        expect(unit_joined.contains("decl|type Port ")).to_equal(true)
+        expect(unit_joined.contains("decl|type Speed ")).to_equal(true)
+        expect(unit_joined.contains("layout|unit ByteSize: i64")).to_equal(true)
+        expect(unit_rows.contains("export|Port")).to_equal(true)
+        val unit_req = unit_tldr_required_nominals_v1(unit_rows)
+        expect(unit_req.contains("struct ByteSize")).to_equal(true)
+        expect(unit_req.contains("struct Port")).to_equal(true)
+        expect(unit_req.contains("struct Speed")).to_equal(true)
+        val bad_unit_rows = tldr_summary_entries_v1("pkg.bad_unit", "unit 123\n")
+        expect(bad_unit_rows.contains("fallback|unsupported:unit")).to_equal(true)
+
+        val exp_src = "export Foo,\n    # comment\n    Bar, Baz\n"
+        val exp_rows = tldr_summary_entries_v1("pkg.exp", exp_src)
+        val exp_joined = exp_rows.join("\n")
+        expect(exp_joined.contains("fallback|")).to_equal(false)
+        expect(exp_rows.contains("export|Foo")).to_equal(true)
+        expect(exp_rows.contains("export|Bar")).to_equal(true)
+        expect(exp_rows.contains("export|Baz")).to_equal(true)
+        expect(exp_rows.contains("use|export Foo,\n    \n    Bar, Baz")).to_equal(true)
+
+        val unclosed_exp_src = "export Bad,\nfn after() -> i64:\n    1\n"
+        val unclosed_exp_rows = tldr_summary_entries_v1("pkg.unclosed_exp", unclosed_exp_src)
+        expect(unclosed_exp_rows.contains("fallback|unclosed-export")).to_equal(true)
+        expect(unclosed_exp_rows.join("\n").contains("decl|fn after ")).to_equal(true)
+
+        val types_rows = tldr_summary_entries_v1("std.common.types", file_read("src/lib/common/types.spl"))
+        expect(types_rows.join("\n").contains("fallback|")).to_equal(false)
+        expect(unit_tldr_required_nominals_v1(types_rows).contains("struct ByteSize")).to_equal(true)
+
+        val gpu_rows = tldr_summary_entries_v1("compiler.common.gpu_target_metadata", file_read("src/compiler/00.common/gpu_target_metadata.spl"))
+        expect(gpu_rows.join("\n").contains("fallback|")).to_equal(false)
+        expect(gpu_rows.contains("export|gpu_target_metadata_is_gpu_compute_backend")).to_equal(true)
+
+        val dag_rows = tldr_summary_entries_v1("compiler.semantics.layer_dag_checker", file_read("src/compiler/35.semantics/layer_dag_checker.spl"))
+        expect(dag_rows.join("\n").contains("fallback|")).to_equal(false)
+        expect(dag_rows.contains("export|check_layer_dag")).to_equal(true)
