@@ -40,9 +40,11 @@ shell gate above covers structural rules. Complete qualification also requires
 resolved scenario coverage, admitted execution evidence, and formal writer
 coverage where policy requires it.
 
-`sh scripts/check/bench-trace-enforce-warm-build.shs` reports elapsed time and
-document reads for synthetic Git changes. Production warm-build process counts
-require measurements from the compiler and SCV paths.
+`sh scripts/check/bench-trace-enforce-warm-build.shs` times the shell gate over
+five synthetic Git ranges. Its SDN table reports candidate blobs read, including
+policy files, when the gate supplies a count. Extra process counts and Markdown
+reads are unavailable. J13 requires separate measurements on the production
+compiler and SCV paths.
 
 ## 3. Caret Traceability View
 
