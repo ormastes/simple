@@ -158,15 +158,20 @@ describe "extension activation hooks (L6b)":
         step("publish the first manifest and admit one external invocation")
         _hook_calls = 0
         var host = ExtensionHost.new()
-        host.register_manifest(sibling_demo_manifest(), "<live>")
+        var live = sibling_demo_manifest()
+        val kept_command = ExtensionCommand(id: "sibling.keep", title: "Keep", category: "Demo")
+        live.contributes_commands = live.contributes_commands.push(kept_command)
+        host.register_manifest(live, "<live>")
         host.register_activation_hook("hook-sibling-demo", _counting_hook)
         host.register_command_handler("hook-sibling-demo", "sibling.ping", "Sibling Ping", sibling_handler)
+        host.register_command_handler("hook-sibling-demo", "sibling.keep", "Keep", sibling_handler)
+        host.register_command_handler("hook-sibling-demo", "sibling.internal", "Internal", sibling_handler)
         expect(host.activate("hook-sibling-demo")).to_equal(true)
         expect(host.set_workspace_state("hook-sibling-demo", "kept", "yes")).to_equal(true)
         val pending = host.dispatch_external_command("sibling.ping", "queued")
         expect(pending.status).to_equal("pending-runtime")
         var replacement = sibling_demo_manifest()
-        replacement.contributes_commands = [ExtensionCommand(id: "sibling.next", title: "Next", category: "Demo")]
+        replacement.contributes_commands = [kept_command, ExtensionCommand(id: "sibling.next", title: "Next", category: "Demo")]
 
         step("reject candidate hooks without changing the live owner")
         var attempt = 0
@@ -190,6 +195,19 @@ describe "extension activation hooks (L6b)":
         host.register_manifest(replacement, "<replacement>")
         expect(host.find_extension("hook-sibling-demo").path).to_equal("<replacement>")
         expect(host.command_registered("sibling.next")).to_equal(true)
+        expect(host.command_handler_registered("sibling.ping")).to_equal(false)
+        expect(host.command_handler_registered("sibling.keep")).to_equal(true)
+        expect(host.command_handler_registered("sibling.internal")).to_equal(true)
+        expect(host.lifetime_disposable_count("hook-sibling-demo")).to_equal(2)
+        match host.dispatch_command("sibling.ping", "removed"):
+            case Ok(_): fail("removed contribution can still dispatch")
+            case Err(reason): expect(reason).to_equal("no handler registered for command 'sibling.ping'")
+        match host.dispatch_command("sibling.keep", "kept"):
+            case Ok(out): expect(out).to_equal("pong:kept")
+            case Err(reason): fail(reason)
+        match host.dispatch_command("sibling.internal", "internal"):
+            case Ok(out): expect(out).to_equal("pong:internal")
+            case Err(reason): fail(reason)
         expect(host.pending_invocation_count()).to_equal(0)
         expect(host.last_runtime_dispatch().invocation_id).to_equal(pending.id)
         expect(host.last_runtime_dispatch().status).to_equal("cancelled-runtime")

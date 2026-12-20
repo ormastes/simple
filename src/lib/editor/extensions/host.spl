@@ -285,6 +285,7 @@ impl ExtensionHost:
             if previous.active and not me._prepare_replacement_hook(manifest):
                 return
             me._cancel_pending_invocations(name, "manifest replaced")
+            me._retire_removed_command_handlers(previous.manifest, manifest)
             me._unregister_contributions(name)
             me._remove_activation_slots(previous.manifest.activation_events, slot)
             me.extensions[slot] = ExtensionEntry(manifest: manifest, path: path, active: previous.active)
@@ -297,6 +298,32 @@ impl ExtensionHost:
         me.extensions.push(ExtensionEntry(manifest: manifest, path: path, active: false))
         me.extension_slots[name] = slot
         me._index_activation_slots(manifest.activation_events, slot)
+
+    me _retire_removed_command_handlers(previous: ExtensionManifest, replacement: ExtensionManifest):
+        var retained: Dict<text, bool> = {}
+        for command in replacement.contributes_commands:
+            retained[command.id] = true
+        var removed: Dict<text, bool> = {}
+        for command in previous.contributes_commands:
+            if not retained.contains_key(command.id):
+                removed[command.id] = true
+        if removed.keys().len() == 0:
+            return
+        val disposable_ids = me.commands.dispose_owner_commands(previous.name, removed)
+        if disposable_ids.len() == 0:
+            return
+        var i = 0
+        while i < me.lifetimes.len():
+            var entry = me.lifetimes[i]
+            if entry.owner == previous.name:
+                var kept: [Disposable] = []
+                for disposable in entry.disposables:
+                    if not (disposable.kind == "command" and disposable_ids.contains(disposable.id)):
+                        kept.push(disposable)
+                entry.disposables = kept
+                me.lifetimes[i] = entry
+                return
+            i = i + 1
 
     me _index_activation_slots(events: [text], slot: i64):
         for event in events:
