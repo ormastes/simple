@@ -190,11 +190,15 @@ real firmware twice, runs a blank-root negative control, and boots the
 VisionFive 2 SD-card image (`build/verify/simpleos-riscv64-nvfs/sdcard.img`):
 
 ```bash
-cargo build --release --bin simple   # in src/compiler_rust (the seed builds this lane)
-sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs          # ~10 min (mkfs.nvfs is ~8 min)
-NVFS_IMAGE=<prebuilt.img> sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs   # reuse an image
+sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs
+NVFS_IMAGE=prebuilt.img sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs   # reuse an image
 sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs --selftest
 ```
+
+The gate uses the self-hosted `bin/simple` and LLVM to build the RV64 kernel
+and a native host formatter. Set `SIMPLE_BIN` to select another runtime or
+`NVFS_BACKEND=cranelift` to request Cranelift. A prebuilt `NVFS_IMAGE`
+skips the formatter and is copied before guest writes.
 
 Host packages: `qemu-system-misc`, `opensbi` (`fw_jump.bin`), `u-boot-qemu`
 (`qemu-riscv64_smode/u-boot.bin`), `u-boot-tools`, `dosfstools`, `mtools`,
@@ -231,7 +235,8 @@ Host packages: `qemu-system-misc`, `opensbi` (`fw_jump.bin`), `u-boot-qemu`
   **Boot 2** (same disk) additionally needs
   `ls / : /boot-marker.txt` and `persisted:match content=nvfs-persist-ok`.
   **Negative control:** a blank root disk must print `NVFS_ROOT_BOOT_FAILED`.
-- **Receipt:** `build/verify/simpleos-riscv64-nvfs/receipt.env` (seed, kernel,
+- **Receipt:** `build/verify/simpleos-riscv64-nvfs/receipt.env` (compiler, backend,
+  image source, native formatter hash when built, initial NVFS hash, kernel,
   Image, NVFS image, boot media, SD-card image, OpenSBI, U-Boot and QEMU
   sha256s).
 - **Host specs for the board-only paths** (QEMU has no JH7110 model):
