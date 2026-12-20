@@ -33,6 +33,19 @@ static int accept_connection(int listener)
     return fd;
 }
 
+#ifdef RV64_TEST_LINE_FRAMING
+static int version_record(int fd, unsigned length, char expected)
+{
+    RuntimeValue msg = rt_net_recv_version_text(fd);
+    RuntimeString *line = (RuntimeString *)DECODE_PTR(msg);
+    if (!line || line->len != length) return 0;
+    for (unsigned i = 0; i < length; i++) {
+        if (line->data[i] != expected) return 0;
+    }
+    return 1;
+}
+#endif
+
 static int echo_line(int fd, int append_lf)
 {
     RuntimeValue msg = rt_net_recv_version_text(fd);
@@ -211,6 +224,16 @@ RuntimeValue spl_start(void)
     g_rv_tcp_isn = UINT32_MAX - 9U;
 #endif
     uart_puts("TCP ready\n");
+#ifdef RV64_TEST_LINE_FRAMING
+    int stream = accept_connection(listener);
+    if (stream < 0 || !version_record(stream, 255, 'A') ||
+        !version_record(stream, 0, 0)) return 1;
+    uart_puts("TCP oversized rejected\n");
+    if (!version_record(stream, 4, 'B') || !version_record(stream, 0, 0) ||
+        !version_record(stream, 4, 'C')) return 1;
+    uart_puts("TCP framing recovered\n");
+    for (;;) rv_vnet_poll();
+#endif
 #ifdef RV64_TEST_RX_LOSS
     return check_rx_loss(listener);
 #elif defined(RV64_TEST_TX_WINDOW)
