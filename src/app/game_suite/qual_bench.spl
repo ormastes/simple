@@ -1,0 +1,432 @@
+# app.game_suite.qual_bench — Measured Qualification Harness (Perf, Soak, Vulkan)
+#
+# Covers TODO 1572 measured evidence:
+# - Q07: Host restart soak across Game2D (Coin Garden) and Game3D (Sky Steps)
+# - Q04: AudioBusMixer sustained multi-bus + device-loss + limiter soak
+# - A07/A18/A21: G8 dense 2D pick parity (CPU vs SIMD vs GPU) & queue overflow/resync
+# - Live Vulkan Engine2D strict timing probe vs software backend (readback verified)
+
+use std.io_runtime.{time_now_unix_micros}
+use std.common.game.actions.{ActionFrame, DeviceKind}
+use std.common.game.audio_bus.{AudioBusKind, AudioBusMixer, limit_audio_sample, spatial_attenuation}
+use std.common.game.picking.{
+    PickBackendKind, PickTarget2D, HandlerTableEntry, PickRequestMeta, SpatialPicker, verify_pick_parity
+}
+use std.common.game.event_router.{InputEventKind, GameInputEvent, BoundedEventQueue}
+use std.game2d.{Game2D}
+use std.game3d.{Game3D}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_status_text}
+
+struct RestartSoakResult:
+    cycles_requested: i64
+    cycles_completed: i64
+    game2d_closed_ok: i64
+    game3d_closed_ok: i64
+    stale_handles_rejected: i64
+    max_claimed_after_open: i64
+    max_overlaps_after_open: i64
+    elapsed_us: i64
+    ok: bool
+    error_msg: text
+
+struct AudioSoakResult:
+    frames_processed: i64
+    cues_emitted: i64
+    captions_recorded: i64
+    captions_during_loss: i64
+    clipped_samples: i64
+    nonfinite_samples: i64
+    underrun_count: i64
+    nan_inputs_sanitized: i64
+    overrange_inputs_clamped: i64
+    min_sample: f64
+    max_sample: f64
+    elapsed_us: i64
+    ok: bool
+
+struct G8DensePickSoakResult:
+    entities: i64
+    ticks: i64
+    total_picks: i64
+    parity_checks: i64
+    parity_mismatches: i64
+    gpu_fallbacks: i64
+    stale_receipts_rejected: i64
+    move_events_sent: i64
+    move_events_coalesced: i64
+    edge_overflows: i64
+    resync_recovered: bool
+    elapsed_us: i64
+    ok: bool
+
+struct VulkanTimingProbeResult:
+    frames: i64
+    width: i64
+    height: i64
+    vulkan_available: bool
+    vulkan_probe_status: text
+    vulkan_backend_name: text
+    vulkan_readback_source: text
+    vulkan_backend_handle: i64
+    vulkan_device_identity: i64
+    vulkan_mismatches: i64
+    vulkan_p50_us: i64
+    vulkan_p95_us: i64
+    vulkan_p99_us: i64
+    vulkan_max_us: i64
+    vulkan_mean_us: i64
+    software_backend_name: text
+    software_readback_source: text
+    software_mismatches: i64
+    software_p50_us: i64
+    software_p95_us: i64
+    software_p99_us: i64
+    software_max_us: i64
+    software_mean_us: i64
+    ok: bool
+    error_msg: text
+
+fn _sort_i64(values: [i64]) -> [i64]:
+    var arr: [i64] = []
+    var i: i64 = 0
+    while i < values.len():
+        arr.push(values[i])
+        i = i + 1
+    var a: i64 = 1
+    while a < arr.len():
+        val key = arr[a]
+        var b = a - 1
+        while b >= 0 and arr[b] > key:
+            arr[b + 1] = arr[b]
+            b = b - 1
+        arr[b + 1] = key
+        a = a + 1
+    arr
+
+fn _pct_i64(sorted: [i64], pct: i64) -> i64:
+    val n = sorted.len()
+    if n == 0:
+        return 0
+    var idx = ((n - 1) * pct) / 100
+    if idx < 0: idx = 0
+    if idx >= n: idx = n - 1
+    sorted[idx]
+
+fn _mean_i64(values: [i64]) -> i64:
+    val n = values.len()
+    if n == 0:
+        return 0
+    var total: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        total = total + values[i]
+        i = i + 1
+    total / n
+
+fn _is_finite_sample(s: f64) -> bool:
+    (s == s) and (s <= 1.0e300) and (s >= -1.0e300)
+
+fn _vk_fail(frames: i64, w: i64, h: i64, avail: bool, status: text, msg: text) -> VulkanTimingProbeResult:
+    VulkanTimingProbeResult(
+        frames: frames, width: w, height: h, vulkan_available: avail, vulkan_probe_status: status,
+        vulkan_backend_name: "", vulkan_readback_source: "", vulkan_backend_handle: 0, vulkan_device_identity: 0,
+        vulkan_mismatches: 0, vulkan_p50_us: 0, vulkan_p95_us: 0, vulkan_p99_us: 0, vulkan_max_us: 0, vulkan_mean_us: 0,
+        software_backend_name: "", software_readback_source: "", software_mismatches: 0,
+        software_p50_us: 0, software_p95_us: 0, software_p99_us: 0, software_max_us: 0, software_mean_us: 0,
+        ok: false, error_msg: msg
+    )
+
+fn run_host_restart_soak(cycles: i64) -> RestartSoakResult:
+    val n_cycles = if cycles > 0: cycles else: 1
+    val g2d_manifest = "examples/11_advanced/game2d/coin_garden/data/game.sdn"
+    val g3d_manifest = "examples/11_advanced/game3d/sky_steps/data/game.sdn"
+    val t0 = time_now_unix_micros()
+    var completed: i64 = 0
+    var g2d_closed: i64 = 0
+    var g3d_closed: i64 = 0
+    var stale_rejected: i64 = 0
+    var max_claimed: i64 = 0
+    var max_overlaps: i64 = 0
+    var err_msg = ""
+    var ok = true
+    var c: i64 = 0
+    while c < n_cycles and ok:
+        match Game2D.open(g2d_manifest):
+            case Err(e):
+                ok = false
+                err_msg = "Game2D.open failed at cycle " + c.to_text() + ": " + e.message
+            case Ok(g2d):
+                if g2d.claimed_ids.len() > max_claimed: max_claimed = g2d.claimed_ids.len()
+                if g2d.prev_overlaps.len() > max_overlaps: max_overlaps = g2d.prev_overlaps.len()
+                val h2 = g2d.avatar_handle()
+                val alive_before_2 = g2d.require_avatar(h2)
+                var s2: i64 = 0
+                while s2 < 3:
+                    g2d.step_action_frame(ActionFrame.neutral())
+                    s2 = s2 + 1
+                g2d.close()
+                if g2d.is_closed: g2d_closed = g2d_closed + 1
+                if alive_before_2 and not g2d.require_avatar(h2):
+                    stale_rejected = stale_rejected + 1
+                else:
+                    ok = false
+                    err_msg = "Game2D handle remained valid after close at cycle " + c.to_text()
+        if ok:
+            match Game3D.open(g3d_manifest):
+                case Err(e):
+                    ok = false
+                    err_msg = "Game3D.open failed at cycle " + c.to_text() + ": " + e.message
+                case Ok(g3d):
+                    if g3d.claimed_ids.len() > max_claimed: max_claimed = g3d.claimed_ids.len()
+                    if g3d.prev_overlaps.len() > max_overlaps: max_overlaps = g3d.prev_overlaps.len()
+                    val h3 = g3d.avatar_handle()
+                    val alive_before_3 = g3d.require_avatar(h3)
+                    var s3: i64 = 0
+                    while s3 < 3:
+                        g3d.step_action_frame(ActionFrame.neutral())
+                        s3 = s3 + 1
+                    g3d.close()
+                    if g3d.is_closed: g3d_closed = g3d_closed + 1
+                    if alive_before_3 and not g3d.require_avatar(h3):
+                        stale_rejected = stale_rejected + 1
+                    else:
+                        ok = false
+                        err_msg = "Game3D handle remained valid after close at cycle " + c.to_text()
+        if ok: completed = completed + 1
+        c = c + 1
+    val elapsed = time_now_unix_micros() - t0
+    val final_ok = ok and completed == n_cycles and g2d_closed == n_cycles and g3d_closed == n_cycles and stale_rejected == (n_cycles * 2) and max_claimed == 0 and max_overlaps == 0
+    RestartSoakResult(
+        cycles_requested: n_cycles, cycles_completed: completed, game2d_closed_ok: g2d_closed,
+        game3d_closed_ok: g3d_closed, stale_handles_rejected: stale_rejected,
+        max_claimed_after_open: max_claimed, max_overlaps_after_open: max_overlaps,
+        elapsed_us: elapsed, ok: final_ok, error_msg: err_msg
+    )
+
+fn run_audio_mixer_soak(frames: i64) -> AudioSoakResult:
+    val n_frames = if frames > 0: frames else: 1
+    val t0 = time_now_unix_micros()
+    var mixer = AudioBusMixer.new()
+    var cues_emitted: i64 = 0
+    var captions_during_loss: i64 = 0
+    var clipped: i64 = 0
+    var nonfinite: i64 = 0
+    var nan_sanitized: i64 = 0
+    var overrange_clamped: i64 = 0
+    var min_s: f64 = 0.0
+    var max_s: f64 = 0.0
+    var f: i64 = 0
+    while f < n_frames:
+        val phase = f % 200
+        if phase == 40: mixer.set_muted(AudioBusKind.Music, true)
+        elif phase == 80: mixer.set_muted(AudioBusKind.Music, false)
+        elif phase == 110: mixer.set_muted(AudioBusKind.Master, true)
+        elif phase == 130: mixer.set_muted(AudioBusKind.Master, false)
+        elif phase == 140: mixer.inject_audio_device_loss()
+        elif phase == 170: mixer.restore_audio_device()
+        if (f % 50) == 0:
+            val bus_idx = (f / 50) % 4
+            val bus = match bus_idx:
+                case 0: AudioBusKind.Master
+                case 1: AudioBusKind.Effects
+                case 2: AudioBusKind.Music
+                case _: AudioBusKind.Dialogue
+            val prev_captions = mixer.captions.len()
+            val _ = mixer.emit_committed_cue("cue:soak_" + f.to_text(), bus, bus_idx == 2, (f % 200) * 0.25, 0.2, "cap:" + f.to_text(), f)
+            cues_emitted = cues_emitted + 1
+            if mixer.audio_device_lost and mixer.captions.len() > prev_captions:
+                captions_during_loss = captions_during_loss + 1
+        val eff_gain = mixer.effective_bus_gain(AudioBusKind.Effects) * spatial_attenuation((f % 60) * 0.5, 0.15)
+        var raw = (((f % 32) - 16) * 0.125) * eff_gain
+        if (f % 500) == 499:
+            raw = 0.0 / 0.0
+            nan_sanitized = nan_sanitized + 1
+        elif (f % 125) == 0:
+            raw = if (f % 250) == 0: 2.5 else: -2.5
+            overrange_clamped = overrange_clamped + 1
+        val out_s = limit_audio_sample(raw)
+        if not _is_finite_sample(out_s): nonfinite = nonfinite + 1
+        elif out_s > 1.0 or out_s < -1.0: clipped = clipped + 1
+        if out_s < min_s: min_s = out_s
+        if out_s > max_s: max_s = out_s
+        f = f + 1
+    val elapsed = time_now_unix_micros() - t0
+    val cap_count = mixer.captions.len()
+    val ok = clipped == 0 and nonfinite == 0 and mixer.underrun_count == 0 and captions_during_loss > 0 and cap_count == cues_emitted
+    AudioSoakResult(
+        frames_processed: n_frames, cues_emitted: cues_emitted, captions_recorded: cap_count,
+        captions_during_loss: captions_during_loss, clipped_samples: clipped, nonfinite_samples: nonfinite,
+        underrun_count: mixer.underrun_count, nan_inputs_sanitized: nan_sanitized,
+        overrange_inputs_clamped: overrange_clamped, min_sample: min_s, max_sample: max_s,
+        elapsed_us: elapsed, ok: ok
+    )
+
+fn run_g8_dense_pick_soak(entities: i64, ticks: i64) -> G8DensePickSoakResult:
+    val n_ent = if entities > 0: entities else: 1
+    val n_ticks = if ticks > 0: ticks else: 1
+    val t0 = time_now_unix_micros()
+    var targets: [PickTarget2D] = []
+    var handlers: [HandlerTableEntry] = []
+    var i: i64 = 0
+    while i < n_ent:
+        val tid = "swarm_" + i.to_text()
+        val is_pass = (i % 17) == 0
+        val is_occ = (i % 29) == 0 and not is_pass
+        targets.push(PickTarget2D(
+            target_id: tid, entity_gen: 1, layer_z: i % 16,
+            x: (i % 20) * 16.0, y: (i / 20) * 16.0, w: 24.0, h: 24.0,
+            has_clip: false, clip_x: 0.0, clip_y: 0.0, clip_w: 0.0, clip_h: 0.0,
+            pass_through: is_pass, occluder: is_occ, mask_bits: 1
+        ))
+        if i < 32:
+            handlers.push(HandlerTableEntry(
+                handler_id: "h_" + i.to_text(), target_id: tid, event_kind: "click", context: "play",
+                priority: 100 - i, reg_order: i, exclusive: true, enabled: true
+            ))
+        i = i + 1
+    var picker = SpatialPicker.new(true)
+    var total_picks: i64 = 0
+    var parity_checks: i64 = 0
+    var parity_mismatches: i64 = 0
+    var stale_rejected: i64 = 0
+    var tk: i64 = 0
+    while tk < n_ticks:
+        val px = ((tk * 37) % 320) * 1.0 + 4.0
+        val py = ((tk * 23) % 160) * 1.0 + 4.0
+        val meta = PickRequestMeta(epoch: picker.current_epoch, window_id: "win-g8-soak", slot_id: "primary", event_seq: tk + 1, mask_bits: 1)
+        val c_dec = picker.pick_2d(meta, PickBackendKind.CpuScalar, true, targets, handlers, px, py, "click", "play")
+        val s_dec = picker.pick_2d(meta, PickBackendKind.SimdBatch, true, targets, handlers, px, py, "click", "play")
+        val g_dec = picker.pick_2d(meta, PickBackendKind.GpuCompute, false, targets, handlers, px, py, "click", "play")
+        total_picks = total_picks + 3
+        parity_checks = parity_checks + 2
+        if not verify_pick_parity(c_dec, s_dec): parity_mismatches = parity_mismatches + 1
+        if not verify_pick_parity(c_dec, g_dec): parity_mismatches = parity_mismatches + 1
+        if tk == 0:
+            val _ = picker.advance_epoch()
+            if not picker.validate_receipt(c_dec, 1): stale_rejected = stale_rejected + 1
+        tk = tk + 1
+    var queue = BoundedEventQueue.create(16, 4)
+    val moves_to_send: i64 = 60
+    var m: i64 = 0
+    while m < moves_to_send:
+        val _ = queue.enqueue(GameInputEvent.pointer("win-g8", 0, "touch-0", DeviceKind.Touch, 1, InputEventKind.PointerMove, m * 2.0, m * 1.0, 2.0, 1.0, 1))
+        m = m + 1
+    val coalesced = queue.coalesced_count
+    var e_idx: i64 = 0
+    while e_idx < 10:
+        val _ = queue.enqueue(GameInputEvent.key("win-g8", 0, "kbd-0", InputEventKind.KeyDown, "KeyA", 1))
+        e_idx = e_idx + 1
+    val saw_resync = queue.resync_required
+    val edge_ovf = queue.overflow_count
+    queue.clear_for_resync()
+    val recovered = saw_resync and not queue.resync_required and queue.enqueue(GameInputEvent.key("win-g8", 0, "kbd-0", InputEventKind.KeyDown, "Space", 1))
+    val elapsed = time_now_unix_micros() - t0
+    val ok = parity_mismatches == 0 and picker.fallback_count == n_ticks and stale_rejected == 1 and coalesced > 0 and edge_ovf > 0 and recovered
+    G8DensePickSoakResult(
+        entities: n_ent, ticks: n_ticks, total_picks: total_picks, parity_checks: parity_checks,
+        parity_mismatches: parity_mismatches, gpu_fallbacks: picker.fallback_count,
+        stale_receipts_rejected: stale_rejected, move_events_sent: moves_to_send,
+        move_events_coalesced: coalesced, edge_overflows: edge_ovf, resync_recovered: recovered,
+        elapsed_us: elapsed, ok: ok
+    )
+
+fn _count_rect_mismatches(pixels: [u32], width: i64, height: i64, x0: i64, y0: i64, rw: i64, rh: i64, bg: u32, fg: u32) -> i64:
+    var mismatches: i64 = 0
+    var y: i64 = 0
+    while y < height:
+        var x: i64 = 0
+        while x < width:
+            val inside = x >= x0 and x < (x0 + rw) and y >= y0 and y < (y0 + rh)
+            val expected = if inside: fg else: bg
+            if pixels[y * width + x] != expected: mismatches = mismatches + 1
+            x = x + 1
+        y = y + 1
+    mismatches
+
+fn run_vulkan_engine2d_timing_probe(frames: i64, width: i64, height: i64) -> VulkanTimingProbeResult:
+    val n_frames = if frames > 0: frames else: 1
+    val w = if width > 0: width else: 64
+    val h = if height > 0: height else: 64
+    val w32 = w.to_i32()
+    val h32 = h.to_i32()
+    val rx: i64 = w / 4
+    val ry: i64 = h / 4
+    val rw: i64 = w / 2
+    val rh: i64 = h / 2
+    val bg = 0xFF0000FFu32
+    val fg = 0xFFFF0000u32
+    val probe = Engine2D.probe_backend(w32, h32, "vulkan")
+    val probe_status = backend_status_text(probe.status)
+    if not probe.is_ok():
+        return _vk_fail(n_frames, w, h, false, probe_status, probe.diagnostic_text())
+    val vk_res = Engine2D.create_with_backend_strict(w32, h32, "vulkan")
+    if not vk_res.is_ok():
+        return _vk_fail(n_frames, w, h, true, probe_status, vk_res.unwrap_err().diagnostic_text())
+    var vk = vk_res.unwrap()
+    val vk_name = vk.backend_name()
+    var vk_times: [i64] = []
+    var vk_src = ""
+    var vk_handle: i64 = 0
+    var vk_dev_id: i64 = 0
+    var vk_mismatches: i64 = 0
+    var vk_identity_stable = true
+    var f: i64 = 0
+    while f < n_frames:
+        val t0 = time_now_unix_micros()
+        vk.clear(bg)
+        vk.draw_rect_filled(rx.to_i32(), ry.to_i32(), rw.to_i32(), rh.to_i32(), fg)
+        val rb = vk.read_pixels_with_source()
+        vk.present()
+        vk_times.push(time_now_unix_micros() - t0)
+        vk_src = rb.source
+        vk_handle = rb.backend_handle
+        if f == 0: vk_dev_id = rb.device_identity
+        elif rb.device_identity != vk_dev_id: vk_identity_stable = false
+        if rb.pixels.len() != (w * h):
+            vk_mismatches = vk_mismatches + (w * h)
+        else:
+            vk_mismatches = vk_mismatches + _count_rect_mismatches(rb.pixels, w, h, rx, ry, rw, rh, bg, fg)
+        f = f + 1
+    vk.shutdown()
+    val sw_res = Engine2D.create_with_backend_strict(w32, h32, "software")
+    var sw_name = ""
+    var sw_src = ""
+    var sw_mismatches: i64 = 0
+    var sw_times: [i64] = []
+    if sw_res.is_ok():
+        var sw = sw_res.unwrap()
+        sw_name = sw.backend_name()
+        var sf: i64 = 0
+        while sf < n_frames:
+            val t0 = time_now_unix_micros()
+            sw.clear(bg)
+            sw.draw_rect_filled(rx.to_i32(), ry.to_i32(), rw.to_i32(), rh.to_i32(), fg)
+            val rb = sw.read_pixels_with_source()
+            sw.present()
+            sw_times.push(time_now_unix_micros() - t0)
+            sw_src = rb.source
+            if rb.pixels.len() != (w * h):
+                sw_mismatches = sw_mismatches + (w * h)
+            else:
+                sw_mismatches = sw_mismatches + _count_rect_mismatches(rb.pixels, w, h, rx, ry, rw, rh, bg, fg)
+            sf = sf + 1
+        sw.shutdown()
+    val vk_sorted = _sort_i64(vk_times)
+    val sw_sorted = _sort_i64(sw_times)
+    val ok = vk_src == "device_readback" and vk_handle > 0 and vk_dev_id > 0 and vk_identity_stable and vk_mismatches == 0 and sw_mismatches == 0 and sw_times.len() == n_frames
+    VulkanTimingProbeResult(
+        frames: n_frames, width: w, height: h, vulkan_available: true, vulkan_probe_status: probe_status,
+        vulkan_backend_name: vk_name, vulkan_readback_source: vk_src, vulkan_backend_handle: vk_handle,
+        vulkan_device_identity: vk_dev_id, vulkan_mismatches: vk_mismatches,
+        vulkan_p50_us: _pct_i64(vk_sorted, 50), vulkan_p95_us: _pct_i64(vk_sorted, 95),
+        vulkan_p99_us: _pct_i64(vk_sorted, 99), vulkan_max_us: _pct_i64(vk_sorted, 100),
+        vulkan_mean_us: _mean_i64(vk_times), software_backend_name: sw_name, software_readback_source: sw_src,
+        software_mismatches: sw_mismatches, software_p50_us: _pct_i64(sw_sorted, 50),
+        software_p95_us: _pct_i64(sw_sorted, 95), software_p99_us: _pct_i64(sw_sorted, 99),
+        software_max_us: _pct_i64(sw_sorted, 100), software_mean_us: _mean_i64(sw_times),
+        ok: ok, error_msg: ""
+    )
+
+export RestartSoakResult, AudioSoakResult, G8DensePickSoakResult, VulkanTimingProbeResult
+export run_host_restart_soak, run_audio_mixer_soak, run_g8_dense_pick_soak, run_vulkan_engine2d_timing_probe

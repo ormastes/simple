@@ -395,3 +395,44 @@ still lists the old scenarios.
 
 - Re-verified `sh scripts/check/check-vacuous-specs.shs --selftest`: `PASS — selftest only, 24 fixtures checked, 0 flagged in corpus` (`EXIT=0`).
 - Repo-wide burn-down across ~384 remaining firings / ~130 files (`pass`, `single_stmt`, `pending`, `mixed_pass`, `setup_only`) is a multi-day program; status remains **`open`**.
+
+## Update 2026-12-20 — lane tc-b (work/tc-b-20261220, Windows, static port of the SPIPE005 rule)
+
+Re-measured the repo-wide residual with a Python port of
+`check_spipe_example_bodies` + `collect_asserting_helpers` +
+`statement_has_direct_assertion` (the real linter is unavailable on this host):
+**277 firings / 125 files** (pass_placeholder 2, pending 35, mixed_pass 28,
+single_stmt 21, setup_only 191), down from 384 / 130 on 2026-12-08 — consistent
+with the 2026-12-13..16 burn-downs; pending=35 matches exactly.
+
+### Fixed (1 spec, 12 examples) — `test/01_unit/app/io/jit_ffi_spec.spl`
+
+All 12 assertion-free `it` bodies now assert against the file's own SFFI stub
+semantics (the same idiom the file already used for the exec_manager examples):
+`jit_set_backend` returns false (3 examples), `jit_get_backend` returns
+`JitBackend.Unknown`, `jit_eval`/`jit_compile_and_run`/`jit_load_and_run` return
+`ExecutionResult(success: false, error_message: "No JIT runtime")` (8 examples),
+backend enum variants are pairwise distinct (1 example). Post-fix static scan:
+**264 firings / 123 files** (this file 0). Synced generated manual
+`doc/06_spec/01_unit/app/io/jit_ffi_spec.md` (12 scenario bodies + counts).
+
+### Remaining triage
+
+- `pass_placeholder` (2): `contract_persistence_feature_spec.spl` twins
+  (test/03_system/feature/usage + test/feature/usage) — in-development feature
+  (std.testing.contract unimplemented); fix together with that landing.
+- `pending` (35): audited individually — every firing is a deliberate
+  `pending(...)` with a concrete reason (native host fixture missing, macOS/Linux
+  gate, unimplemented provider/feature, or a meta-test of pending itself
+  (`r2_pending_helper_spec`, `pending_inside_it_not_pass_spec`)). None hides an
+  empty pass; no change.
+- `mixed_pass` (28) / `single_stmt` (21) / `setup_only` (191): dominated by
+  in-development feature specs (gpu_kernels ×2, enums/context_managers twins,
+  gpu/browser_engine tmp_* bisect scratch, `jit_ffi`-style FFI stubs, baremetal
+  harness calls) where the expected behavior is not derivable without runtime
+  knowledge, and by intentional `events.push(...)` fixture bodies
+  (`test/fixtures/spec_aggregate_registry`). Deferred to the owning lanes;
+  recommended next concrete target: the 11 `step(...)+pass` gpu_kernels examples
+  per twin once a GPU interpreter oracle exists.
+
+Status remains **`open`** (repo-wide setup-only/mixed burn-down).

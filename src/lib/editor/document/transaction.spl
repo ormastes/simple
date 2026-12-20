@@ -80,11 +80,16 @@ struct DocumentChangeSet:
     inverse: DocumentTransaction
     preview_content: text
 
+val DEFAULT_DOCUMENT_MAX_UNDO_DEPTH: i64 = 256
+val DEFAULT_DOCUMENT_MAX_UNDO_BYTES: i64 = 4194304
+
 struct RevisionedDocument:
     model: TextDocumentModel
     revision: i64
     undo_stack: [DocumentChangeSet]
     redo_stack: [DocumentChangeSet]
+    max_undo_depth: i64
+    max_undo_bytes: i64
 
 fn document_tx_error_kind_name(kind: DocumentTxErrorKind) -> text:
     match kind:
@@ -93,8 +98,20 @@ fn document_tx_error_kind_name(kind: DocumentTxErrorKind) -> text:
         case NothingToUndo: "nothing_to_undo"
         case NothingToRedo: "nothing_to_redo"
 
+fn revisioned_document_new_bounded(content: text, max_undo_depth: i64, max_undo_bytes: i64) -> RevisionedDocument:
+    val depth_cap = if max_undo_depth < 0: 0 else: max_undo_depth
+    val byte_cap = if max_undo_bytes < 0: 0 else: max_undo_bytes
+    RevisionedDocument(
+        model: text_document_model_new(content),
+        revision: 0,
+        undo_stack: [],
+        redo_stack: [],
+        max_undo_depth: depth_cap,
+        max_undo_bytes: byte_cap
+    )
+
 fn revisioned_document_new(content: text) -> RevisionedDocument:
-    RevisionedDocument(model: text_document_model_new(content), revision: 0, undo_stack: [], redo_stack: [])
+    revisioned_document_new_bounded(content, DEFAULT_DOCUMENT_MAX_UNDO_DEPTH, DEFAULT_DOCUMENT_MAX_UNDO_BYTES)
 
 fn revisioned_document_content(doc: RevisionedDocument) -> text:
     doc.model.content
@@ -123,12 +140,48 @@ fn _document_validated_apply(tx: DocumentTransaction, model: TextDocumentModel, 
         index = index + 1
     Ok(current)
 
-fn _document_stack_push(stack: [DocumentChangeSet], item: DocumentChangeSet) -> [DocumentChangeSet]:
+fn _document_transaction_bytes(tx: DocumentTransaction) -> i64:
+    var total: i64 = 0
+    for edit in tx.edits:
+        total = total + edit.new_text.byte_len() + edit.old_text.byte_len()
+    total
+
+fn _document_changeset_bytes(changeset: DocumentChangeSet) -> i64:
+    changeset.preview_content.byte_len() + _document_transaction_bytes(changeset.forward) + _document_transaction_bytes(changeset.inverse)
+
+fn document_stack_bytes(stack: [DocumentChangeSet]) -> i64:
+    var total: i64 = 0
+    for entry in stack:
+        total = total + _document_changeset_bytes(entry)
+    total
+
+fn _document_stack_trim(stack: [DocumentChangeSet], max_depth: i64, max_bytes: i64) -> [DocumentChangeSet]:
+    if max_depth <= 0 or max_bytes <= 0 or stack.len() == 0:
+        return []
+    var kept_rev: [DocumentChangeSet] = []
+    var used_bytes: i64 = 0
+    var i = stack.len() - 1
+    while i >= 0 and kept_rev.len() < max_depth:
+        val item = stack[i]
+        val item_bytes = _document_changeset_bytes(item)
+        if used_bytes + item_bytes > max_bytes:
+            break
+        kept_rev.push(item)
+        used_bytes = used_bytes + item_bytes
+        i = i - 1
+    var out: [DocumentChangeSet] = []
+    var j = kept_rev.len() - 1
+    while j >= 0:
+        out.push(kept_rev[j])
+        j = j - 1
+    out
+
+fn _document_stack_push(stack: [DocumentChangeSet], item: DocumentChangeSet, max_depth: i64, max_bytes: i64) -> [DocumentChangeSet]:
     var out: [DocumentChangeSet] = []
     for existing in stack:
         out.push(existing)
     out.push(item)
-    out
+    _document_stack_trim(out, max_depth, max_bytes)
 
 fn document_preview(doc: RevisionedDocument, command: DocumentTransaction, expected_revision: i64) -> Result<DocumentChangeSet, DocumentTxError>:
     """Validate `command` against `doc` at `expected_revision` and describe
@@ -143,7 +196,15 @@ fn document_commit(doc: RevisionedDocument, changeset: DocumentChangeSet, expect
     _document_check_revision(doc, expected_revision)?
     _document_check_revision(doc, changeset.base_revision)?
     val after = _document_validated_apply(changeset.forward, doc.model, doc.revision)?
-    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: _document_stack_push(doc.undo_stack, changeset), redo_stack: []))
+    val next_undo = _document_stack_push(doc.undo_stack, changeset, doc.max_undo_depth, doc.max_undo_bytes)
+    Ok(RevisionedDocument(
+        model: after,
+        revision: doc.revision + 1,
+        undo_stack: next_undo,
+        redo_stack: [],
+        max_undo_depth: doc.max_undo_depth,
+        max_undo_bytes: doc.max_undo_bytes
+    ))
 
 fn document_transact(doc: RevisionedDocument, command: DocumentTransaction, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
     """preview + commit as one all-or-nothing step."""
@@ -158,7 +219,15 @@ fn document_undo(doc: RevisionedDocument, expected_revision: i64) -> Result<Revi
     val last = doc.undo_stack.len() - 1
     val changeset = doc.undo_stack[last]
     val after = _document_validated_apply(changeset.inverse, doc.model, doc.revision)?
-    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: doc.undo_stack.slice(0, last), redo_stack: _document_stack_push(doc.redo_stack, changeset)))
+    val next_redo = _document_stack_push(doc.redo_stack, changeset, doc.max_undo_depth, doc.max_undo_bytes)
+    Ok(RevisionedDocument(
+        model: after,
+        revision: doc.revision + 1,
+        undo_stack: doc.undo_stack.slice(0, last),
+        redo_stack: next_redo,
+        max_undo_depth: doc.max_undo_depth,
+        max_undo_bytes: doc.max_undo_bytes
+    ))
 
 fn document_redo(doc: RevisionedDocument, expected_revision: i64) -> Result<RevisionedDocument, DocumentTxError>:
     """Re-apply the newest undone changeset's forward edits as a new revision."""
@@ -168,4 +237,12 @@ fn document_redo(doc: RevisionedDocument, expected_revision: i64) -> Result<Revi
     val last = doc.redo_stack.len() - 1
     val changeset = doc.redo_stack[last]
     val after = _document_validated_apply(changeset.forward, doc.model, doc.revision)?
-    Ok(RevisionedDocument(model: after, revision: doc.revision + 1, undo_stack: _document_stack_push(doc.undo_stack, changeset), redo_stack: doc.redo_stack.slice(0, last)))
+    val next_undo = _document_stack_push(doc.undo_stack, changeset, doc.max_undo_depth, doc.max_undo_bytes)
+    Ok(RevisionedDocument(
+        model: after,
+        revision: doc.revision + 1,
+        undo_stack: next_undo,
+        redo_stack: doc.redo_stack.slice(0, last),
+        max_undo_depth: doc.max_undo_depth,
+        max_undo_bytes: doc.max_undo_bytes
+    ))

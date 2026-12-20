@@ -35,6 +35,8 @@ class CalcSessionHost:
     running: bool
     pending_escape: i32
     reader_handle: i64
+    redraw_count: i64
+    dirty_redraw: bool
 
     static fn open(in_path: text) -> CalcSessionHost:
         var controller = calc_access_controller_with_sheet(sheet_load(in_path))
@@ -43,7 +45,9 @@ class CalcSessionHost:
             input_bytes: channel_new(),
             running: true,
             pending_escape: 0,
-            reader_handle: -1
+            reader_handle: -1,
+            redraw_count: 0,
+            dirty_redraw: false
         )
 
     me reset(in_path: text):
@@ -58,6 +62,8 @@ class CalcSessionHost:
         self.running = true
         self.pending_escape = 0
         self.reader_handle = -1
+        self.redraw_count = 0
+        self.dirty_redraw = false
 
     me run_terminal_only() -> i32:
         """Run the normal Calc TUI through the same controller host.
@@ -95,22 +101,49 @@ class CalcSessionHost:
             thread_join_by_id(self.reader_handle)
             self.reader_handle = -1
 
-    me drain_terminal_bytes(input_channel_id: i64) -> i64:
-        var queued = channel_try_recv_by_id(input_channel_id)
-        while queued != nil and self.running:
-            val byte: i64 = queued
+    me apply_terminal_batch(bytes: [i64]) -> i64:
+        """Apply a batch of terminal bytes and emit at most one ANSI redraw for
+        the entire batch. Returns the number of redraws emitted (0 or 1)."""
+        var had_change = false
+        for byte in bytes:
+            if not self.running:
+                break
             self.pending_escape = self.controller.apply_terminal_byte_direct(byte, self.pending_escape)
             if self.pending_escape == 3:
                 self.running = false
             else:
-                self.redraw()
+                had_change = true
+        if had_change and self.running:
+            self.dirty_redraw = true
+            self.redraw()
+            return 1
+        0
+
+    me drain_terminal_bytes(input_channel_id: i64) -> i64:
+        var had_change = false
+        var queued = channel_try_recv_by_id(input_channel_id)
+        while queued.is_some() and self.running:
+            match queued:
+                case Some(byte):
+                    self.pending_escape = self.controller.apply_terminal_byte_direct(byte, self.pending_escape)
+                    if self.pending_escape == 3:
+                        self.running = false
+                    else:
+                        had_change = true
+                case None:
+                    break
             queued = channel_try_recv_by_id(input_channel_id)
+        if had_change and self.running:
+            self.dirty_redraw = true
+            self.redraw()
         if self.running: 0 else: 1
 
     me redraw():
         # The controller returns normalized 124x37 text for protocol and
         # evidence comparison. Terminal ownership adds actual ANSI redraw
         # control, so the PTY transcript proves a rendered surface.
+        self.dirty_redraw = false
+        self.redraw_count = self.redraw_count + 1
         val esc = char_from_code(27)
         print "{esc}[2J{esc}[H" + self.controller.tui_text()
 

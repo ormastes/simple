@@ -10,9 +10,45 @@ use core.result.{Result, Ok, Err}
 use tooling.core.project.Language
 use sdn.{SdnDocument, SdnValue, to_sdn}
 
-extern fn rt_file_mtime(path: text) -> i64
+@unsafe(reason: "raw runtime file mtime query ABI", capabilities: [ffi])
+extern fn rt_file_modified_time(path: text) -> i64
+@unsafe(reason: "raw runtime file text read ABI", capabilities: [ffi])
 extern fn rt_file_read_text(path: text) -> text
-extern fn rt_sha256(data: text) -> text
+@unsafe(reason: "raw runtime text-to-bytes conversion ABI", capabilities: [ffi])
+extern fn rt_text_to_bytes(s: text) -> [u8]
+@unsafe(reason: "raw runtime SHA-256 byte digest ABI", capabilities: [ffi])
+extern fn rt_tls13_sha256(data: [u8]) -> [u8]
+
+fn _incremental_hex_nibble(n: i64) -> text:
+    match n:
+        0: "0"
+        1: "1"
+        2: "2"
+        3: "3"
+        4: "4"
+        5: "5"
+        6: "6"
+        7: "7"
+        8: "8"
+        9: "9"
+        10: "a"
+        11: "b"
+        12: "c"
+        13: "d"
+        14: "e"
+        _: "f"
+
+fn _incremental_sha256_hex(content: text) -> text:
+    var digest: [u8] = []
+    unsafe(capabilities: [ffi]):
+        digest = rt_tls13_sha256(rt_text_to_bytes(content))
+    var out = ""
+    var i = 0
+    while i < digest.len():
+        val b = digest[i].to_i64() & 0xff
+        out = out + _incremental_hex_nibble((b >> 4) & 0x0f) + _incremental_hex_nibble(b & 0x0f)
+        i = i + 1
+    out
 
 # File change tracking entry
 # reason: stdlib primitive boundary — changing signature breaks all callers and native SFFI
@@ -32,15 +68,18 @@ pub class FileEntry:
         Returns:
             File entry with current mtime and hash
         """
-        # Get file modification time
-        val mtime = rt_file_mtime(path)
+        # Get file modification time via dual-backed runtime ABI
+        var mtime: i64 = -1
+        var content = ""
+        unsafe(capabilities: [ffi]):
+            mtime = rt_file_modified_time(path)
+            content = rt_file_read_text(path)
 
-        # Read file content and compute SHA256 hash
-        val content = rt_file_read_text(path)
+        # Compute SHA256 hex digest via dual-backed runtime ABI
         val hash = if content.is_empty():
             ""
         else:
-            rt_sha256(content)
+            _incremental_sha256_hex(content)
 
         FileEntry {
             path: path,
