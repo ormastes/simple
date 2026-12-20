@@ -1537,7 +1537,16 @@ impl BrowserSession:
         # A script that only changed the fragment (`location.hash = ...`)
         # stays on this document: commit it, then add the fragment entry.
         var load_fragment_url = ""
-        if self._is_load_fragment_navigation(load.document_url):
+        # pushState/replaceState from a load-time script moved the URL but
+        # not the document: commit the load entry under its own URL, then
+        # apply the queued calls as same-document entries.
+        var load_history_ops = false
+        if val Some(history_state) = self.runtime_state:
+            if self._queued_history_op_count(history_state) > 0:
+                load_history_ops = true
+                self.current_url = load.document_url
+                self.document_url = load.document_url
+        if not load_history_ops and self._is_load_fragment_navigation(load.document_url):
             load_fragment_url = self.current_url
             self.current_url = load.document_url
         if self.current_url != load.document_url:
@@ -1560,6 +1569,9 @@ impl BrowserSession:
         self._replace_warnings(load.warnings)
         if load_fragment_url != "":
             self._commit_load_fragment(load_fragment_url)
+        if load_history_ops:
+            if val Some(history_state) = self.runtime_state:
+                val _applied = self._apply_queued_history_ops(history_state)
         self._trace_guest("finalize load done")
 
     me _finalize_stopped_load(load: BrowserLoadState):

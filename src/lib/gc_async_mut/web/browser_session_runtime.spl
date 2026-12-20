@@ -2604,17 +2604,11 @@ impl BrowserSession:
 
     me _flush_deferred_runtime_sync() -> Result<bool, text>:
         if val Some(final_state) = self.runtime_state:
-            var history_traversal_delta: i32 = 0
-            match final_state.runtime.get_host_property(
-                final_state.history_id, "__simple_traversal_delta"
-            ):
-                JsValue.Number(delta):
-                    if delta == -1.0:
-                        history_traversal_delta = -1
-                    elif delta == 1.0:
-                        history_traversal_delta = 1
-                _:
-                    pass_dn
+            val history_traversal_delta = self._decode_history_traversal_delta(
+                final_state.runtime.get_host_property(
+                    final_state.history_id, "__simple_traversal_delta"
+                )
+            )
             final_state.runtime.set_host_property(
                 final_state.history_id, "__simple_traversal_delta",
                 JsValue.Number(v: 0.0)
@@ -5640,6 +5634,13 @@ impl BrowserSession:
             JsValue.String(v: "")
         )
 
+        # pushState/replaceState calls queued earlier in this turn apply
+        # first, in call order; while the page loads they wait (with this
+        # turn's latest call) until the load entry is committed.
+        val history_loading = self.active_load.is_some() or self.is_loading
+        if not history_loading:
+            self._apply_queued_history_ops(state)
+
         val old_url = self.current_url
         val active_document_url = self.document_url
         var navigation_mode = ""
@@ -5871,6 +5872,15 @@ impl BrowserSession:
                     )
                     if navigation_mode == "assign" and next_href != old_url:
                         self._push_runtime_history_entry()
+                    else if history_loading and (
+                        navigation_mode == "pushState" or
+                        navigation_mode == "replaceState"
+                    ):
+                        # The load entry does not exist yet: keep the call for
+                        # _finalize_load (URL already validated above).
+                        self._enqueue_history_op(
+                            state, navigation_mode, next_href, history_entry_state
+                        )
                     else if navigation_mode == "pushState":
                         if not strict_equals(history_departing_state, JsValue.Undefined):
                             self._store_current_history_state(state, history_departing_state)
@@ -6592,6 +6602,7 @@ impl BrowserSession:
             self.history, self.current_index, entry
         )
         self.current_index = self.history.len() - 1
+        self._publish_history_length()
 
     fn _is_fragment_navigation(target: text) -> bool:
         """`target` names the committed document with a (new) fragment."""
@@ -6682,6 +6693,140 @@ impl BrowserSession:
             _:
                 pass_dn
 
+    fn _queued_history_op_count(state: BrowserRuntimeState) -> i64:
+        match state.runtime.get_host_property(state.history_id, "__simple_ops"):
+            JsValue.Object(queue_id):
+                match state.runtime.get_host_property(queue_id, "n"):
+                    JsValue.Number(n):
+                        return n.to_i64()
+                    _:
+                        pass_dn
+            _:
+                pass_dn
+        0
+
+    me _enqueue_history_op(
+        state: BrowserRuntimeState, mode: text, url: text, entry_state: JsValue
+    ):
+        match state.runtime.get_host_property(state.history_id, "__simple_ops"):
+            JsValue.Object(queue_id):
+                val i = self._queued_history_op_count(state)
+                state.runtime.set_host_property(queue_id, "m{i}", JsValue.String(v: mode))
+                state.runtime.set_host_property(queue_id, "u{i}", JsValue.String(v: url))
+                state.runtime.set_host_property(queue_id, "s{i}", entry_state)
+                state.runtime.set_host_property(
+                    queue_id, "n", JsValue.Number(v: (i + 1).to_f64())
+                )
+            _:
+                pass_dn
+
+    me _apply_queued_history_ops(state: BrowserRuntimeState) -> bool:
+        """Apply the pushState/replaceState calls the history shim queued, in
+        call order. Returns whether any call was queued."""
+        val count = self._queued_history_op_count(state)
+        if count <= 0:
+            return false
+        match state.runtime.get_host_property(state.history_id, "__simple_ops"):
+            JsValue.Object(queue_id):
+                state.runtime.set_host_property(queue_id, "n", JsValue.Number(v: 0.0))
+                # The state of the entry being left is filed once, before the
+                # first push; the turn's latest call must not file it again.
+                var departing = state.runtime.get_host_property(
+                    state.history_id, "__simple_departing_state"
+                )
+                state.runtime.set_host_property(
+                    state.history_id, "__simple_departing_state", JsValue.Undefined
+                )
+                var i: i64 = 0
+                while i < count:
+                    var mode = ""
+                    match state.runtime.get_host_property(queue_id, "m{i}"):
+                        JsValue.String(m):
+                            mode = m
+                        _:
+                            pass_dn
+                    if mode == "pushState" or mode == "replaceState":
+                        self._apply_history_op(
+                            state, mode,
+                            state.runtime.get_host_property(queue_id, "u{i}"),
+                            state.runtime.get_host_property(queue_id, "s{i}"),
+                            departing
+                        )
+                        if mode == "pushState":
+                            departing = JsValue.Undefined
+                    i = i + 1
+                # A blocked later call restores the state these calls left.
+                state.runtime.set_host_property(
+                    state.history_id, "__simple_prior_state",
+                    state.runtime.get_host_property(state.history_id, "state")
+                )
+            _:
+                pass_dn
+        true
+
+    me _apply_history_op(
+        state: BrowserRuntimeState, mode: text, url_val: JsValue,
+        state_val: JsValue, departing: JsValue
+    ):
+        """One same-document pushState/replaceState: validate the URL against
+        the document (same origin, <= 8192 bytes), move the location, then
+        add or rewrite the entry and file its state."""
+        val document_url = self.document_url
+        var candidate = document_url
+        var valid = true
+        var raw = ""
+        var has_url = true
+        match url_val:
+            JsValue.String(s):
+                raw = s
+            JsValue.Null:
+                raw = "null"
+            JsValue.Undefined:
+                has_url = false
+            _:
+                valid = false
+        if valid and has_url:
+            match normalize_script_navigation_reference_url(document_url, raw):
+                Ok(resolved):
+                    candidate = resolved
+                Err(_):
+                    valid = false
+        val origin = url_origin(document_url)
+        if (not valid or origin == "" or url_origin(candidate) != origin or
+            text_to_bytes(candidate).len() > 8192):
+            self._append_warning("invalid history URL blocked")
+            return
+        if candidate != self.current_url and not self.csp_sandbox_policy.allow_top_navigation:
+            self._append_warning("CSP sandbox blocked top navigation")
+            return
+        val entry_state = if _js_is_undefined(state_val): JsValue.Null else: state_val
+        self.current_url = candidate
+        self.document_url = candidate
+        browser_session_sync_location_object(
+            state, candidate, self.csp_sandbox_policy.allow_same_origin
+        )
+        state.runtime.set_host_property(
+            state.document_id, "URL", JsValue.String(v: candidate)
+        )
+        state.runtime.set_host_property(state.history_id, "state", entry_state)
+        if mode == "pushState":
+            if not strict_equals(departing, JsValue.Undefined):
+                self._store_current_history_state(state, departing)
+            self._push_runtime_history_entry(true)
+            self._store_current_history_state(state, entry_state)
+        elif self.current_index >= 0 and self.current_index < self.history.len():
+            val current_entry = self.history[self.current_index]
+            var replaced = BrowserHistoryEntry.create_with_policy(
+                candidate,
+                self.current_title,
+                current_entry.source_html,
+                current_entry.content_security_policy
+            )
+            replaced.document_seq = current_entry.document_seq
+            replaced.state_key = current_entry.state_key
+            self.history[self.current_index] = replaced
+            self._store_current_history_state(state, entry_state)
+
     fn _history_state_value(state: BrowserRuntimeState, key: i64) -> JsValue:
         if key < 0:
             return JsValue.Null
@@ -6727,6 +6872,7 @@ impl BrowserSession:
             val state_value = self._history_state_value(state, entry.state_key)
             state.runtime.set_host_property(state.history_id, "state", state_value)
             self.runtime_state = Some(state)
+            self._publish_history_length()
             self._fire_window_event("popstate", state_value, "", "")
             if (old_url != entry.url and
                 without_fragment(old_url) == without_fragment(entry.url)):
