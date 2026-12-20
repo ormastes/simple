@@ -132,6 +132,52 @@ resource_policy_diagnosis() {
     return 0
 }
 
+# print_failed_files_block LOG
+# When a native-build log contains a `FAILED FILES (` header, `diagnostic_lines`
+# often matches only the header and summary line while dropping the indented
+# `  - <path> => <message>` entries right below it. Print up to 3 non-empty
+# lines of leading context plus the header and up to 30 lines after it so the
+# failing .spl path(s) and compiler error text are always visible.
+print_failed_files_block() {
+    LC_ALL=C awk '
+        BEGIN { rem = 0; shown = 0; prev_n = 0 }
+        {
+            line = $0
+            if (index(line, "FAILED FILES (") > 0) {
+                if (shown == 0) {
+                    print "  FAILED FILES block (context + up to 30 lines after header):"
+                } else {
+                    print "    | ..."
+                }
+                if (prev_n > 0) {
+                    start = (prev_n > 3) ? (prev_n - 2) : 1
+                    for (i = start; i <= prev_n; i++) {
+                        if (buf[i] != "") {
+                            print "    | " buf[i]
+                        }
+                    }
+                    prev_n = 0
+                }
+                print "    | " line
+                rem = 30
+                shown++
+                next
+            }
+            if (rem > 0) {
+                print "    | " line
+                rem--
+                prev_n = 0
+                next
+            }
+            buf[++prev_n] = line
+            if (prev_n > 3) {
+                for (i = 1; i <= 3; i++) buf[i] = buf[i + 1]
+                prev_n = 3
+            }
+        }
+    ' "$1" 2>/dev/null || :
+}
+
 # scan_secondary_logs PRIMARY
 # Scans every candidate log EXCEPT the primary for diagnostic text, printing a
 # named excerpt for the first one that carries any. Returns 0 when a secondary
@@ -167,6 +213,7 @@ EOF
     echo "  real log:  ${_found_log}"
     echo "  ${_found_hits} diagnostic line(s) found there. First 5:"
     diagnostic_lines "${_found_log}" | head -5 | sed 's/^/    | /'
+    print_failed_files_block "${_found_log}"
     return 0
 }
 
@@ -240,6 +287,7 @@ classify_failure() {
 
     echo "  diagnosis: ${_hits} diagnostic line(s) found. First 5:"
     diagnostic_lines "${_log}" | head -5 | sed 's/^/    | /'
+    print_failed_files_block "${_log}"
     return 0
 }
 
@@ -341,6 +389,51 @@ selftest() {
     # line with lowercase `error:`.
     printf 'FAILED FILES (1):\nBuild failed: Unsupported HIR construct: TypeTest\n' > "${_dir}/native-summary.log"
     _assert "native-summary-must-pass" 0 --log "${_dir}/native-summary.log" --status 1 --stage t5b
+
+    # Multi-line FAILED FILES block (run 50598662046 shape): the indented
+    # `  - <path> => <message>` line lacks an `error:` prefix, so the summary
+    # filter alone hid the failing .spl file and compiler message. Verify both
+    # primary and sibling scans print the full block (and cap at 30 lines after
+    # the header) while preserving surrounding context.
+    cat > "${_dir}/failed-files-multiline.log" <<'EOF'
+[native-build] compiled=12 reused=5 failed=1 scope=x86_64-unknown-linux-gnu
+
+FAILED FILES (1):
+  - src/app/example/broken.spl => HIR lowering error in broken (line 42): unresolved symbol foo
+
+Build failed: native-build aborted: 1 file(s) failed to compile
+src/app/example/broken.spl: HIR lowering error in broken (line 42): unresolved symbol foo
+EOF
+    _assert "failed-files-multiline-primary-must-pass" 0 --log "${_dir}/failed-files-multiline.log" --status 1 --stage t5b2
+    case "${_out}" in
+        *"FAILED FILES block"*"[native-build] compiled=12 reused=5 failed=1"*"src/app/example/broken.spl => HIR lowering error in broken (line 42): unresolved symbol foo"*"Build failed: native-build aborted: 1 file(s) failed to compile"*) ;;
+        *) echo "  selftest FAIL failed-files-multiline-primary-context-missing"; echo "${_out}" | sed 's/^/      /'; _fails=$((_fails + 1)) ;;
+    esac
+    _assert "failed-files-multiline-sibling-must-pass" 0 --log "${_dir}/ok.log" --log "${_dir}/failed-files-multiline.log" --status 1 --stage t5b3
+    case "${_out}" in
+        *"real log:  ${_dir}/failed-files-multiline.log"*"FAILED FILES block"*"src/app/example/broken.spl => HIR lowering error in broken (line 42): unresolved symbol foo"*) ;;
+        *) echo "  selftest FAIL failed-files-multiline-sibling-context-missing"; echo "${_out}" | sed 's/^/      /'; _fails=$((_fails + 1)) ;;
+    esac
+    {
+        echo 'FAILED FILES (35):'
+        _i=1
+        while [ "${_i}" -le 35 ]; do
+            echo "  - src/app/example/file_${_i}.spl => synthetic failure ${_i}"
+            _i=$((_i + 1))
+        done
+        echo 'Build failed: native-build aborted: 35 file(s) failed to compile'
+    } > "${_dir}/failed-files-cap.log"
+    _assert "failed-files-cap-30-must-pass" 0 --log "${_dir}/failed-files-cap.log" --status 1 --stage t5b4
+    case "${_out}" in
+        *"file_30.spl => synthetic failure 30"*) ;;
+        *) echo "  selftest FAIL failed-files-cap-missing-line-30"; _fails=$((_fails + 1)) ;;
+    esac
+    case "${_out}" in
+        *"file_31.spl => synthetic failure 31"*)
+            echo "  selftest FAIL failed-files-cap-exceeded-30-lines"
+            _fails=$((_fails + 1))
+            ;;
+    esac
 
     # Actual Windows discovery failure: the C-locale fixed-string exclusion
     # aborted before the broad diagnostic matcher saw this UTF-8 log. Exercise
