@@ -14503,7 +14503,6 @@ S2(rt_result_unwrap_or)
 
 S1(rt_weak_ref)
 S1(rt_weak_deref)
-S1(rt_closure_new)
 S2(rt_closure_call)
 S1(rt_closure_bind)
 
@@ -18156,6 +18155,24 @@ static inline void _bm_cpuid(uint32_t leaf, uint32_t *a, uint32_t *b,
     __asm__ volatile("cpuid"
                      : "=a"(*a), "=b"(*b), "=c"(*c), "=d"(*d)
                      : "a"(leaf), "c"(0));
+}
+
+/* CPUID with an explicit subleaf, one register per call (0=eax 1=ebx 2=ecx
+ * 3=edx). Called by src/os/kernel/arch/x86_64/topology.spl: the native C
+ * sidecar cannot bind named inline-asm operands, so CPUID lives here. */
+int64_t simpleos_x86_64_cpuid_reg_v1(int64_t leaf, int64_t subleaf, int64_t reg)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid"
+                     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     : "a"((uint32_t)leaf), "c"((uint32_t)subleaf));
+    switch (reg) {
+    case 0: return (int64_t)a;
+    case 1: return (int64_t)b;
+    case 2: return (int64_t)c;
+    case 3: return (int64_t)d;
+    default: return 0;
+    }
 }
 
 #ifndef SIMPLEOS_BM_TSC_PIT_MAX_POLLS
