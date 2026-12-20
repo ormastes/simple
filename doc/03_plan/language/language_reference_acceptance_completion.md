@@ -78,6 +78,11 @@ fixture. Its [hosted required check](https://github.com/ormastes/simple/actions/
 passed structural trace enforcement, then exited `1` with 27 passing controls
 and one failing zero-execution refusal. The correct verifier passed all 28
 controls with the same fixture. The deliberate PR closed without merging.
+The [integration required check](https://github.com/ormastes/simple/actions/runs/50690451139)
+passed all 28 controls at `de1d9a9cc3c8`. Its final freshness check refused the
+candidate because the release base advanced during validation. The separate
+[offline workflow](https://github.com/ormastes/simple/actions/runs/50687036783)
+passed all 11 intake controls at `fa480e5b57aa`.
 Native typed API acceptance requires its own evidence. Qualifying a distinct
 PR or merge-group revision still requires a protected control workflow and
 candidate execution without repository credentials.
