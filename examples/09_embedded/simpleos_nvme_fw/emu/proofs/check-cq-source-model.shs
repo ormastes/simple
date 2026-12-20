@@ -5,9 +5,14 @@ cd "$(dirname "$0")/../../../../.."
 emu=examples/09_embedded/simpleos_nvme_fw/emu
 source_file=$emu/nvme_cq_guard.spl
 worker=src/app/gen_lean/source_model_v1.spl
+model=$emu/proofs/Queue.lean
+harness=$emu/proofs/check-cq-source-model.shs
 target=x86_64-unknown-linux-gnu
 toolchain=+leanprover/lean4:v4.33.0
-cli=${SIMPLE_BIN:-./bin/simple}
+: "${CQ_SOURCE_COMMIT:?Set CQ_SOURCE_COMMIT to the admitted candidate source commit}"
+: "${SIMPLE_BIN_SHA256:?Set SIMPLE_BIN_SHA256 to the admitted candidate CLI digest}"
+: "${SIMPLE_BIN:?Set SIMPLE_BIN to the admitted candidate CLI}"
+cli=$SIMPLE_BIN
 if [ ! -f "$cli" ] || [ ! -x "$cli" ]; then
     echo "Expected an executable Simple CLI at $cli (set SIMPLE_BIN)" >&2
     exit 1
@@ -15,7 +20,75 @@ fi
 cli=$(realpath "$cli")
 
 command -v sha256sum >/dev/null
+git_bin=$(realpath "$(command -v git)")
+checkout=$(pwd -P)
+sha256_of() {
+    digest_line=$(sha256sum "$1") || return
+    printf '%s\n' "${digest_line%% *}"
+}
+git_digest=$(sha256_of "$git_bin")
+git_safe() {
+    env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-${SystemRoot:-}}" \
+        "$git_bin" --no-replace-objects "$@"
+}
+refuse_preflight() {
+    echo "CQ source preflight refused: $*" >&2
+    exit 1
+}
+verify_inputs() {
+    case "$CQ_SOURCE_COMMIT$SIMPLE_BIN_SHA256" in
+        *[!0-9a-f]*) refuse_preflight 'expected exact lowercase source and CLI digests' ;;
+    esac
+    [ "${#CQ_SOURCE_COMMIT}" -eq 40 ] && [ "${#SIMPLE_BIN_SHA256}" -eq 64 ] ||
+        refuse_preflight 'expected exact lowercase source and CLI digests'
+    [ "$(sha256_of "$cli")" = "$SIMPLE_BIN_SHA256" ] ||
+        refuse_preflight 'candidate CLI SHA-256 mismatch'
+    [ "$(sha256_of "$git_bin")" = "$git_digest" ] ||
+        refuse_preflight 'Git executable changed'
+    git_root=$(git_safe rev-parse --show-toplevel) ||
+        refuse_preflight 'source root is not a Git checkout root'
+    [ "$(cd "$git_root" && pwd -P)" = "$checkout" ] ||
+        refuse_preflight 'source root is not the Git checkout root'
+    [ "$(git_safe rev-parse --verify 'HEAD^{commit}')" = "$CQ_SOURCE_COMMIT" ] ||
+        refuse_preflight 'checkout differs from source commit'
+    for input in "$source_file" "$worker" "$model" "$harness"; do
+        record=$(git_safe ls-tree --full-tree "$CQ_SOURCE_COMMIT" -- "$input") ||
+            refuse_preflight "source inventory unavailable: $input"
+        read -r mode kind oid path <<EOF
+$record
+EOF
+        case "$mode:$kind" in
+            100644:blob|100755:blob) ;;
+            *) refuse_preflight "not a regular Git blob: $input" ;;
+        esac
+        [ "$path" = "$input" ] && [ -f "$input" ] &&
+            [ "$(realpath "$input")" = "$checkout/$input" ] &&
+            [ "$(git_safe hash-object --no-filters -- "$input")" = "$oid" ] ||
+            refuse_preflight "source differs from $CQ_SOURCE_COMMIT: $input"
+    done
+    git_safe diff --no-ext-diff --no-textconv --quiet --ignore-submodules=none "$CQ_SOURCE_COMMIT" -- ||
+        refuse_preflight 'Git reports tracked checkout changes'
+}
+verify_inputs
+if [ "${1:-}" = --preflight ] && [ "$#" -eq 1 ]; then
+    echo "CQ source and CLI digest preflight passed"
+    exit 0
+fi
+if [ "$#" -ne 0 ]; then
+    echo "Usage: sh $0 [--preflight]" >&2
+    exit 2
+fi
 command -v lean >/dev/null
+lean_tool() (
+    unset LEAN_PATH LEAN_SRC_PATH
+    "$@"
+)
+lean_prefix=$(lean_tool lean "$toolchain" --print-prefix)
+lean_bin=$lean_prefix/bin/lean
+if [ -f "$lean_bin.exe" ]; then
+    lean_bin=$lean_bin.exe
+fi
+lean_bin=$(realpath "$lean_bin")
 mkdir -p build
 run=$(mktemp -d build/nvme-cq.XXXXXXXX)
 echo "Retaining CQ export and Lean input in $run"
@@ -24,7 +97,8 @@ check=$run/Check.lean
 echo "Model target $target, SIMPLE_NATIVE_BUILD_NO_MANGLE=1"
 sha256sum "$cli" "$worker" > "$run/cli.sha256"
 cat "$run/cli.sha256"
-lean "$toolchain" --version > "$run/lean-version.txt"
+sha256sum "$model" "$harness" "$git_bin" "$lean_bin" > "$run/proof-inputs.sha256"
+lean_tool "$lean_bin" --version > "$run/lean-version.txt"
 grep -F 'Lean (version 4.33.0,' "$run/lean-version.txt"
 sha256sum "$source_file" > "$run/source.sha256"
 read -r digest _ < "$run/source.sha256"
@@ -35,10 +109,16 @@ ns=Simple.EeModel_${path_hash%% *}
 # re-enters ./bin/simple and writes child diagnostics to standard output.
 # Keep the source name in this single-module export instead of qualifying
 # it with a path containing the numeric directory component 09_embedded.
-SIMPLE_BINARY="$cli" SIMPLE_NATIVE_BUILD_NO_MANGLE=1 \
-    "$cli" run "$worker" "$source_file" "$target" > "$raw"
+(
+    unset SIMPLE_PROJECT_ROOT SIMPLE_RUNTIME_PATH SIMPLE_LIBC_PATH
+    SIMPLE_LIB=src SIMPLE_BINARY="$cli" SIMPLE_TEST_BINARY="$cli" \
+        SIMPLE_NO_BOOTSTRAP_DELEGATE=1 SIMPLE_NATIVE_BUILD_NO_MANGLE=1 \
+        "$cli" run "$worker" "$source_file" "$target"
+) > "$raw"
+verify_inputs
 sha256sum -c "$run/cli.sha256"
 sha256sum -c "$run/source.sha256"
+sha256sum -c "$run/proof-inputs.sha256"
 sha256sum "$raw" > "$run/export.sha256"
 
 # The generated spec refers to this proof by name. Insert it after the
@@ -95,7 +175,7 @@ state == 5 && $0 == "end " ns { state = 6; print; next }
 END { if (!bad && state != 6) reject() }
 ' "$raw" > "$check"
 
-cat "$emu/proofs/Queue.lean" >> "$check"
+cat "$model" >> "$check"
 printf '\nopen %s\n' "$ns" >> "$check"
 cat >> "$check" <<'LEAN'
 theorem cq_guard_signed (head count : BitVec 64) :
@@ -118,5 +198,35 @@ theorem CQ.exported_guard_reap_safe (q : CQ) (h : q.Valid)
   simp [ready] at rejected
 LEAN
 sha256sum "$check" > "$run/check.sha256"
-lean "$toolchain" -DwarningAsError=true "$check"
+lean_tool "$lean_bin" -DwarningAsError=true "$check" > "$run/lean.log" 2>&1 || {
+    cat "$run/lean.log" >&2
+    exit 1
+}
+verify_inputs
+for manifest in cli source proof-inputs export check; do
+    sha256sum -c "$run/$manifest.sha256"
+done
+sha256sum "$run/lean-version.txt" "$run/lean.log" > "$run/lean-result.sha256"
+model_digest=$(sha256_of "$model")
+lean_digest=$(sha256_of "$lean_bin")
+lean_version_digest=$(sha256_of "$run/lean-version.txt")
+lean_log_digest=$(sha256_of "$run/lean.log")
+export_digest=$(sha256_of "$raw")
+check_digest=$(sha256_of "$check")
+cat > "$run/source-model.sdn" <<EOF
+schema: "simple.nvme-cq-source-model/1"
+source_commit: "$CQ_SOURCE_COMMIT"
+source_binding: "checkout_head_and_four_git_blobs"
+cli_sha256: "$SIMPLE_BIN_SHA256"
+model_target: "$target"
+model_sha256: "$model_digest"
+lean_sha256: "$lean_digest"
+lean_version_sha256: "$lean_version_digest"
+lean_log_sha256: "$lean_log_digest"
+export_sha256: "$export_digest"
+checked_input_sha256: "$check_digest"
+proof_status: "lean_checked_scalar_guard"
+writer_coverage: "not_checked"
+grants_acceptance_credit: false
+EOF
 echo "Lean checked the exported guard for model target $target and its implication for CQ.reap_safe"

@@ -89,6 +89,23 @@ lean +leanprover/lean4:v4.33.0 -T 100000 proofs/Queue.lean
 
 Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `CQ.post_valid`. Changing `q.head ≥ q.cidLen` to `q.head > q.cidLen` failed `CQ.reap_safe`. The model assumes sequential successful appends without integer overflow. Compiler lowering, production `@verify` and shipped runtime execution still require separate evidence.
 
+For the production scalar guard, run the source model harness from the clean
+candidate checkout with the revision and digest from its qualified CLI receipt.
+
+```sh
+CQ_SOURCE_COMMIT="$source_commit" SIMPLE_BIN="$candidate_cli" \
+  SIMPLE_BIN_SHA256="$candidate_cli_sha256" \
+  sh examples/09_embedded/simpleos_nvme_fw/emu/proofs/check-cq-source-model.shs
+```
+
+Retain the harness SDN receipt and SHA-256 manifests with the raw MIR-derived
+Lean export, checked Lean input and tool output. Start from an isolated checkout
+with verified imports. `--preflight` checks Git-reported changes, four exact
+Git blobs, and the CLI digest without executing the CLI. Only the full run checks the
+scalar guard in Lean. J09 still requires connecting the typed writer inventory
+to the formal gate and running the clean and uncovered reset on the qualified
+CLI.
+
 ### RV32 NVMe BRAM RTL analysis
 
 The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
@@ -151,13 +168,34 @@ The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Cl
 
 ### Windows compact callback measurement (v2)
 
-On a quiet Windows host with an admitted Phase 4 full CLI, run
-`powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary bin/release/x86_64-pc-windows-msvc/simple.exe -Samples 3`.
-Check the CLI digest against the admission record. Keep the printed `results.sdn` path and its adjacent stdout and stderr logs. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`.
+On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
+
+```powershell
+$cli = (Resolve-Path -LiteralPath 'bin/release/x86_64-pc-windows-msvc/simple.exe').Path
+$env:SIMPLE_BINARY = $cli
+$env:SIMPLE_TEST_BINARY = $cli
+$env:SIMPLE_NO_BOOTSTRAP_DELEGATE = '1'
+powershell.exe -NoProfile -File scripts/check/measure-compact-callbacks.ps1 -SimpleBinary $cli -Samples 3
+```
+
+Keep the printed `results.sdn` path, adjacent stdout and stderr logs, and the harness exit status. A qualifying run requires exit code zero and 36 passing rows in `simple-compact-callback-measurement-v2`. The harness reports warmup failures in its exit status.
 
 Pair rows by case and iteration. Each of six cases uses the same callback and accumulator bodies for both runs. The zero-call control starts at index 128 and must print `0`. The workload starts at index 0, calls the callback 128 times and must print `8256`. Both assert their sums. The script warms all 12 programs, rotates pairs, and reverses each pair's order on successive passes. The LF-normalized fixture tree is `9b3736a0048870a096f33669c34d19844bbc3198`.
 
 Report raw wall times alongside any paired differences. The control estimates startup and compilation overhead. Different source constants and cache state can affect compilation, so the difference cannot establish isolated per-call cost. The peak is the Windows lifetime working-set high-water mark for the CLI process alone, read through its retained handle after exit. Missing or zero readings become `unavailable` and fail the run. This metric excludes descendants and does not measure allocations.
+
+To compare two qualifying runs, retain each receipt SHA-256 at collection time and each CLI SHA-256 from its independent admission record. Use the host and toolchain label recorded for each run.
+
+```powershell
+powershell.exe -NoProfile -File scripts/check/compare-compact-callbacks.ps1 `
+  -Before $before_results -BeforeReceiptSha256 $before_receipt_sha256 `
+  -BeforeCliSha256 $before_cli_sha256 -BeforeHost $before_host_label `
+  -After $after_results -AfterReceiptSha256 $after_receipt_sha256 `
+  -AfterCliSha256 $after_cli_sha256 -AfterHost $after_host_label |
+    Set-Content -LiteralPath compact-callback-comparison.sdn -Encoding ascii
+```
+
+The report preserves both runs' raw rows and reports medians for each call count and wall-time differences within each pair. A qualifying comparison uses the same fixture, backend, host label, measurement scope, and number of complete passing iterations in both runs. Keep the original run logs and the operator's record of host load with the report.
 
 ### Historical Windows compact callback baseline (v1)
 
