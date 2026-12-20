@@ -175,6 +175,7 @@ parse_lane_counts() {
     LANE_PASSED=0
     LANE_FAILED=0
     LANE_SKIPPED=0
+    LANE_PENDING=0
     [ -r "$_plc_log" ] || return 1
     case "$_plc_lane" in
         md|comment)
@@ -207,18 +208,40 @@ EOF
             [ "$LANE_PASSED" -gt 0 ] && [ "$LANE_FAILED" -eq 0 ] && [ "$_plc_errors" -eq 0 ]
             return $? ;;
     esac
-    _plc_res=$(grep -E 'Results:[[:space:]]*[0-9]+[[:space:]]+total' "$_plc_log" | tail -n 1 || true)
-    if [ -n "$_plc_res" ]; then
-        LANE_EXPECTED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*Results:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*total.*/\1/p')
-        LANE_PASSED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*passed.*/\1/p')
-        LANE_FAILED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*failed.*/\1/p')
-        LANE_SKIPPED=$(printf '%s\n' "$_plc_res" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)[[:space:]]*skipped.*/\1/p')
-        [ -n "$LANE_EXPECTED" ] || LANE_EXPECTED=0
-        [ -n "$LANE_PASSED" ] || LANE_PASSED=0
-        [ -n "$LANE_FAILED" ] || LANE_FAILED=0
-        [ -n "$LANE_SKIPPED" ] || LANE_SKIPPED=0
-        LANE_EXECUTED=$((LANE_PASSED + LANE_FAILED))
-    fi
+    # test_runner_main reports file coverage. print_summary in
+    # test_runner_output_core counts only passed + failed in Results: total.
+    # Keep the example counts even when file coverage or the verdict fails.
+    _plc_counts=$(awk -F '[,[:space:]]+' '
+        { sub(/\r$/, "") }
+        /^Files:/ {
+            files++
+            if ($0 ~ /^Files: +[1-9][0-9]* discovered, [1-9][0-9]* executed$/ &&
+                length($2) <= 15 && $2 == $4) complete=1
+        }
+        /^Results:/ {
+            results++
+            suffix=$0
+            if (!sub(/^Results: [0-9]+ total, [0-9]+ passed, [0-9]+ failed/, "", suffix)) next
+            total=$2; pass=$4; fail=$6
+            # Only skipped and pending are neutral. Crashes, timeouts,
+            # blocked or cached results and unknown suffixes cannot pass.
+            if (sub(/^, [1-9][0-9]* skipped/, "", suffix)) skip=$8
+            if (sub(/^, [1-9][0-9]* pending/, "", suffix)) pending=(skip ? $10 : $8)
+            if (suffix != "") adverse=1
+            # Bound arithmetic to exact decimal integers in awk.
+            if (length(total) <= 15 && length(pass) <= 15 && length(fail) <= 15 &&
+                length(skip) <= 15 && length(pending) <= 15 && total == pass+fail) valid=1
+        }
+        /^(ABORTED BEFORE EXECUTION|Coverage gate: FAIL|Some tests failed\.|INCONCLUSIVE:|BLOCKED:)/ { adverse=1 }
+        END {
+            if (results != 1 || !valid) exit 1
+            ok=(files == 1 && complete && !adverse && pass > 0 && fail == 0)
+            printf "%.0f %.0f %.0f %.0f %.0f %.0f %d\n", total+skip+pending, total, pass, fail, skip, pending, ok
+        }' "$_plc_log") || return 1
+    read -r LANE_EXPECTED LANE_EXECUTED LANE_PASSED LANE_FAILED LANE_SKIPPED LANE_PENDING _plc_ok <<EOF
+$_plc_counts
+EOF
+    [ "$_plc_ok" = 1 ]
 }
 
 write_blocked_receipts() {
@@ -255,6 +278,7 @@ whole_test_lanes_summary:
   passed: 0
   failed: 0
   skipped: 0
+  pending: 0
   status: blocked
   blocked_reason: "$_wbr_reason_e"
 
@@ -282,6 +306,7 @@ whole_test_lane:
   passed: 0
   failed: 0
   skipped: 0
+  pending: 0
   blocked_reason: "$_wbr_reason_e"
   compiler: "none"
   compiler_version: "none"
@@ -616,6 +641,7 @@ whole_test_lane:
   passed: ${LANE_PASSED:-0}
   failed: ${LANE_FAILED:-0}
   skipped: ${LANE_SKIPPED:-0}
+  pending: ${LANE_PENDING:-0}
   compiler: "$_wls_comp_e"
   compiler_version: "$_wls_ver_e"
   log_file: "$_wls_log_e"
@@ -683,6 +709,7 @@ run_lanes() {
     _rl_sum_passed=0
     _rl_sum_failed=0
     _rl_sum_skipped=0
+    _rl_sum_pending=0
 
     for _rl_cur in $_rl_list; do
         _rl_total=$((_rl_total + 1))
@@ -694,6 +721,7 @@ run_lanes() {
         LANE_PASSED=0
         LANE_FAILED=0
         LANE_SKIPPED=0
+        LANE_PENDING=0
 
         if [ "$_rl_dry" -eq 1 ]; then
             printf '[dry-run] lane=%s cmd=%s\n' "$_rl_cur" "$LANE_CMD_DISPLAY"
@@ -713,7 +741,7 @@ run_lanes() {
             [ "$_rl_dur" -ge 0 ] || _rl_dur=0
             cat "$_rl_log"
             if ! parse_lane_counts "$_rl_cur" "$_rl_log" && [ "$_rl_rc" -eq 0 ]; then
-                echo "ERROR — $_rl_cur did not report one consistent, passing doctest summary" >&2
+                echo "ERROR — $_rl_cur did not report one complete, nonempty, passing lane summary" >&2
                 _rl_rc=2
             fi
             _rl_sum_expected=$((_rl_sum_expected + LANE_EXPECTED))
@@ -721,6 +749,7 @@ run_lanes() {
             _rl_sum_passed=$((_rl_sum_passed + LANE_PASSED))
             _rl_sum_failed=$((_rl_sum_failed + LANE_FAILED))
             _rl_sum_skipped=$((_rl_sum_skipped + LANE_SKIPPED))
+            _rl_sum_pending=$((_rl_sum_pending + LANE_PENDING))
             if [ "$_rl_rc" -eq 0 ]; then
                 _rl_st="pass"
                 _rl_passed=$((_rl_passed + 1))
@@ -776,6 +805,7 @@ whole_test_lanes_summary:
   passed: $_rl_sum_passed
   failed: $_rl_sum_failed
   skipped: $_rl_sum_skipped
+  pending: $_rl_sum_pending
   status: $_rl_summary_status
 
 whole_test_lane_results |lane, mode, status, exit_code, duration_s, receipt|
@@ -937,6 +967,16 @@ case "$*" in
             duplicate) printf '%s\n' 'Sdoctest: 1 passed, 0 failed, 0 skipped' 'Sdoctest: 1 passed, 0 failed, 0 skipped' ;;
         esac ;;
     *--spl-doctest*) echo 'SPL Doctest: 7 passed, 0 failed, 2 skipped' ;;
+    *test/01_unit*)
+        echo 'Files:   2 discovered, 2 executed'
+        echo 'Results: 13 total, 13 passed, 0 failed' ;;
+    *test/02_integration*)
+        echo 'Files:   3 discovered, 3 executed'
+        if [ "${MOCK_ZERO_EXIT_FAILURE:-0}" = 1 ]; then
+            echo 'Results: 11 total, 10 passed, 1 failed, 1 skipped'
+        else
+            echo 'Results: 11 total, 11 passed, 0 failed, 2 skipped, 3 pending'
+        fi ;;
 esac
 exit 0
 EOF
@@ -983,6 +1023,42 @@ EOF
     st_expect_grep "live-md-executed" "$_st_dir/out_live_pass/md.sdn" "executed: 11"
     st_expect_grep "live-md-skipped" "$_st_dir/out_live_pass/md.sdn" "skipped: 1"
     st_expect_grep "live-comment-executed" "$_st_dir/out_live_pass/comment.sdn" "executed: 7"
+    st_expect_grep "live-unit-executed" "$_st_dir/out_live_pass/unit.sdn" "executed: 13"
+    st_expect_grep "live-sspec-expected" "$_st_dir/out_live_pass/sspec.sdn" "expected: 16"
+    st_expect_grep "live-sspec-executed" "$_st_dir/out_live_pass/sspec.sdn" "executed: 11"
+    st_expect_grep "live-sspec-skipped" "$_st_dir/out_live_pass/sspec.sdn" "skipped: 2"
+    st_expect_grep "live-sspec-pending" "$_st_dir/out_live_pass/sspec.sdn" "pending: 3"
+    st_expect_grep "live-summary-executed" "$_st_dir/out_live_pass/whole-test-lanes.sdn" "executed: 42"
+    st_expect_grep "live-summary-pending" "$_st_dir/out_live_pass/whole-test-lanes.sdn" "pending: 3"
+
+    # Exercise the shared directory parser without repeatedly qualifying a CLI.
+    st_reject_report() {
+        _sr_label=$1
+        shift
+        printf '%s\n' "$@" > "$_st_dir/report.log"
+        st_expect_rc "reject-unit-$_sr_label" 1 parse_lane_counts unit "$_st_dir/report.log"
+    }
+    _st_files='Files:   2 discovered, 2 executed'
+    _st_results='Results: 5 total, 5 passed, 0 failed'
+    st_reject_report missing 'no report'
+    st_reject_report missing-results "$_st_files"
+    st_reject_report missing-files "$_st_results"
+    st_reject_report duplicate-results "$_st_files" "$_st_results" "$_st_results"
+    st_reject_report duplicate-files "$_st_files" "$_st_files" "$_st_results"
+    st_reject_report partial 'Files:   2 discovered, 1 executed' "$_st_results"
+    st_reject_report empty 'Files:   0 discovered, 0 executed' "$_st_results"
+    st_reject_report skipped "$_st_files" 'Results: 0 total, 0 passed, 0 failed, 2 skipped, 1 pending'
+    st_reject_report inconsistent "$_st_files" 'Results: 7 total, 5 passed, 0 failed, 2 skipped'
+    st_reject_report malformed "$_st_files" "$_st_results, invalid"
+    st_reject_report nested "$_st_files" "child: $_st_results"
+    st_reject_report coverage "$_st_files" 'Coverage gate: FAIL -- 1 file(s) missing # @cover; not executed' "$_st_results"
+    for _st_suffix in crashed 'terminated (unverified)' 'timed out (unverified)' 'not run' blocked cached; do
+        st_reject_report "$_st_suffix" "$_st_files" "$_st_results, 1 $_st_suffix"
+    done
+
+    st_expect_rc "reject-zero-exit-failure" 1 env MOCK_ZERO_EXIT_FAILURE=1 sh "$_st_self" --lane sspec --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_zero"
+    st_expect_grep "zero-exit-status" "$_st_dir/out_zero/sspec.sdn" "status: fail"
+    st_expect_grep "zero-exit-failed" "$_st_dir/out_zero/whole-test-lanes.sdn" "failed: 1"
 
     st_expect_rc "live-md-compact-summary" 0 env MOCK_MD_SUMMARY=compact sh "$_st_self" --lane md --compiler "$_st_dir/p4_pkg/bin/simple" --root "$_st_dir/repo_no_00" --results-dir "$_st_dir/out_compact"
     for _st_summary in missing empty all-skipped error accepted inconsistent duplicate; do
@@ -1005,7 +1081,8 @@ EOF
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then echo "simple 1.0.0"; exit 0; fi
 if [ "${1:-}" = "test" ] && [ "${2:-}" = "--help" ]; then echo "usage: simple test"; exit 0; fi
-echo "Results: 12 total, 10 passed, 1 failed, 1 skipped"
+echo "Files:   3 discovered, 3 executed"
+echo "Results: 11 total, 10 passed, 1 failed, 1 skipped"
 exit 1
 EOF
     chmod +x "$_st_dir/p4_pkg/bin/simple_counted"
@@ -1032,7 +1109,7 @@ EOF
         echo "FAIL — run-whole-test-lanes selftest failed ($_st_fails/$_st_checks checks failed)"
         exit 1
     fi
-    echo "PASS — run-whole-test-lanes selftest verified ($_st_checks checks)"
+    echo "PASS — run-whole-test-lanes selftest verified ($_st_checks checks including unit and sspec receipt validation)"
     exit 0
 }
 
