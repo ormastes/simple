@@ -80,10 +80,52 @@ fn _sanitize_trash_name(path: text) -> text:
     clean = clean.replace(":", "_")
     clean
 
+fn _all_ascii_digits_v1(value: text) -> bool:
+    if value == "":
+        return false
+    for idx in 0..value.byte_len():
+        val code = value.byte_at(idx)
+        if code < 48 or code > 57:
+            return false
+    true
+
+fn format_trash_entry_stamp(pid: i64, micros: i64, seq: i64) -> text:
+    "{pid}-{micros}-{seq}"
+
+# Parse `{pid}-{micros}-{seq}` from `{sanitized_name}-{pid}-{micros}-{seq}`.
+# Returns None for any malformed or non-positive stamp so sweeps hold the entry
+# until quarantine_days instead of trusting filesystem mtime.
+fn parse_trash_entry_micros(entry_name: text) -> i64?:
+    if entry_name == "" or entry_name.contains("/") or entry_name.contains("\\"):
+        return None
+    val parts = entry_name.split("-")
+    val n = parts.len()
+    if n < 4:
+        return None
+    val pid_text = parts[n - 3]
+    val micros_text = parts[n - 2]
+    val seq_text = parts[n - 1]
+    if (not _all_ascii_digits_v1(pid_text) or
+            not _all_ascii_digits_v1(micros_text) or
+            not _all_ascii_digits_v1(seq_text)):
+        return None
+    val suffix_len = pid_text.byte_len() + micros_text.byte_len() + seq_text.byte_len() + 3
+    if entry_name.byte_len() <= suffix_len:
+        return None
+    val prefix = entry_name.slice(0, entry_name.byte_len() - suffix_len)
+    if prefix.replace("-", "") == "":
+        return None
+    val pid = pid_text.to_int() ?? -1
+    val micros = micros_text.to_int() ?? -1
+    val seq = seq_text.to_int() ?? -1
+    if pid <= 0 or micros <= 0 or seq <= 0:
+        return None
+    Some(micros)
+
 fn move_to_trash(root: text, path: text) -> bool:
     mark_dir_create_all_raw(trash_dir(root))
     _mark_trash_seq = _mark_trash_seq + 1
-    val stamp = "{mark_process_id_raw()}-{mark_time_now_unix_micros_raw()}-{_mark_trash_seq}"
+    val stamp = format_trash_entry_stamp(mark_process_id_raw(), mark_time_now_unix_micros_raw(), _mark_trash_seq)
     val name = _sanitize_trash_name(path)
     mark_file_move_raw(path, "{trash_dir(root)}/{name}-{stamp}")
 
@@ -92,7 +134,7 @@ fn _mark_norm_path(path: text) -> text:
 
 # Collect every action-manifest file path under root/actions.
 fn list_action_paths(root: text) -> [text]:
-    val dir = "{root}/actions"
+    val dir = "{_mark_norm_path(root)}/actions"
     if not mark_file_exists_raw(dir):
         return []
     var out: [text] = []
@@ -103,7 +145,7 @@ fn list_action_paths(root: text) -> [text]:
 
 # Collect every blob file path under root/cas.
 fn list_blob_paths(root: text) -> [text]:
-    val dir = "{root}/cas"
+    val dir = "{_mark_norm_path(root)}/cas"
     if not mark_file_exists_raw(dir):
         return []
     var out: [text] = []
@@ -190,7 +232,7 @@ fn gc_mark_and_sweep(root: text) -> MarkSweepResult:
 
     var trashed_blobs: i64 = 0
     for blob_path in list_blob_paths(root):
-        if not marked_artifact_paths.contains_key(_mark_norm_path(blob_path)):
+        if not marked_artifact_paths.contains_key(blob_path):
             if move_to_trash(root, blob_path):
                 trashed_blobs = trashed_blobs + 1
 
