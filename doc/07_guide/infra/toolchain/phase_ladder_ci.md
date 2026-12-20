@@ -55,6 +55,32 @@ Cross-build boundaries on hosted CI:
 A lane that fails one rung is retried by the next rung from the same input.
 Other lanes keep climbing.
 
+### Retain a private producer handoff
+
+Start a new Phase Ladder dispatch with `lanes=linux-x86_64`, `fresh=true`,
+`publish=false`, and `retain_handoff=true`. Use enough rungs to reach Phase
+3 or 4. Fresh dispatches keep compiler handoffs within this run. The private
+job requires attempt 1 because rung artifacts are keyed by run and rung.
+
+A successful job retains
+`phase-ladder-handoff-linux-x86_64-<run-id>-<run-number>-attempt-1` for 14 days.
+It contains the source-bound `phase-ladder-handoff.sdn`, the packaged compiler
+with the full CLI and both sibling runners, and the package checksum. A
+successful rung and all three `essentials/STATUS` entries are required.
+The job can retain a successful Phase 3 handoff when a later attempt fails
+before emitting a higher phase. The workflow revision supplies the packaging
+and validation code. The recorded producer revision supplies the source,
+licenses, fonts and other package data. Access follows repository Actions
+permissions. The job creates only an Actions artifact.
+
+Dispatch Whole Test Lanes on the candidate ref to use this handoff. Pass the
+Phase Ladder run ID as `actions_producer_run`, set `actions_producer_attempt`
+to `1`, and supply the exact `actions_producer_workflow_sha` and
+`actions_producer_source_sha`. The workflow SHA must be on a protected
+branch. The source SHA comes from the handoff manifest and may differ from
+the candidate. Whole Test Lanes verifies the artifact and rebuilds Phase 4
+against the candidate when the retained package does not already match it.
+
 For repair runs, dispatch a single rung, retain its evidence, and retry a failed
 boundary only after a reviewed implementation or evidence change. Retain
 matching passing receipts instead of replaying them.

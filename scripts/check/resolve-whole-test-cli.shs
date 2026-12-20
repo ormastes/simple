@@ -1,6 +1,6 @@
 #!/bin/sh
-# Admit a numbered RC using the publisher's phase-ladder-release.sdn. A version
-# string, an unbound PHASE file or a runner-local executable is never authority.
+# Admit a numbered RC, or a protected Actions handoff selected by manual
+# dispatch. A version string, unbound PHASE file or local binary is not authority.
 set -eu
 . "$(dirname "$0")/../lib/host.shs"
 bundle_dir=${1:?expected output directory}
@@ -13,7 +13,10 @@ work=$(mktemp -d "$RUNNER_TEMP/whole-test-compiler.XXXXXXXX")
 # Read only the publisher's v1 scalar format. Keep metadata and the selected
 # platform separate and reject duplicate rows or fields instead of taking last.
 qualified_row() {
-    awk -v tag="$1" -v package="$2" -v floor="$floor" '
+    awk -v tag="$1" -v package="$2" -v floor="$floor" -v channel="${4:-rc}" \
+        -v repository="$GITHUB_REPOSITORY" -v run="${ACTIONS_PRODUCER_RUN:-}" \
+        -v attempt="${ACTIONS_PRODUCER_ATTEMPT:-}" -v workflow="${ACTIONS_PRODUCER_WORKFLOW_SHA:-}" \
+        -v source="${ACTIONS_PRODUCER_SOURCE_SHA:-}" -v run_number="${5:-}" '
         /^platforms:$/ { if (++sections != 1) bad=1; next }
         !sections {
             if (NF != 2 || $1 in header) bad=1
@@ -33,9 +36,19 @@ qualified_row() {
             sha=header["source_revision:"]
             hash=row["sha256:"]
             phase=row["highest_phase:"]
-            if (bad || rows != 1 || header["schema:"] != "simple-phase-ladder-prerelease-manifest-v1" ||
-                header["tag:"] != tag || header["version:"] != substr(tag,4) ||
-                header["channel:"] != "rc" || header["release_status:"] != "ready" ||
+            if (channel == "actions") {
+                admitted_header = header["schema:"] == "simple-phase-ladder-actions-handoff-v1" &&
+                    header["channel:"] == "actions" && header["handoff_status:"] == "ready" &&
+                    header["repository:"] == repository && "n" header["run_id:"] == "n" run &&
+                    "n" header["run_number:"] == "n" run_number && "n" header["run_attempt:"] == "n" attempt &&
+                    header["workflow_revision:"] == workflow && header["version:"] == tag &&
+                    header["target:"] == "x86_64-unknown-linux-gnu" && sha == source
+            } else {
+                admitted_header = header["schema:"] == "simple-phase-ladder-prerelease-manifest-v1" &&
+                    header["tag:"] == tag && header["version:"] == substr(tag,4) &&
+                    header["channel:"] == "rc" && header["release_status:"] == "ready"
+            }
+            if (bad || rows != 1 || !admitted_header ||
                 length(sha) != 40 || sha ~ /[^0-9a-f]/ || row["source_revision:"] != sha ||
                 row["selection:"] != "selected" || row["status:"] != "qualified" ||
                 phase !~ /^[34]$/ || phase < floor || row["handoff_rung:"] !~ /^[1-4]$/ ||
@@ -44,6 +57,158 @@ qualified_row() {
         }' "$3"
 }
 
+verify_and_install_release_package() (
+    dir=$1
+    package=$2
+    package_digest=$3
+    cd "$dir"
+    awk -v hash="$package_digest" -v file="$package" '
+        $0 != hash "  " file && $0 != hash " *" file { exit 1 }
+        END { if (NR != 1) exit 1 }' "$package.sha256" || { echo "Publisher checksum mismatch" >&2; exit 2; }
+    actual_digest=$(host_sha256_file "$package")
+    [ "$actual_digest" = "$package_digest" ] || { echo "$package: FAILED" >&2; exit 2; }
+    tar -xzf "$package" "${package%.spk}"
+)
+
+# Private post-admission path. The caller must have verified the producer's
+# source, phase and package bytes before supplying the installed package root.
+# Evidence paths belong to that same admission; they are copied into the bundle.
+resolve_admitted_runtime() (
+    root=$1
+    producer_phase=$2
+    producer_commit=$3
+    producer_source=$4
+    package=$5
+    package_digest=$6
+    shift 6
+
+    producer="$root/bin/simple-runtime"
+    printf '%s\n' "$producer_phase" | cmp -s - "$root/PHASE" || { echo "Package phase mismatch" >&2; exit 2; }
+    [ -f "$producer" ] && [ ! -L "$producer" ] && [ -s "$producer" ] || exit 2
+    chmod +x "$producer"
+    producer_digest=$(host_sha256_file "$producer")
+    compiler_commit=$producer_commit
+    cli=$producer
+    tools="$root/bin"
+    built=0
+    if [ "$producer_phase" != 4 ] || [ "$producer_commit" != "$candidate" ]; then
+        compiler_commit=$candidate
+        SIMPLE_ASSET_ROOT="$root" sh scripts/bootstrap/build-phase3-phase4.shs \
+            --phase=p4 --p3b-bin="$producer" --build-root="$work/build" --non-interactive
+        root="$work/build/p4-from-p3b"
+        cli="$root/bin/simple"
+        tools="$root/essentials"
+        built=1
+    fi
+
+    # Archive the runtime together with its libraries to preserve executable modes
+    # through upload-artifact. Every consumer checks the archive before unpacking.
+    runtime="$work/runtime"
+    mkdir -p "$runtime/bin" "$bundle_dir"
+    cp "$cli" "$runtime/bin/simple"
+    for tool in simple_test_runner simple_build_runner; do
+        if [ ! -s "$tools/$tool" ] || [ -L "$tools/$tool" ]; then
+            echo "Missing qualified sibling $tool" >&2
+            exit 2
+        fi
+        cp "$tools/$tool" "$runtime/bin/$tool"
+        chmod +x "$runtime/bin/$tool"
+    done
+    for path in bin/lib lib; do
+        if [ -d "$root/$path" ]; then cp -R "$root/$path" "$runtime/$path"; fi
+    done
+    if [ "$built" = 0 ]; then
+        cp "$root/PHASE" "$runtime/PHASE"
+    else
+        # The P4 build completed its own Hello gate in a fresh build root.
+        printf '4\n' > "$runtime/PHASE"
+    fi
+    export SIMPLE_ASSET_ROOT="$runtime" SIMPLE_TOOL_DIR="$runtime/bin"
+    "$runtime/bin/simple" --version
+    "$runtime/bin/simple" test --help >/dev/null
+    cli_digest=$(host_sha256_file "$runtime/bin/simple")
+    tar -czf "$bundle_dir/runtime.tar.gz" -C "$runtime" .
+    runtime_digest=$(host_sha256_file "$bundle_dir/runtime.tar.gz")
+    cp "$@" "$bundle_dir/"
+    cat > "$bundle_dir/resolution-receipt.sdn" <<EOF
+whole_test_cli_resolution:
+  schema: simple-whole-test-cli-resolution-v1
+  source_commit: "$GITHUB_SHA"
+  compiler_source_commit: "$compiler_commit"
+  producer_source_commit: "$producer_commit"
+  host_triple: "x86_64-unknown-linux-gnu"
+  compiler_phase_floor: $floor
+  producer_phase: $producer_phase
+  producer_digest: "$producer_digest"
+  producer_source: "$producer_source"
+  package: "$package"
+  package_digest: "$package_digest"
+  runtime_digest: "$runtime_digest"
+  cli_digest: "$cli_digest"
+  status: resolved
+EOF
+    cat >> "$GITHUB_OUTPUT" <<EOF
+cli_digest=$cli_digest
+runtime_digest=$runtime_digest
+compiler_source_commit=$compiler_commit
+producer_source_commit=$producer_commit
+producer_phase=$producer_phase
+producer_digest=$producer_digest
+producer_source=$producer_source
+artifact_name=whole-test-phase4-cli-${GITHUB_RUN_ID}
+EOF
+)
+
+resolve_actions_handoff() (
+    [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] || {
+        echo 'Actions producer selection requires workflow_dispatch' >&2
+        exit 2
+    }
+    for value in "${ACTIONS_PRODUCER_RUN:-}" "${ACTIONS_PRODUCER_ATTEMPT:-}"; do
+        case "$value" in ''|0*|*[!0-9]*) echo 'Actions producer requires a run and attempt' >&2; exit 2 ;; esac
+    done
+    for sha in "${ACTIONS_PRODUCER_WORKFLOW_SHA:-}" "${ACTIONS_PRODUCER_SOURCE_SHA:-}"; do
+        case "$sha" in *[!0-9a-f]*) echo 'Actions producer requires exact workflow and source SHAs' >&2; exit 2 ;; esac
+        [ "${#sha}" -eq 40 ] || { echo 'Actions producer requires exact workflow and source SHAs' >&2; exit 2; }
+    done
+
+    run=$ACTIONS_PRODUCER_RUN
+    attempt=$ACTIONS_PRODUCER_ATTEMPT
+    [ "$attempt" = 1 ] || { echo 'Actions producer requires the first ladder attempt' >&2; exit 2; }
+    dir="$work/actions"
+    version="0.0.0-actions.$run.$attempt"
+    package="simple-bootstrap-$version-linux-x86_64.spk"
+    manifest="$dir/phase-ladder-handoff.sdn"
+    transport="$work/actions-transport.txt"
+    python3 "$(dirname "$0")/fetch-whole-test-actions-handoff.py" --repository "$GITHUB_REPOSITORY" \
+        --run "$run" --attempt "$attempt" --workflow-sha "$ACTIONS_PRODUCER_WORKFLOW_SHA" \
+        --output "$dir" > "$transport"
+    unset GH_TOKEN GITHUB_TOKEN
+
+    authority=$(awk -F= '
+        NR == 1 && NF == 2 && $1 == "run_number" && $2 ~ /^[1-9][0-9]*$/ { run=$2; next }
+        NR == 2 && NF == 2 && $1 == "artifact_sha256" && length($2) == 64 && $2 !~ /[^0-9a-f]/ { digest=$2; next }
+        { bad=1 }
+        END { if (bad || NR != 2 || run == "" || digest == "") exit 1; print run, digest }
+    ' "$transport") || { echo 'Invalid Actions handoff transport identity' >&2; exit 2; }
+    set -- $authority
+    run_number=$1
+    artifact_digest=$2
+    row=$(qualified_row "$version" "$package" "$manifest" actions "$run_number") || {
+        echo 'Actions handoff manifest does not qualify the selected producer' >&2
+        exit 2
+    }
+    set -- $row
+    verify_and_install_release_package "$dir" "$package" "$3"
+    resolve_admitted_runtime "$dir/${package%.spk}" "$1" "$2" \
+        "actions:$GITHUB_REPOSITORY:$run:$attempt:$artifact_digest" "$package" "$3" \
+        "$manifest" "$dir/$package.sha256" "$transport"
+)
+
+if [ -n "${ACTIONS_PRODUCER_RUN:-}${ACTIONS_PRODUCER_ATTEMPT:-}${ACTIONS_PRODUCER_WORKFLOW_SHA:-}${ACTIONS_PRODUCER_SOURCE_SHA:-}" ]; then
+    resolve_actions_handoff
+    exit
+fi
 # Look for a P4 built from this checkout. Otherwise use the first qualified
 # producer at the requested floor to build P4 from the checkout.
 tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
@@ -76,88 +241,6 @@ tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')
 [ "$tag_commit" = "$producer_commit" ] || { echo "Source mismatch for $tag" >&2; exit 2; }
 gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dir" -p "$pkg.spk" -p "$pkg.spk.sha256"
 unset GH_TOKEN
-(
-    cd "$dir"
-    awk -v hash="$package_digest" -v file="$pkg.spk" '
-        $0 != hash "  " file && $0 != hash " *" file { exit 1 }
-        END { if (NR != 1) exit 1 }' "$pkg.spk.sha256" || { echo "Publisher checksum mismatch" >&2; exit 2; }
-    actual_digest=$(host_sha256_file "$pkg.spk")
-    [ "$actual_digest" = "$package_digest" ] || { echo "$pkg.spk: FAILED" >&2; exit 2; }
-    tar -xzf "$pkg.spk" "$pkg"
-)
-root="$dir/$pkg"
-producer="$root/bin/simple-runtime"
-printf '%s\n' "$producer_phase" | cmp -s - "$root/PHASE" || { echo "Package phase mismatch" >&2; exit 2; }
-[ -f "$producer" ] && [ ! -L "$producer" ] && [ -s "$producer" ] || exit 2
-chmod +x "$producer"
-producer_digest=$(host_sha256_file "$producer")
-compiler_commit=$producer_commit
-cli=$producer
-tools="$root/bin"
-built=0
-if [ "$producer_phase" != 4 ] || [ "$producer_commit" != "$candidate" ]; then
-    compiler_commit=$candidate
-    SIMPLE_ASSET_ROOT="$root" sh scripts/bootstrap/build-phase3-phase4.shs \
-        --phase=p4 --p3b-bin="$producer" --build-root="$work/build" --non-interactive
-    root="$work/build/p4-from-p3b"
-    cli="$root/bin/simple"
-    tools="$root/essentials"
-    built=1
-fi
-
-# Archive the runtime together with its libraries to preserve executable modes
-# through upload-artifact. Every consumer checks the archive before unpacking.
-runtime="$work/runtime"
-mkdir -p "$runtime/bin" "$bundle_dir"
-cp "$cli" "$runtime/bin/simple"
-for tool in simple_test_runner simple_build_runner; do
-    if [ ! -s "$tools/$tool" ] || [ -L "$tools/$tool" ]; then
-        echo "Missing qualified sibling $tool" >&2
-        exit 2
-    fi
-    cp "$tools/$tool" "$runtime/bin/$tool"
-    chmod +x "$runtime/bin/$tool"
-done
-for path in bin/lib lib; do
-    if [ -d "$root/$path" ]; then cp -R "$root/$path" "$runtime/$path"; fi
-done
-if [ "$built" = 0 ]; then
-    cp "$root/PHASE" "$runtime/PHASE"
-else
-    # The P4 build completed its own Hello gate in a fresh build root.
-    printf '4\n' > "$runtime/PHASE"
-fi
-export SIMPLE_ASSET_ROOT="$runtime" SIMPLE_TOOL_DIR="$runtime/bin"
-"$runtime/bin/simple" --version
-"$runtime/bin/simple" test --help >/dev/null
-cli_digest=$(host_sha256_file "$runtime/bin/simple")
-tar -czf "$bundle_dir/runtime.tar.gz" -C "$runtime" .
-runtime_digest=$(host_sha256_file "$bundle_dir/runtime.tar.gz")
-cp "$dir/phase-ladder-release.sdn" "$dir/$pkg.spk.sha256" "$bundle_dir/"
-cat > "$bundle_dir/resolution-receipt.sdn" <<EOF
-whole_test_cli_resolution:
-  schema: simple-whole-test-cli-resolution-v1
-  source_commit: "$GITHUB_SHA"
-  compiler_source_commit: "$compiler_commit"
-  producer_source_commit: "$producer_commit"
-  host_triple: "x86_64-unknown-linux-gnu"
-  compiler_phase_floor: $floor
-  producer_phase: $producer_phase
-  producer_digest: "$producer_digest"
-  producer_source: "release:$tag"
-  package: "$pkg.spk"
-  package_digest: "$package_digest"
-  runtime_digest: "$runtime_digest"
-  cli_digest: "$cli_digest"
-  status: resolved
-EOF
-cat >> "$GITHUB_OUTPUT" <<EOF
-cli_digest=$cli_digest
-runtime_digest=$runtime_digest
-compiler_source_commit=$compiler_commit
-producer_source_commit=$producer_commit
-producer_phase=$producer_phase
-producer_digest=$producer_digest
-producer_source=release:$tag
-artifact_name=whole-test-phase4-cli-${GITHUB_RUN_ID}
-EOF
+verify_and_install_release_package "$dir" "$pkg.spk" "$package_digest"
+resolve_admitted_runtime "$dir/$pkg" "$producer_phase" "$producer_commit" "release:$tag" \
+    "$pkg.spk" "$package_digest" "$dir/phase-ladder-release.sdn" "$dir/$pkg.spk.sha256"

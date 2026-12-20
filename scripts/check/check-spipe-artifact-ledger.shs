@@ -3,11 +3,25 @@
 set -eu
 spipe=${1:?pass the native spipe executable}
 d=$(mktemp -d)
-trap 'rm -rf "$d"' EXIT
+clients_may_be_live=false
+cleanup() {
+    if "$clients_may_be_live"; then
+        printf 'Preserving SPipe gate workspace while clients may still use it: %s\n' "$d" >&2
+        return
+    fi
+    rm -rf "$d"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 ledger=$d/events.sdn
 ensure() {
+    request_key=$1
+    mode=$2
+    shift 2
     "$spipe" artifact ensure --ledger "$ledger" --ns DEMO --feature desktop \
-        --owner ui --purpose "WM, input" --request-key "$1" --mode "$2"
+        --owner ui --purpose "WM, input" --request-key "$request_key" --mode "$mode" "$@"
 }
 settle() {
     "$spipe" artifact settle --ledger "$ledger" --ns DEMO --id "$1"
@@ -53,4 +67,90 @@ cp "$d/complete" "$ledger"
 printf 'incomplete' >>"$ledger"
 cp "$ledger" "$d/snapshot"
 reject ensure third online
-echo 'PASS SPipe cross-process settlement, retry, contention and malformed ledger'
+ledger=$d/concurrent.sdn
+reject_missing_purpose() {
+    if "$spipe" artifact ensure --ledger "$ledger" --ns DEMO --feature desktop \
+        --owner ui --request-key concurrent --purpose "$@" >"$d/missing-purpose" 2>&1; then
+        echo 'unexpected allocation with an expected-path flag in place of the purpose' >&2
+        return 1
+    fi
+    grep -Fx 'artifact: --expected-path cannot be a value for --purpose' "$d/missing-purpose"
+    test ! -e "$ledger"
+    test ! -e "$ledger.lock"
+}
+reject_missing_purpose --expected-path doc/wrong.md
+reject_missing_purpose --expected-path=doc/wrong.md
+if ensure concurrent online --expected-path doc/wrong.md >"$d/mismatch" 2>&1; then
+    echo 'unexpected allocation with a mismatched path on a fresh ledger' >&2
+    exit 1
+fi
+grep -Fx 'artifact: expected path mismatch' "$d/mismatch"
+test ! -e "$ledger"
+test ! -e "$ledger.lock"
+
+retry_busy() {
+    output=$1
+    attempt=1
+    while ! ensure concurrent online >"$output" 2>&1; do
+        if ! grep -Fxq 'artifact: ledger busy or lock unavailable' "$output" || [ "$attempt" -ge 5 ]; then
+            cat "$output" >&2
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+}
+
+# Preserve the workspace if interrupted between launching and reaping clients.
+clients_may_be_live=true
+retry_busy "$d/client-one" &
+one_pid=$!
+retry_busy "$d/client-two" &
+two_pid=$!
+one_status=0
+two_status=0
+wait "$one_pid" || one_status=$?
+wait "$two_pid" || two_status=$?
+clients_may_be_live=false
+test "$one_status" -eq 0
+test "$two_status" -eq 0
+test "$(awk '$0 == "  status: \"reserved\"" {count++} END { print count+0 }' "$d/client-one" "$d/client-two")" -eq 1
+test "$(awk '$0 == "  status: \"existing\"" {count++} END { print count+0 }' "$d/client-one" "$d/client-two")" -eq 1
+identity() {
+    grep -E '^  (stable_id|human_id|canonical_path): ' "$1"
+}
+expected_path=doc/02_requirements/feature/desktop.md
+printf '%s\n' '  stable_id: "ART-DEMO-0001"' '  human_id: "REQ-DEMO-0042"' \
+    "  canonical_path: \"$expected_path\"" >"$d/identity"
+identity "$d/client-one" >"$d/one-identity"
+identity "$d/client-two" >"$d/two-identity"
+cmp "$d/identity" "$d/one-identity"
+cmp "$d/identity" "$d/two-identity"
+test "$(grep -c '^    "ensure", ' "$ledger")" -eq 1
+cp "$ledger" "$d/snapshot"
+ensure concurrent online --expected-path "$expected_path" >"$d/restart"
+grep -Fx '  status: "existing"' "$d/restart"
+identity "$d/restart" >"$d/restart-identity"
+cmp "$d/identity" "$d/restart-identity"
+cmp "$ledger" "$d/snapshot"
+reject ensure concurrent online --expected-path doc/wrong.md
+grep -Fx 'artifact: expected path mismatch' "$d/error"
+if grep -Fq 'spipe_artifact_ensure:' "$d/error"; then exit 1; fi
+
+# Simulate a writer dying after taking the lock, before publishing a new event.
+# This is a shell lock holder, not a forced interruption of the SPipe CLI.
+holder_status=0
+sh -c 'set -C; printf "%s\n" "abandoned holder" > "$1" || exit 2; kill -KILL "$$"' sh "$ledger.lock" >"$d/holder" 2>&1 || holder_status=$?
+test "$holder_status" -gt 128
+grep -Fx 'abandoned holder' "$ledger.lock"
+if ensure concurrent online >"$d/abandoned" 2>&1; then exit 1; fi
+grep -Fx 'artifact: ledger busy or lock unavailable' "$d/abandoned"
+cmp "$ledger" "$d/snapshot"
+# The supervised holder has terminated and been reaped. No live lock is removed.
+rm "$ledger.lock"
+ensure concurrent online --expected-path "$expected_path" >"$d/recovered"
+grep -Fx '  status: "existing"' "$d/recovered"
+identity "$d/recovered" >"$d/recovered-identity"
+cmp "$d/identity" "$d/recovered-identity"
+cmp "$ledger" "$d/snapshot"
+echo 'PASS SPipe cross-process settlement, same-key concurrence, path precondition and restart'
