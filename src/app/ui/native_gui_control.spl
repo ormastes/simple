@@ -93,42 +93,44 @@ struct NativeWindowRequestHead:
     path: text
     body_bytes: i64
 
-fn _window_http_head(lines: [text]) -> NativeWindowRequestHead?:
+fn _window_http_head(lines: [text]) -> Option<NativeWindowRequestHead>:
     if lines.len() == 0:
-        return nil
+        return None
     val request = lines[0].trim().split(" ")
     if request.len() != 3 or request[0] == "" or request[1] == "":
-        return nil
+        return None
     var length: i64 = -1
     for header in lines[1:lines.len()]:
         val lower = header.to_lower()
         if lower.starts_with("transfer-encoding:"):
-            return nil
+            return None
         if lower.starts_with("content-length:"):
             val digits = header.slice(15, header.byte_len()).trim().bytes()
             if length >= 0 or digits.len() == 0 or digits.len() > 5:
-                return nil
+                return None
             length = 0
             for digit in digits:
                 if digit < 48 or digit > 57:
-                    return nil
+                    return None
                 length = length * 10 + digit.to_i64() - 48
             if length > NATIVE_HTTP_WINDOW_BODY_BYTES:
-                return nil
-    NativeWindowRequestHead(method: request[0], path: request[1], body_bytes: if length < 0: 0 else: length)
+                return None
+    Some(NativeWindowRequestHead(method: request[0], path: request[1], body_bytes: if length < 0: 0 else: length))
 
 # One connection owned by the window loop. The reader keeps split headers and
 # UTF-8 payloads as bytes and dispatches never depend on a partial request.
+# reason: owns an accepted scalar socket descriptor and tracks offsets in wire bytes
+@allow(primitive_api)
 pub class NativeWindowRequestReader:
     fd: i64
     deadline_ms: i64
     bytes: [u8]
     scan_from: i64
     body_start: i64
-    head: NativeWindowRequestHead?
+    head: Option<NativeWindowRequestHead>
 
     static fn empty() -> NativeWindowRequestReader:
-        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: nil)
+        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: None)
 
     me start(fd: i64):
         self.close()
@@ -147,7 +149,7 @@ pub class NativeWindowRequestReader:
         self.bytes = []
         self.scan_from = 0
         self.body_start = 0
-        self.head = nil
+        self.head = None
         _ = tcp_fd_close(fd)
 
     me poll() -> NativeWindowRequest:
@@ -166,7 +168,7 @@ pub class NativeWindowRequestReader:
     me feed(chunk: [u8]) -> NativeWindowRequest:
         for byte in chunk:
             self.bytes.push(byte)
-        if self.head == nil:
+        if self.head.is_none():
             var index = self.scan_from
             while index + 1 < self.bytes.len():
                 var end = 0
@@ -181,17 +183,17 @@ pub class NativeWindowRequestReader:
                         case Ok(text_value): text_value
                         case Err(_): return NativeWindowRequest.Refused
                     self.head = _window_http_head(header.split("\n"))
-                    if self.head == nil:
+                    if self.head.is_none():
                         return NativeWindowRequest.Refused
                     self.body_start = end
                     break
                 index = index + 1
-            if self.head == nil:
+            if self.head.is_none():
                 if self.bytes.len() >= NATIVE_HTTP_WINDOW_HEADER_BYTES:
                     return NativeWindowRequest.Refused
                 self.scan_from = if self.bytes.len() > 3: self.bytes.len() - 3 else: 0
                 return NativeWindowRequest.Pending
-        val head = self.head.?
+        val head = self.head.unwrap()
         val end = self.body_start + head.body_bytes
         if self.bytes.len() < end:
             return NativeWindowRequest.Pending
