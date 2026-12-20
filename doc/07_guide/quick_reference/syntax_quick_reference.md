@@ -6,6 +6,8 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 
 **See also:** [Grammar keyword reference](../../06_spec/app/compiler/modules/grammar/keyword_reference.md) — keyword/status tables generated from the grammar registry.
 
+Run this page's executable examples with `simple test --sdoctest doc/07_guide/quick_reference/syntax_quick_reference.md --mode=interpreter --no-db`. `sdoctest` blocks compare the displayed results. `text` blocks illustrate syntax, including excerpts that need surrounding code or a particular compiler route.
+
 ---
 
 ## Table of Contents
@@ -39,7 +41,7 @@ A concise reference for the canonical public Simple syntax. Legacy or parser-com
 Simple supports compact expression forms that are intended to replace boilerplate,
 not clarity. Prefer them for small, local, single-expression transformations:
 
-```simple:skip
+```text
 fn double(x: i64) -> i64: x * 2
 items.map(_ * 2)
 items.zip(other).map(_1 + _2)
@@ -54,33 +56,40 @@ Runtime notes:
 - `|>` pipe-forward and `>>` composition work in interpreter mode, including placeholder-lambda forms (`5 |> (_1 * 3)`). Native (compiled) support must still be proven with `SIMPLE_NO_STUB_FALLBACK=1`.
 - `:=` is documented as a walrus-style `val` shorthand in older guidance, but current executable coverage does not prove the actual token. Use `val name = expr` until parser/runtime tests pass.
 - Keep `\_:` for constant callbacks that must still be functions, such as `headers.map(\_: "---")`; replacing them with the constant expression would change the value passed to the higher-order call.
-- Language contract: placeholder lambdas are ordinary callable values after parsing. An admitted interpreter or native candidate must give `_1 + 1` the same result as `\x: x + 1` or a named function when passed through a user function parameter and invoked there.
+- Compare [placeholder callbacks](../language/syntax.md#placeholder-syntax) with explicit lambdas and named functions through both annotated and unannotated parameters.
 - Use explicit lambdas or helper functions once the expression has side effects, nested decisions, or non-obvious runtime behavior.
 
 ---
 
 ## Variables
 
-```simple
-# Immutable (preferred)
-val name = "Alice"
-val count = 42
-
-# Mutable
-var total = 0
-var items = []
-
-# Type annotations (optional on locals; see "Type Annotations, Inference and `any`" below)
-val name: text = "Alice"
-var count: i64 = 0
+```sdoctest
+>>> val name = "Alice"
+>>> var total: i64 = 0
+>>> total = total + 42
+>>> print name
+Alice
+>>> print total
+42
 ```
 
 ### Type Annotations, Inference and `any`
 
-Owner decision 2026-11-27, **staged: warning first, then error**. Design:
-`doc/05_design/language/type_system/no_any_inference_generics.md`.
+Annotate public signatures. A [type alias](#type-alias) can name the units
+used by both the parameter and the return value.
 
-```simple
+```sdoctest
+>>> type Distance = i64
+>>> pub fn double_distance(d: Distance) -> Distance: d * 2
+>>> val meters: Distance = 7
+>>> print double_distance(meters)
+14
+```
+
+The output checks the calculation. The following [annotation rules](../../05_design/language/type_system/no_any_inference_generics.md)
+are staged for warnings first and errors later (owner decision 2026-11-27).
+
+```text
 val name: text = "Alice"            # locals: annotation optional, type inferred
 var count = 0                        # i64
 
@@ -126,29 +135,43 @@ examples are compiled mode. None of this is enforced in default builds yet
 
 ## Ownership Capabilities (`iso`/`mut`)
 
-**Pointer sigils (source: `doc/05_design/language/misc/memory.md`).** `&T` is the owning UNIQUE pointer (single owner, move-only; the no-GC default for a bare `T`), `*T` is the ref-counted SHARED pointer, `-T` is weak; construct with `new*` (shared) and `new&` (unique, as the user states; memory.md writes `new(&)`). Proposal, not in memory.md: unique to shared is explicit (consuming move); shared to unique is forbidden. memory.md defines no borrow sigil and does not define `&mut` (proposal: use `mut T` parameters for short exclusive borrows). Like `iso`/`mut` below, none of this is enforced through `bin/simple` today.
+The [memory design](../../05_design/language/misc/memory.md) uses `&T`
+for a unique pointer, `*T` for a reference-counted shared pointer and
+`-T` for a weak pointer. It does not define `&mut`. The proposed
+conversion from unique to shared consumes the unique owner and disallows
+the reverse conversion. Check the target profile before relying on these
+rules.
 
-```simple
+```text
 val x: iso i64 = 5   # isolated / move-only capability
 val y: mut i64 = 5   # mutable-borrow capability
 ```
 
-`iso T` and `mut T` parse in type and parameter position, and the
-self-hosted compiler's MIR/NLL passes can already move an `iso` binding and
-flag a use-after-move. **This is not available through `bin/simple` today.**
-`bin/simple` is the Rust bootstrap seed, which has no borrow-check code, and
-stage-3 self-host (the step that would make the self-hosted compiler the
-shipped one) is currently blocked. In practice, the following compiles and
-runs today with no diagnostic, printing `5` twice:
+After transferring an isolated value, read it through its new owner.
 
-```simple
-fn main():
-    val x: iso i64 = 5
-    val y: iso i64 = x
-    print x   # no error today — treat iso/mut as not yet enforced
+```sdoctest
+>>> val owner: iso i64 = 5
+>>> val next_owner: iso i64 = owner
+>>> print next_owner
+5
 ```
 
-Do not rely on `iso`/`mut` to catch a bug for you yet.
+This output checks the value at the destination. Rejecting a second read
+through the original binding requires a separate ownership check. The
+[strict no-GC ownership guide](../compiler/strict_nogc_ownership_gate.md)
+describes the AOT checker and interpreter preflight. A permissive
+bootstrap route may still accept the following invalid use.
+
+```text
+fn main():
+    val owner: iso i64 = 5
+    val next_owner: iso i64 = owner
+    print owner   # use after move in a strict ownership context
+```
+
+The [ownership preflight spec](../../../test/02_integration/compiler/ownership/hir_ownership_preflight_spec.spl)
+checks both a legal branch transfer and an imported use after move on the
+selected full CLI.
 
 **Foreign resources:** a raw handle from an `extern fn`/SFFI acquire call
 (bare `i64` etc.) should be wrapped in an owning type (a hand-written class
@@ -158,9 +181,8 @@ today) rather than threaded through app code unwrapped — `REQ-MC-023` in
 above, no checker (`W-MC-RES-001`) exists yet — this is a spec, not an
 enforced rule. `resource R` declaration syntax and its HIR metadata parse and
 round-trip today (`doc/00_llm_process/feature_expert/resource_ownership/skill.md`),
-but no production `.spl` source can use it yet — `bin/simple` is still the Rust
-seed, which reparses a source file's own syntax and doesn't know this grammar.
-See `doc/07_guide/platform/ffi/sffi.md` § Opaque Handle Pattern for the
+but those checks alone do not establish production support.
+See [Opaque Handle Pattern](../platform/ffi/sffi.md#opaque-handle-pattern) for the
 wrapping shape to use today. Two real hand-written examples using that shape:
 `Image` (`src/lib/nogc_sync_mut/io/image_sffi.spl`) and `FileLock`
 (`src/lib/nogc_sync_mut/sffi/io.spl`) — both a plain `class` with an
@@ -251,7 +273,7 @@ fn new_func = old_func  # Non-deprecated alias
 
 ## Lazy Imports (`use lazy`)
 
-```simple
+```text
 use lazy app.tools.heavy.{heavy_fn, HeavyType}
 use lazy app.tools.heavy            # namespace: heavy.f()
 use lazy app.tools.heavy.*          # glob
@@ -536,9 +558,10 @@ val d2 = {**d1, "b": 2}             # {"a": 1, "b": 2}
 
 ### Array Methods (Interpreter)
 
-`map`, `filter`, `flat_map`, `any`, `all`, and `enumerate` are available on
-arrays in interpreter mode as of 2026-05-29. Use short-grammar placeholders or
-explicit lambdas:
+These excerpts assume an interpreter with array methods. The standalone
+Windows rc.71 interpreter could not resolve `map` on an array in an isolated
+project, even with a named callback. See [list comprehension](#list-comprehension)
+for a self-contained filter and transform.
 
 ```text
 val nums = [1, 2, 3, 4, 5]
@@ -546,7 +569,7 @@ nums.map(_ * 2)                     # [2, 4, 6, 8, 10]
 nums.filter(_ > 2)                  # [3, 4, 5]
 nums.any(_ > 4)                     # true
 nums.all(_ > 0)                     # true
-nums.flat_map(x => [x, x * 10])    # [1, 10, 2, 20, ...]
+nums.flat_map(\x: [x, x * 10])      # [1, 10, 2, 20, ...]
 nums.enumerate()                    # [(0, 1), (1, 2), ...]
 ```
 
@@ -740,14 +763,17 @@ Notes:
 ### List Comprehension
 
 ```text
-# Basic
-val squares = [x * x for x in 0..10]
+[for x in items: x * 2]                 # transform every element
+[for x in items if x > 0: x]            # keep positive elements
+```
 
-# With filter
-val evens = [x for x in 0..20 if x % 2 == 0]
+Filter before squaring. The result omits both `-2` and `0` and keeps
+the remaining elements in input order.
 
-# With transformation and filter
-val result = [x * 2 for x in items if x > 0]
+```sdoctest
+>>> val items = [-2, 0, 3, 1]
+>>> print [for x in items if x > 0: x * x]
+[9, 1]
 ```
 
 ### Dict Comprehension
@@ -799,8 +825,21 @@ val city = user?.address?.city ?? "N/A"
 
 ### Combining `?.` and `??`
 
+Use `?.` to read a field when the user is present. Use `??` to supply a
+display name when the user is absent.
+
+```sdoctest
+>>> struct User:
+...     name: text
+>>> fn display(user: User?) -> text: user?.name ?? "Anonymous"
+>>> print display(Some(User(name: "Ada")))
+Ada
+>>> print display(None)
+Anonymous
+```
+
 ```text
-# Complete None-safe access with default
+# Try the profile first, then the account name, then a fallback.
 val display = user?.profile?.display_name ?? user?.name ?? "Anonymous"
 ```
 
@@ -833,9 +872,11 @@ Optional through.
 
 ### Existence Check (`.?`) — Returns `T?`
 
-The `.?` operator checks if a value is **present** (not None AND not empty).
-It returns `T?` — the value itself if present, `None` if absent. This enables
-pattern binding with `if val`:
+The language contract for `.?` returns the value if present and `None`
+if absent. For bare text,
+`value.? ?? "Anonymous"` should keep `"Ada"` and replace `""` with
+`"Anonymous"`. The standalone Windows rc.71 interpreter printed `true`
+for both inputs. Verify this behavior on your target before relying on it.
 
 ```text
 # Returns T? (value if present, None if absent)
@@ -960,12 +1001,15 @@ if val tags = user?.profile?.tags.?:
 
 ### Basic Functions
 
-```text
-fn add(a: i64, b: i64) -> i64:
-    a + b                           # Implicit return
-
-fn greet(name: text):
-    print "Hello, {name}!"
+```sdoctest
+>>> fn add(a: i64, b: i64) -> i64:
+...     a + b
+>>> print add(2, 3)
+5
+>>> fn greet(name: text):
+...     print "Hello, {name}!"
+>>> greet("Alice")
+Hello, Alice!
 ```
 
 Only a function body's FINAL expression is its implicit return. A `match` or `if/else`
@@ -1471,13 +1515,16 @@ Pipeline operators enable functional programming patterns and neural network com
 
 ### Pipe Forward (`|>`)
 
-Pass value to function:
+`x |> f` passes `x` as the argument to `f`.
+
+```sdoctest
+>>> fn double(n: i64) -> i64: n * 2
+>>> fn square(n: i64) -> i64: n * n
+>>> print 5 |> double |> square
+100
+```
 
 ```text
-# x |> f is equivalent to f(x)
-val result = 5 |> double |> square |> to_string
-# Same as: to_string(square(double(5)))
-
 # Data processing pipeline
 val output = data
     |> preprocess
@@ -1487,14 +1534,11 @@ val output = data
 
 ### Placeholder Lambdas in Pipes
 
-Parenthesised placeholder expressions (`_1`, `_2`) are transformed into lambdas
-automatically inside a pipe. Fixed in parser as of 2026-05-29.
+Use a parenthesized `_1` placeholder expression when the pipe supplies one argument.
 
-```text
-# These now parse correctly in interpreter mode:
-val result = 5 |> (_1 * 3)             # 15
-val clamped = values |> (_1.max(0))    # clamp negatives
-pairs |> (_1 + _2)                     # binary placeholder
+```sdoctest
+>>> print 5 |> (_1 * 3)
+15
 ```
 
 ### Function Composition (`>>`, `<<`)
@@ -1606,20 +1650,26 @@ domain resolves semantics. See `doc/05_design/compiler/simple_tile_dsl_2026-11-2
 
 ### Exclusive Range (`..`)
 
-```text
-0..10       # 0, 1, 2, ..., 9 (excludes 10)
+`0..10` excludes `10`.
 
-for i in 0..5:
-    print i     # 0, 1, 2, 3, 4
+```sdoctest
+>>> for i in 0..3:
+...     print i
+0
+1
+2
 ```
 
 ### Inclusive Range (`..=`)
 
-```text
-0..=10      # 0, 1, 2, ..., 10 (includes 10)
+`0..=10` includes `10`.
 
-for i in 1..=5:
-    print i     # 1, 2, 3, 4, 5
+```sdoctest
+>>> for i in 1..=3:
+...     print i
+1
+2
+3
 ```
 
 ### Range in Collections

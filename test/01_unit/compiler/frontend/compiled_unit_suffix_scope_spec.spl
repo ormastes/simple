@@ -8,6 +8,7 @@
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_write}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.parser_types_expr.{StmtKind, ExprKind, TypeKind}
 use compiler.core.parser.{parser_has_errors, parser_get_errors}
 use compiler.core.unit_scope.{unit_library_set_base}
 
@@ -27,6 +28,21 @@ fn diag(src: text) -> text:
     val errs: [text] = if parser_has_errors(): parser_get_errors() else: []
     unit_library_set_base("")
     errs.join("\n")
+
+fn queue_literal_target(source: text, path: text) -> text:
+    val parsed = parse_and_build_module(source, path)
+    expect(parser_get_errors().join("\n")).to_equal("")
+    val declaration = parsed.functions["make_id"]
+    match declaration.body.stmts[0].kind:
+        case StmtKind.Expr(expression):
+            match expression.kind:
+                case ExprKind.Cast(_, target):
+                    match target.kind:
+                        case TypeKind.Named(name, _): return name
+                        case _: ()
+                case _: ()
+        case _: ()
+    ""
 
 describe "compiled frontend unit suffix scope":
     it "rejects a library suffix that is not imported":
@@ -49,6 +65,17 @@ describe "compiled frontend unit suffix scope":
 
     it "accepts a suffix declared in the same file":
         expect(diag("unit MyKm: i64 as kmph\nfn main() -> i64:\n    val s = 7_kmph\n    0")).not_to_contain("not in scope")
+
+    it "resolves the same suffix to each file's own nominal queue type":
+        val submission = "unit QueueId: i64 as qid\nfn make_id() -> QueueId:\n    7_qid\n"
+        val completion = "unit CompletionId: i64 as qid\nfn make_id() -> CompletionId:\n    7_qid\n"
+        expect(queue_literal_target(submission, "submission_queue.spl")).to_equal("QueueId")
+        expect(queue_literal_target(completion, "completion_queue.spl")).to_equal("CompletionId")
+
+    it "rejects an ambiguous local queue suffix at the literal":
+        # @req REQ-UNIT-DECL-03
+        val source = "unit QueueId: i64 as qid\nunit QueueDepth: i64 as qid\nfn make_id() -> QueueId:\n    7_qid"
+        expect(diag(source)).to_contain("SPL-UNIT-004: unit suffix `_qid` is already declared by `QueueId`; `QueueDepth` must use a distinct suffix")
 
     it "leaves a non-library suffix alone":
         expect(diag("fn main() -> i64:\n    val b = 5_i32\n    0")).not_to_contain("not in scope")
