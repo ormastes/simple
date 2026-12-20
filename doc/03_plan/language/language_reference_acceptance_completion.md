@@ -60,15 +60,21 @@ Run both SCV dispatch and typed evaluator specs with the admitted full SDK.
 Corruption and interrupted-publication tests still require a registry publisher
 whose output is bound to the candidate revision.
 
-The Linux S1/S2 interpreter artifact has a data-only intake check. Run
+The Linux S1/S2 interpreter artifact has a data-only intake check. From a
+trusted tools checkout, `node scripts/check/fetch-queue-pilot-intake.cjs --repository ormastes/simple --run "$run" --attempt 1 --workflow-sha "$protected_sha" --candidate-sha "$protected_sha" --output "$fresh_intake_root"`
+authenticates the original successful protected Actions run and exports six
+files and `intake.sdn` under `$fresh_intake_root/ready`. The current acquire
+command requires the same protected revision for workflow and candidate.
+With repository credentials absent, run
 `node scripts/check/verify-queue-pilot-intake.cjs --repo "$candidate_checkout" --candidate-sha "$event_sha" --intake "$trusted_intake" --evidence-dir "$receipt_files"`
-from a trusted tools checkout. The caller authenticates the protected workflow
-run, attempt, repository, artifact and archive before preparing the intake SDN.
-The verifier checks six file digests, the exact candidate and managed attempt,
-and the production receipt verdicts. Offline controls exercise missing, stale,
-zero-execution and duplicate receipts. Native typed API acceptance requires
-its own evidence. The required event check still needs trusted artifact intake
-and a candidate execution job that receives no repository credentials.
+from a trusted tools checkout. Use `ready/intake.sdn` and the `ready` directory
+for these inputs. The verifier checks the six file digests, exact candidate,
+managed attempt and production receipt verdicts. The required PR and
+merge-group workflow runs the offline controls for changes to the receipt
+path. These exercise missing, stale, zero-execution and duplicate receipts.
+Native typed API acceptance requires its own evidence. Qualifying a distinct
+PR or merge-group revision still requires a protected control workflow and
+candidate execution without repository credentials.
 
 1. **Fast structural gate.** Extend the current required job with changed guide link and fence checks. Cover CRLF, nested Markdown, comments and opaque examples. Ratchet new broken anchors and new hidden or skipped coverage, using reason, owner and expiry for an exception. Keep Git tree reads limited by path triage. Test additions, removals, renames and staged/dirty isolation.
 2. **Focused executable gate.** Use the existing SDoctest and SSpec owners. In a PR lane, select affected authored pages and their stable example/scenario IDs from a reviewed inventory, then run those exact cases. Check affected accepted IDs, counts and actual execution receipts. Fail on missing/zero execution, exceptions that increase, a missing tool, timeouts or mismatched candidate identity. Run a positive control before each negative route. Begin as reported evidence, then promote after the clean baseline and failure mutations are observed on PR and queue events.
@@ -212,8 +218,10 @@ parent directly under `/sys/fs/cgroup`. The WSL user cannot create that parent.
 The user-manager delegation is insufficient for this command because the
 generic worker accepts only the mount-root capacity receipt. Run on an admitted
 host with the required mount-root admission until the generic worker and
-transport accept a receipt bound to an explicit delegated parent. The current
-WSL host also lacks native Node and ZIP tools for the evidence route.
+transport accept a receipt bound to an explicit delegated parent. WSL now has
+portable Linux Node 20.20.2 and Ubuntu ZIP and unzip tools in isolated evidence
+directories. A local archive round trip verified the tools without system-wide
+installation.
 
 Supply the source-matched boot image for each standalone GHDL gate.
 
