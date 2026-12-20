@@ -29,7 +29,8 @@
 # lives entirely in crt0.S + linker.ld; building a full SimpleOS riscv64
 # kernel needs the self-hosted compiler, which would make this gate
 # un-runnable for reasons unrelated to boot. The probe is linked against
-# the REAL crt0.S and REAL linker.ld and proves .bss zeroing, .data load,
+# the REAL crt0.S and REAL linker.ld and checks zero .bss values at C entry
+# (QEMU RAM may already be zero before crt0 runs), .data load,
 # absolute-rodata execution at the link address, a real FDT in a1, and a
 # live SBI ecall answered by the firmware underneath.
 #
@@ -92,6 +93,23 @@ eval_log() {
     echo "CHECKED=$n"
 }
 
+# Clang -O1 used to fold the marker conditions and drop the probe objects.
+# Check section sizes and each object's section in the linked ELF before
+# flattening it. Unrelated data in the same section cannot satisfy this gate.
+probe_layout_ok() {
+    awk '
+        $2 == ".bss" && $3 ~ /[1-9a-fA-F]/ { bss = 1 }
+        $2 == ".data" && $3 ~ /[1-9a-fA-F]/ { data = 1 }
+        $3 == "O" && $5 ~ /[1-9a-fA-F]/ { section[$6] = $4 }
+        END {
+            exit !(bss && data && section["bss_probe"] == ".bss" &&
+                   section["data_probe"] == ".data" &&
+                   section["rodata_ptr"] == ".data" &&
+                   section["rodata_msg"] == ".rodata")
+        }
+    ' "$1"
+}
+
 selftest() {
     st=$OUT/selftest
     rm -rf "$st"; mkdir -p "$st"
@@ -132,7 +150,7 @@ done
 command -v qemu-system-riscv64 >/dev/null 2>&1 || verdict_error "missing qemu-system-riscv64"
 # LLVM handles the freestanding riscv64 target without a cross-GCC/sysroot.
 # OpenSBI v1.4 also supports its LLVM=1 build mode.
-for tool in clang ld.lld llvm-objcopy llvm-ar llvm-nm; do
+for tool in clang ld.lld llvm-objcopy llvm-objdump llvm-ar llvm-nm awk; do
     command -v "$tool" >/dev/null 2>&1 || verdict_error "missing LLVM tool $tool"
 done
 
@@ -145,6 +163,10 @@ clang --target=riscv64-unknown-elf $CFLAGS -c "$PROBE" -o "$OUT/probe.o" >>"$OUT
 ld.lld -T "$LD_SCRIPT" "$OUT/crt0.o" "$OUT/probe.o" -o "$OUT/probe.elf" \
     >>"$OUT/build.log" 2>&1 \
     || { cat "$OUT/build.log" >&2; verdict_error "probe kernel did not link"; }
+llvm-objdump --section-headers --syms "$OUT/probe.elf" >"$OUT/probe.layout" 2>>"$OUT/build.log" \
+    || verdict_error "cannot inspect linked probe ELF"
+probe_layout_ok "$OUT/probe.layout" \
+    || verdict_fail "empty .bss/.data or missing/misplaced probe objects — see $OUT/probe.layout"
 llvm-objcopy -O binary "$OUT/probe.elf" "$OUT/probe.Image" \
     || verdict_error "flat Image extraction failed"
 [ -s "$OUT/probe.Image" ] || verdict_error "flat Image is empty"
