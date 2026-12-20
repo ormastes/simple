@@ -57,7 +57,10 @@ JIT, about 13 us per call on the interpreter).
    only.
 2. **Hand back.** The canonical run stops at the first later token where its
    list is empty, and the arena adopts the open elements. Subtrees the run
-   completed stay BeDomNode and are referenced from `dom_refs`.
+   completed stay BeDomNode and are referenced from `dom_refs`. An open
+   element the run left in place keeps its arena node, and its BeDomNode is
+   cached per stack slot (`st_dom`), so repeated hand-offs inside deep
+   nesting do not rebuild every ancestor.
 3. **Tag flags.** `_tag_flags` buckets tag names by length and returns every
    tree-construction class as a bitmask. The class predicates are bit tests,
    checked equal to the old chains over 127 tags. The arena reads the flags
@@ -69,7 +72,8 @@ does not map, such as a parent that is not open.
 ## Timings
 
 Seed `C:/dev/keep/seeds/simple-local-20261205-lazyjit-beta.exe`
-(sha256 prefix `6a41f4bbd2b67f60`). Base `92054de6dc2`, fix `a9d2730c8f8`.
+(sha256 prefix `6a41f4bbd2b67f60`). Base `92054de6dc2`, fix `2e74cb3c12a` (the per-row and deep rows; the first
+three rows were measured on `a9d2730c8f8`, which has the same path for them).
 Runs alternate base and fix on the same seed; the machine is shared, so each
 cell is a range.
 
@@ -81,7 +85,11 @@ cell is a range.
 | trailing `<b><i></b></i>` | 99-136 | 28-39 | 0.9-1.1 |
 | leading `<b><i></b></i>` | 85-107 | 28-39 | 0.9-1.1 |
 | rows, well-nested | 45-51 | 32-43 | |
-| rows, one misnest per row | 89-110 | 64-84 | 1.9 of rows-ok |
+| rows, one misnest per row | 89-110 | 64-72 | 1.7-1.9 of rows-ok |
+| rows inside 30 `<div>`s, well-nested | 45-55 | 39-43 | |
+| rows inside 30 `<div>`s, one misnest per row | 161-181 | 83-90 | 2.1 of its well-nested |
+| rows inside 300 `<div>`s, well-nested | 56-64 | 49-54 | |
+| rows inside 300 `<div>`s, one misnest per row | 717-727 | 194-208 | 3.9 of its well-nested |
 
 `test` mode (interpreter), `html_direct_projection_misnest_perf_spec`
 (150 rows), best of 3, two alternated runs:
@@ -91,12 +99,23 @@ cell is a range.
 | well-nested | 1329-1354 | 1330-1334 |
 | trailing misnest | 2547-2558 (1.9x) | 1342-1389 (1.0x) |
 | leading misnest | 2023-2099 (1.5x) | 1391-1440 (1.1x) |
-| one misnest per row | 1875-1878 (1.5x of rows-ok) | 1906-1994 (1.5x of rows-ok) |
+| one misnest per row | 1668-1878 (1.5x of rows-ok) | 1626-1994 (1.4-1.5x of rows-ok) |
+| one misnest per row, 30 deep | 1977 (1.7x) | 2279 (1.9x) |
 
-A misnest in every row still costs about 1.9x on the JIT (1.5x on the
-interpreter). Each row hands off and back once, converting about six open
-elements each way, and runs the adoption agency on BeDomNodes. That is
-already below base, and the spec bounds it at 2x.
+**Not met for a misnest in every row.** The 1.3x target holds for one
+misnest per page, leading or trailing. A misnest in every row still costs
+about 1.8x on the JIT, 2.1x inside 30 open elements and 3.9x inside 300
+(1.4-1.9x on the interpreter): each row hands off and back once and runs the
+adoption agency on BeDomNodes, and the hand-off still walks the open
+elements. The JIT is below base in every row (2-3.6x faster when deep). The
+interpreter is about 15% slower than base on the 30-deep page, because the
+per-slot hand-off walk costs more calls there than one linear canonical
+pass; that is the remaining gap, and closing it means keeping the canonical
+stack across hand-offs instead of rebuilding it from the arena. The spec
+bounds both per-row pages at 2.5x.
+
+The bug report's 300 ms / 850 ms figures were not reproduced: this harness
+(5204 nodes) parses in about 40 ms on the JIT.
 
 ## Attribute order
 
@@ -138,7 +157,7 @@ a materialise pass in place of building BeDomNode directly.
   - `html_tree_builder_hardening_spec` 13/13
   - `html_tree_builder_flat_projection_spec` 6/6
   - `html_tokenizer_spec` 55/55
-- `html_tree_builder_spec` is 8/37 on the fix, the same count PR #18663
-  recorded on base.
+- `html_tree_builder_spec` is 8/37 on base and fix, and the 29 failing
+  example names are identical (diffed).
 
 `close_evidence reproducer=test/01_unit/browser_engine/html_direct_projection_misnest_perf_spec.spl prevention=test/01_unit/browser_engine/html_direct_projection_resume_spec.spl`
