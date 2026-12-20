@@ -49,6 +49,7 @@ extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
 extern fn rt_write_u32s_to_raw(addr: i64, pixels: [u32]) -> i64
 use std.io_runtime.{env_get}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, metal_sffi_device_count}
 
@@ -73,18 +74,41 @@ var _gui_missing_symbols: [text] = []
 # A provider that keeps an idle event pump needs a process mapping anchor.
 # Each renderer still gets its own independently loaded handle and raw lease.
 var _gui_winit_pinned_provider: DynLib? = None
+var _gui_provider_gate: Mutex = mutex_new_gate(0)
+val _gui_window_owner = native_session_owner_new_v1()
 
-fn _gui_pin_winit_provider(path: text) -> bool:
-    if _gui_winit_pinned_provider.is_some():
-        return true
-    val pinned = unsafe(capabilities: [ffi]):
-        DynLib.load_checked(path)
+fn _gui_selected_providers() -> [text]:
+    val _ = mutex_lock_gate(_gui_provider_gate)
+    val pinned = _gui_winit_pinned_provider
+    val _ = mutex_unlock(_gui_provider_gate, 0)
     match pinned:
-        case Ok(provider):
-            _gui_winit_pinned_provider = Some(provider)
-            true
-        case Err(_): false
+        case Some(provider): [provider.path]
+        case None: gui_renderer_lib_candidates()
 
+fn _gui_pin_winit_provider(candidate: DynLib, retains_pump: bool) -> bool:
+    val _ = mutex_lock_gate(_gui_provider_gate)
+    var accepted = false
+    match _gui_winit_pinned_provider:
+        case Some(provider):
+            accepted = provider.handle == candidate.handle
+        case None:
+            if not retains_pump:
+                accepted = true
+            else:
+                val attempt = unsafe(capabilities: [ffi]):
+                    DynLib.load_checked(candidate.path)
+                match attempt:
+                    case Ok(provider):
+                        if provider.handle == candidate.handle:
+                            _gui_winit_pinned_provider = Some(provider)
+                            accepted = true
+                        else:
+                            var mismatched = provider
+                            unsafe(capabilities: [ffi]):
+                                mismatched.close()
+                    case Err(_): ()
+    val _ = mutex_unlock(_gui_provider_gate, 0)
+    accepted
 
 fn _gui_renderer_resolve_opt(lib: DynLib, name: text) -> i64:
     val result = unsafe(capabilities: [ffi, raw_ptr]):
@@ -312,9 +336,7 @@ impl GuiRenderer:
         val resolved_engine = if metal_ready and (want_metal or auto_mode): "metal" else: "winit-dyn"
 
         dbg_stage("gui", "winit_dylib_open_start")
-        val candidates = match _gui_winit_pinned_provider:
-            case Some(provider): [provider.path]
-            case None: gui_renderer_lib_candidates()
+        val candidates = _gui_selected_providers()
         var loaded: DynLib? = None
         var errors: [text] = []
         var i = 0
@@ -402,6 +424,13 @@ impl GuiRenderer:
             unsafe(capabilities: [ffi]):
                 l.close()
             return None
+        val retains_pump = fp_retains_pump != 0 and spl_wffi_call_i64(fp_retains_pump, [], 0) == 1
+        if not _gui_pin_winit_provider(l, retains_pump):
+            print "GuiRenderer: could not retain the selected Winit provider mapping"
+            l.end_raw_call()
+            unsafe(capabilities: [ffi]):
+                l.close()
+            return None
         val el = spl_wffi_call_i64(fp_loop_new, [], 0)
         if el == 0:
             print "GuiRenderer: event loop creation failed (macOS needs SIMPLE_GUI=1 for main-thread execution)"
@@ -410,14 +439,6 @@ impl GuiRenderer:
             unsafe(capabilities: [ffi]):
                 l.close()
             return None
-        if fp_retains_pump != 0 and spl_wffi_call_i64(fp_retains_pump, [], 0) == 1:
-            if not _gui_pin_winit_provider(l.path):
-                if _gui_release_loop_if_idle(el, fp_loop_window_count, fp_loop_free):
-                    l.end_raw_call()
-                    unsafe(capabilities: [ffi]):
-                        l.close()
-                print "GuiRenderer: failed to retain the Winit provider mapping"
-                return None
         dbg_stage("gui", "winit_event_loop_create_done")
         val title_ptr = spl_str_ptr(title)
         dbg_stage("gui", "winit_window_create_start")
@@ -431,7 +452,7 @@ impl GuiRenderer:
                     l.close()
             return None
         dbg_stage("gui", "winit_window_create_done")
-        val owner = native_session_owner_new_v1()
+        val owner = _gui_window_owner
         val ticket = native_session_owner_register_v1(owner, win)
         if ticket == 0u64:
             val window_freed = _gui_free_bool(fp_window_free, win)
