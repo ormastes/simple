@@ -9,7 +9,7 @@
 use std.editor.extensions.manifest.{ExtensionA2uiScreen}
 use std.editor.extensions.host.{ExtensionHost}
 use std.editor.a2ui.ide_a2ui_hotswap_host.{IdeA2uiHost, IdeA2uiHandlerVariant}
-use std.common.ui.a2ui.types.{A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
+use std.common.ui.a2ui.types.{A2uiValue, A2uiObjectEntry, A2uiArgPresence, a2ui_obj_get, a2ui_value_as_text}
 use std.common.app_interface.contracts.{AppInterfaceRegistry}
 use std.common.app_interface.authority.{AuthorityGate, AuthenticatedGrant}
 
@@ -78,9 +78,62 @@ pub fn extension_a2ui_mount(
         now_ms
     )
 
+# Default bounded window size for action deduplication receipts.
+pub val DEFAULT_A2UI_DEDUPE_WINDOW: i64 = 128
+
+# Bounded FIFO deduplication window for A2UI action IDs.
+# Ensures at-most-once dispatch within the most recent `max_entries` keys
+# without unbounded memory growth.
+pub class A2uiActionDedupeWindow:
+    max_entries: i64
+    keys: [text]
+
+    static fn new(max_entries: i64) -> A2uiActionDedupeWindow:
+        val cap = if max_entries < 0: 0 else: max_entries
+        A2uiActionDedupeWindow(max_entries: cap, keys: [])
+
+    fn len(self) -> i64:
+        self.keys.len()
+
+    fn contains(self, key: text) -> bool:
+        if key == "":
+            return false
+        var i = 0
+        while i < self.keys.len():
+            if self.keys[i] == key:
+                return true
+            i = i + 1
+        false
+
+    # Record `key` if absent. Returns true when newly admitted, false when
+    # duplicate (already present in the active window). Evicts the oldest key
+    # when the window exceeds `max_entries`.
+    me record(key: text) -> bool:
+        if key == "" or self.max_entries == 0:
+            return true
+        if self.contains(key):
+            return false
+        self.keys.push(key)
+        if self.keys.len() > self.max_entries:
+            val drop = self.keys.len() - self.max_entries
+            self.keys = self.keys.slice(drop, self.keys.len())
+        true
+
+# Verify that `a2ui_host`'s surface composition revision matches `expected_revision`.
+pub fn extension_a2ui_check_revision(a2ui_host: IdeA2uiHost, view_id: text, expected_revision: i64) -> Result<(), text>:
+    if not a2ui_host.has_surface(view_id):
+        return Err("unknown_ide_a2ui_surface:" + view_id)
+    val actual = a2ui_host.surface_composition_revision(view_id)
+    if actual != expected_revision:
+        return Err("stale_a2ui_revision:view=" + view_id + ":expected=" + expected_revision.to_string() + ":actual=" + actual.to_string())
+    Ok(())
+
 # Route surface actions: `cmd:<id>` runs `ext_host.dispatch_command` under
 # an `IdeA2uiHost` request lease; all other actions dispatch to the surface's
-# active swappable handler variant.
+# active swappable handler variant. If `args` includes `expected_revision`
+# (`A2uiValue.Int`), verifies it against the surface's composition revision
+# before acquiring any lease or dispatching. Command errors are preserved even
+# if `complete_action_lease` also fails.
 pub fn extension_a2ui_route_action(
     ext_host: ExtensionHost,
     a2ui_host: IdeA2uiHost,
@@ -89,6 +142,15 @@ pub fn extension_a2ui_route_action(
     args: [A2uiObjectEntry],
     now_ms: i64
 ) -> Result<text, text>:
+    match a2ui_obj_get(args, "expected_revision"):
+        case A2uiArgPresence.Present(rev_val):
+            match rev_val:
+                case A2uiValue.Int(expected_rev):
+                    extension_a2ui_check_revision(a2ui_host, view_id, expected_rev)?
+                case _:
+                    return Err("invalid_expected_revision:" + view_id)
+        case A2uiArgPresence.Omitted:
+            ()
     if action_name.starts_with("cmd:"):
         val cmd_id = action_name.substring(4, action_name.byte_len()).trim()
         if cmd_id == "":
@@ -106,14 +168,43 @@ pub fn extension_a2ui_route_action(
             case A2uiArgPresence.Omitted: ""
         val lease = a2ui_host.begin_action_lease(view_id)?
         val cmd_res = ext_host.dispatch_command(cmd_id, payload)
-        a2ui_host.complete_action_lease(view_id, lease)?
-        return cmd_res
+        val lease_res = a2ui_host.complete_action_lease(view_id, lease)
+        match cmd_res:
+            case Err(cmd_err):
+                return Err(cmd_err)
+            case Ok(ok_val):
+                match lease_res:
+                    case Err(lease_err):
+                        return Err(lease_err)
+                    case Ok(_):
+                        return Ok(ok_val)
 
     a2ui_host.dispatch_surface_action(view_id, action_name, args, now_ms)
+
+# Route an action with explicit expected-revision validation and bounded
+# at-most-once deduplication inside `dedupe_window`. Pass `expected_revision < 0`
+# to skip revision checking or `dedupe_key == ""` to skip deduplication.
+pub fn extension_a2ui_route_action_deduped(
+    ext_host: ExtensionHost,
+    a2ui_host: IdeA2uiHost,
+    view_id: text,
+    action_name: text,
+    args: [A2uiObjectEntry],
+    now_ms: i64,
+    expected_revision: i64,
+    dedupe_key: text,
+    dedupe_window: A2uiActionDedupeWindow
+) -> Result<text, text>:
+    if expected_revision >= 0:
+        extension_a2ui_check_revision(a2ui_host, view_id, expected_revision)?
+    if dedupe_key != "" and not dedupe_window.record(dedupe_key):
+        return Err("duplicate_a2ui_action:" + dedupe_key)
+    extension_a2ui_route_action(ext_host, a2ui_host, view_id, action_name, args, now_ms)
 
 # Deactivate `extension_id` in `ext_host` and unmount all its surfaces from `a2ui_host`.
 pub fn extension_a2ui_deactivate(ext_host: ExtensionHost, a2ui_host: IdeA2uiHost, extension_id: text) -> i64:
     val _deactivated = ext_host.deactivate(extension_id)
     a2ui_host.unmount_extension(extension_id)
 
-export extension_a2ui_can_mount, extension_a2ui_declared_screen, extension_a2ui_mount, extension_a2ui_route_action, extension_a2ui_deactivate
+export DEFAULT_A2UI_DEDUPE_WINDOW, A2uiActionDedupeWindow
+export extension_a2ui_can_mount, extension_a2ui_declared_screen, extension_a2ui_mount, extension_a2ui_check_revision, extension_a2ui_route_action, extension_a2ui_route_action_deduped, extension_a2ui_deactivate
