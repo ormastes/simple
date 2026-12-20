@@ -175,21 +175,24 @@ struct CreateReq {
 }
 
 #[derive(Default)]
+struct WindowInputState {
+    shift_key: bool,
+    last_cursor: (f64, f64),
+    pressed_buttons: HashSet<i64>,
+    hover_continues: bool,
+}
+
+#[derive(Default)]
 struct Inner {
     windows: HashMap<i64, WindowSlot>,
     id_map: HashMap<WindowId, i64>,
-    pending_events: VecDeque<i64>,
+    pending_events: VecDeque<StoredEvent>,
+    window_input: HashMap<i64, WindowInputState>,
     stored_events: HashMap<i64, StoredEvent>,
     next_event_id: i64,
     create_requests: Vec<CreateReq>,
     create_results: HashMap<i64, i64>,
     activated: bool,
-    shift_key: bool,
-    /// Last CursorMoved position. winit's MouseInput/MouseWheel records carry
-    /// no pointer coordinates, so button/wheel stored events are stamped with
-    /// this instead of (0, 0) -- otherwise every click hit-tests at the
-    /// top-left corner of the window.
-    last_cursor: (f64, f64),
 }
 
 struct PumpState {
@@ -249,12 +252,56 @@ fn unpack_i32_pair(packed: i64) -> (i64, i64) {
 
 impl Inner {
     fn store_event(&mut self, ev: StoredEvent) {
+        self.push_event(ev, false);
+    }
+
+    // Only change adjacent absolute observations. The queue owns these values
+    // until a reader polls them, so replacement cannot mutate a leased event.
+    fn push_event(&mut self, ev: StoredEvent, merge_hover: bool) {
+        if let Some(tail) = self.pending_events.back_mut() {
+            let interchangeable = match (&*tail, &ev) {
+                (StoredEvent::Resized { .. }, StoredEvent::Resized { .. })
+                | (StoredEvent::Moved { .. }, StoredEvent::Moved { .. }) => true,
+                (StoredEvent::MouseMoved { .. }, StoredEvent::MouseMoved { .. }) => merge_hover,
+                _ => false,
+            };
+            if interchangeable && tail.window_id() == ev.window_id() {
+                *tail = ev;
+                return;
+            }
+        }
+        self.pending_events.push_back(ev);
+    }
+
+    fn publish_event(&mut self, event: Option<StoredEvent>) -> i64 {
+        let Some(event) = event else { return 0 };
         let id = next_native_id();
         if id == 0 {
-            return;
+            return -1;
         }
-        self.stored_events.insert(id, ev);
-        self.pending_events.push_back(id);
+        self.stored_events.insert(id, event);
+        id
+    }
+
+    fn pointer_moved(&mut self, window_id: i64, x: f64, y: f64) {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.last_cursor = (x, y);
+        let hover = pointer.pressed_buttons.is_empty();
+        let merge_hover = hover && pointer.hover_continues;
+        pointer.hover_continues = hover;
+        self.push_event(StoredEvent::MouseMoved { window_id, x, y }, merge_hover);
+    }
+
+    fn pointer_button(&mut self, window_id: i64, button: i64, pressed: bool) -> StoredEvent {
+        let pointer = self.window_input.entry(window_id).or_default();
+        pointer.hover_continues = false;
+        if pressed {
+            pointer.pressed_buttons.insert(button);
+        } else {
+            pointer.pressed_buttons.remove(&button);
+        }
+        let (x, y) = pointer.last_cursor;
+        StoredEvent::MouseButton { window_id, button, pressed, x, y }
     }
 
     /// Create any queued windows using the active event loop, then activate.
@@ -388,10 +435,15 @@ impl Inner {
                 x: pos.x as i64,
                 y: pos.y as i64,
             }),
-            WindowEvent::Focused(focused) => Some(StoredEvent::Focused {
-                window_id: wid,
-                focused,
-            }),
+            WindowEvent::Focused(focused) => {
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
+                if !focused {
+                    input.shift_key = false;
+                    input.pressed_buttons.clear();
+                }
+                Some(StoredEvent::Focused { window_id: wid, focused })
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 Some(StoredEvent::ScaleFactor {
                     window_id: wid,
@@ -399,7 +451,9 @@ impl Inner {
                 })
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.shift_key = modifiers.state().shift_key();
+                let input = self.window_input.entry(wid).or_default();
+                input.hover_continues = false;
+                input.shift_key = modifiers.state().shift_key();
                 None
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -414,7 +468,7 @@ impl Inner {
                         scancode: origin_keycode,
                         keycode: origin_keycode,
                         pressed: origin_pressed,
-                        shift_key: self.shift_key,
+                        shift_key: self.window_input.get(&wid).is_some_and(|input| input.shift_key),
                     });
                 }
                 if origin_pressed {
@@ -437,21 +491,17 @@ impl Inner {
                 origin_keycode: 0,
                 origin_pressed: false,
             }),
-            WindowEvent::CursorMoved { position, .. } => {
-                self.last_cursor = (position.x, position.y);
-                Some(StoredEvent::MouseMoved {
-                    window_id: wid,
-                    x: position.x,
-                    y: position.y,
-                })
+            WindowEvent::CursorEntered { .. } | WindowEvent::CursorLeft { .. } => {
+                self.window_input.entry(wid).or_default().hover_continues = false;
+                None
             }
-            WindowEvent::MouseInput { state, button, .. } => Some(StoredEvent::MouseButton {
-                window_id: wid,
-                button: mouse_button_to_simple(button),
-                pressed: state == ElementState::Pressed,
-                x: self.last_cursor.0,
-                y: self.last_cursor.1,
-            }),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer_moved(wid, position.x, position.y);
+                None
+            }
+            WindowEvent::MouseInput { state, button, .. } => Some(self.pointer_button(
+                wid, mouse_button_to_simple(button), state == ElementState::Pressed,
+            )),
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
@@ -800,7 +850,8 @@ pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            let event = ps.inner.pending_events.pop_front();
+            ps.inner.publish_event(event)
         } else {
             -1
         }
@@ -821,12 +872,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
         if !ps.inner.windows.contains_key(&win) {
             return (false, false);
         }
-        let has_ev = ps.inner.pending_events.iter().any(|event_id| {
-            ps.inner
-                .stored_events
-                .get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
+        let has_ev = ps.inner.pending_events.iter().any(|event| event.window_id() == win);
         (true, has_ev)
     });
     if !known {
@@ -838,11 +884,9 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else { return -1; };
-        let index = ps.inner.pending_events.iter().position(|event_id| {
-            ps.inner.stored_events.get(event_id)
-                .is_some_and(|event| event.window_id() == win)
-        });
-        index.and_then(|position| ps.inner.pending_events.remove(position)).unwrap_or(0)
+        let index = ps.inner.pending_events.iter().position(|event| event.window_id() == win);
+        let event = index.and_then(|position| ps.inner.pending_events.remove(position));
+        ps.inner.publish_event(event)
     })
 }
 
@@ -854,7 +898,8 @@ pub extern "C" fn rt_winit_event_loop_wait_events(el: i64, timeout_ms: i64) -> i
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            ps.inner.pending_events.pop_front().unwrap_or(0)
+            let event = ps.inner.pending_events.pop_front();
+            ps.inner.publish_event(event)
         } else {
             -1
         }
@@ -1352,13 +1397,9 @@ pub extern "C" fn rt_winit_window_free(win: i64) -> bool {
         if let Some(ps) = borrow.as_mut() {
             if let Some(slot) = ps.inner.windows.remove(&win) {
                 ps.inner.id_map.remove(&slot.window.id());
-                let stale: HashSet<i64> = ps.inner.stored_events.iter()
-                    .filter_map(|(id, event)| (event.window_id() == win).then_some(*id))
-                    .collect();
-                ps.inner.pending_events.retain(|id| !stale.contains(id));
-                for id in stale {
-                    ps.inner.stored_events.remove(&id);
-                }
+                ps.inner.window_input.remove(&win);
+                ps.inner.pending_events.retain(|event| event.window_id() != win);
+                ps.inner.stored_events.retain(|_, event| event.window_id() != win);
                 return true;
             }
         }
@@ -2676,6 +2717,56 @@ pub extern "C" fn rt_winit_save_pixels_bmp(
 #[cfg(test)]
 mod sffi_contract_tests {
     use super::*;
+
+    #[test]
+    fn hover_flood_keeps_latest_position_and_stops_at_ordered_edges() {
+        let mut inner = Inner::default();
+        for x in 0..10_000 {
+            inner.pointer_moved(1, f64::from(x), 3.0);
+        }
+        assert_eq!(inner.pending_events.len(), 1);
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 9999.0, .. })));
+        let press = inner.pointer_button(1, 0, true);
+        inner.store_event(press);
+        inner.pointer_moved(1, 10.0, 4.0);
+        inner.pointer_moved(1, 11.0, 5.0);
+        let release = inner.pointer_button(1, 0, false);
+        inner.store_event(release);
+        inner.pointer_moved(1, 12.0, 6.0);
+        inner.pointer_moved(1, 13.0, 7.0);
+        assert_eq!(inner.pending_events.len(), 6);
+        assert!(matches!(inner.pending_events.get(1), Some(StoredEvent::MouseButton { pressed: true, x: 9999.0, .. })));
+        assert!(matches!(inner.pending_events.get(2), Some(StoredEvent::MouseMoved { x: 10.0, .. })));
+        assert!(matches!(inner.pending_events.get(3), Some(StoredEvent::MouseMoved { x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(4), Some(StoredEvent::MouseButton { pressed: false, x: 11.0, .. })));
+        assert!(matches!(inner.pending_events.get(5), Some(StoredEvent::MouseMoved { x: 13.0, .. })));
+    }
+
+    #[test]
+    fn windows_keep_pointer_positions_and_queue_order_separate() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 11.0, 12.0);
+        inner.pointer_moved(2, 21.0, 22.0);
+        inner.pointer_moved(1, 13.0, 14.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let click = inner.pointer_button(2, 0, true);
+        assert!(matches!(click, StoredEvent::MouseButton { window_id: 2, x: 21.0, y: 22.0, .. }));
+    }
+
+    #[test]
+    fn leased_event_remains_unchanged_when_a_new_observation_arrives() {
+        let mut inner = Inner::default();
+        inner.pointer_moved(1, 1.0, 2.0);
+        assert!(inner.stored_events.is_empty());
+        let event = inner.pending_events.pop_front();
+        let lease = inner.publish_event(event);
+        assert!(lease > 0);
+        inner.pointer_moved(1, 3.0, 4.0);
+        inner.pointer_moved(1, 5.0, 6.0);
+        assert!(matches!(inner.stored_events.get(&lease), Some(StoredEvent::MouseMoved { x: 1.0, y: 2.0, .. })));
+        assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 5.0, y: 6.0, .. })));
+        assert_eq!(inner.pending_events.len(), 1);
+    }
 
     #[test]
     fn invalid_window_reads_use_disjoint_sentinels() {
