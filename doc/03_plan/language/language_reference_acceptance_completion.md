@@ -173,6 +173,36 @@ At checkout `3d199a7f89575c46978acdd8cb378e0a79688ffa`, `NVME_RV32_SIMPLE_BIN="$
 
 The 600-second full-tree retry exposed an LLVM target mismatch. The versioned Clang picked from LLVM-MinGW refused `riscv32-unknown-none-elf`, while the official Windows LLVM 23.1.2 Clang emitted an `EM_RISCV` ELF32 object from the same saved worker IR. The full-tree retry with `SIMPLE_LLVM_BIN` pinned to official LLVM still timed out. An isolated Git checkout containing the 191 generated inputs (tree `51393f22713f2ee01fdd50ccf044673c8a75fc29`) also hit its 240-second limit in native file workers. Git Bash `timeout` left a replacement worker running after the parent exited. The remaining isolated tree was terminated and no linked firmware artifact was available for GHDL.
 
+Run `sh scripts/check/check-nvme-rv32-minimal-live.shs` with an admitted full
+CLI and SHA-256 in `NVME_RV32_SIMPLE_BIN` and `NVME_RV32_SIMPLE_SHA256`. Use
+the canonical same-workspace BuildRunner, writer and template under
+`NVME_RV32_RUNNER`, `NVME_RV32_WRITER` and `NVME_RV32_TEMPLATE` with their
+`_SHA256` pins. Supply the matching
+`SIMPLE_MANAGED_NATIVE_TOOL_AUTHORITY_PATH` and its `_SHA256` pin,
+`SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH`, and
+`SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH` and its `_SHA256` pin. Use regular
+binaries for `NVME_RV32_AR` and `NVME_RV32_LD` with their `_SHA256` pins, an
+RV32 assembler and `qemu-system-riscv32`. Select the approved worker memory
+and build time with `NVME_RV32_MEMORY_BYTES` and `NVME_RV32_BUILD_TIMEOUT_SECS`.
+The managed worker requests file workers with `--emit-archive` and uses
+GNU-mode LLD to combine their archive into an RV32 relocatable ELF. Retained
+RV32 objects passed this archive and relink check. Minimal firmware credit
+requires the verified linked ELF and the QEMU serial verdict from the managed
+invocation.
+
+Supply the source-matched boot image for each standalone GHDL gate.
+
+```sh
+FW_ELF="$admitted_smoke_elf" sh scripts/fpga/ghdl_rv32_nvme_fw.shs
+FW_ELF="$admitted_nand_elf" sh scripts/fpga/ghdl_rv32_nvme_bram_soc.shs
+```
+
+The smoke ELF must expose `_rv32_direct_entry` at `0x80000000` and keep
+`_stack_top` at or below `0x80010000`. The BRAM gate requires the NAND firmware
+and its transcript. Retain the ELF digest, simulator version, exact
+`sim.status` and raw log for each run. The simulator must exit zero and supply
+consistent acceptance markers.
+
 ### Windows compact callback measurement (v2)
 
 On a quiet Windows host, open a fresh PowerShell session for each admitted Phase 4 full CLI. Check the CLI digest against its admission record before running the harness.
