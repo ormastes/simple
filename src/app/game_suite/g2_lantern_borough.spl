@@ -1,0 +1,140 @@
+# G2 — Top-Down 2.5D Courtyard Exploration (working title: Lantern Borough)
+#
+# Benchmark exercise for category G2:
+# - Orthographic 2.5D view over real 3D geometry (stacked floor 0 courtyard + floor 1 bridge)
+# - Roof fade toggles visual occluder while preserving click/interaction policy
+# - Movable crate updates navigation state while keeping authored identity
+# - Repair tool unlocks persisted service gate across save/restore
+# - 3 lanterns restored exactly once each; DPI-scaled picking aligned to ViewportRect
+
+use std.game.{
+    ProgressionGraph, SpatialPicker, PickBackendKind, PickTarget3D,
+    HandlerTableEntry, PickRequestMeta, PickDecision,
+    GameWebShellBridge, GameUiCommand, AudioBusKind, AudioBusMixer
+}
+use std.game3d.{Game3D}
+use std.common.ui.viewport_slot.{ViewportRect}
+
+class LanternBoroughGame:
+    host: Game3D
+    graph: ProgressionGraph
+    picker: SpatialPicker
+    shell: GameWebShellBridge
+    audio: AudioBusMixer
+    viewport: ViewportRect
+    roof_faded: bool
+    has_repair_tool: bool
+    crate_x: f64
+    crate_z: f64
+    lit_lanterns: [text]
+    completed: bool
+
+    static fn open(manifest_path: text) -> Result<LanternBoroughGame, text>:
+        match Game3D.open(manifest_path):
+            case Err(e):
+                return Err(e.message)
+            case Ok(host):
+                var g = ProgressionGraph.new(1)
+                g.add_room("courtyard_low", 0, 1, 1)
+                g.add_room("bridge_high", 1, 2, 2)
+                g.add_room("workshop", 0, 1, 1)
+                g.add_gate("stair_link", "courtyard_low", "bridge_high", true, "")
+                g.add_gate("service_gate", "courtyard_low", "workshop", false, "repair_tool")
+
+                val vp = ViewportRect.create(0.0, 40.0, 800.0, 600.0, 1.0)
+                var shell = GameWebShellBridge.new("win-g2", "lantern_borough", "Lantern Borough")
+                val _ = shell.bind_viewport("primary", vp)
+                val _ = shell.dispatch_command(GameUiCommand.StartGame("lantern_borough"))
+
+                Ok(LanternBoroughGame(
+                    host: host,
+                    graph: g,
+                    picker: SpatialPicker.new(true),
+                    shell: shell,
+                    audio: AudioBusMixer.new(),
+                    viewport: vp,
+                    roof_faded: false,
+                    has_repair_tool: false,
+                    crate_x: 0.0,
+                    crate_z: -2.0,
+                    lit_lanterns: [],
+                    completed: false
+                ))
+
+    me resize_viewport(width: f64, height: f64, dpi_scale: f64):
+        self.viewport = ViewportRect.create(0.0, 40.0, width, height, dpi_scale)
+        val _ = self.shell.viewports.resize_slot("primary", self.viewport)
+
+    me set_roof_faded(faded: bool):
+        self.roof_faded = faded
+
+    me collect_tool():
+        self.has_repair_tool = true
+        self.graph.grant_flag("repair_tool")
+        val _ = self.audio.emit_committed_cue("cue:tool", AudioBusKind.Effects, false, 1.0, 0.5, "Repair tool acquired", self.host.tick)
+
+    me open_service_gate() -> bool:
+        if not self.has_repair_tool:
+            return false
+        val ok = self.graph.set_gate_open("service_gate", true)
+        if ok:
+            val _ = self.audio.emit_committed_cue("cue:gate", AudioBusKind.Effects, false, 1.0, 0.5, "Service gate opened", self.host.tick)
+        ok
+
+    me move_crate(nx: f64, nz: f64):
+        self.crate_x = nx
+        self.crate_z = nz
+
+    me pick_at_logical(px: f64, py: f64, floor_level: i64, backend: PickBackendKind) -> PickDecision:
+        val norm_opt = self.viewport.logical_to_normalized(px, py)
+        var wx = 0.0
+        var wz = -5.0
+        if norm_opt.is_some():
+            val n = norm_opt.unwrap()
+            wx = (n.x - 0.5) * 10.0
+            wz = -10.0 + n.y * 10.0
+        val roof_occluder = not self.roof_faded
+        val targets: [PickTarget3D] = [
+            PickTarget3D(target_id: "roof_panel", entity_gen: 1, min_x: -3.0, min_y: 2.5, min_z: -7.0, max_x: 3.0, max_y: 4.0, max_z: -3.0, pass_through: not roof_occluder, occluder: roof_occluder, mask_bits: 1, floor_level: 1),
+            PickTarget3D(target_id: "lantern_1", entity_gen: 2, min_x: -1.5, min_y: 0.0, min_z: -6.5, max_x: 1.5, max_y: 2.0, max_z: -3.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0),
+            PickTarget3D(target_id: "lantern_2", entity_gen: 3, min_x: 1.5, min_y: 2.0, min_z: -9.5, max_x: 4.5, max_y: 4.0, max_z: -6.5, pass_through: false, occluder: false, mask_bits: 1, floor_level: 1),
+            PickTarget3D(target_id: "crate_1", entity_gen: 4, min_x: self.crate_x - 0.6, min_y: 0.0, min_z: self.crate_z - 0.6, max_x: self.crate_x + 0.6, max_y: 1.2, max_z: self.crate_z + 0.6, pass_through: false, occluder: false, mask_bits: 1, floor_level: 0)
+        ]
+        val handlers: [HandlerTableEntry] = [
+            HandlerTableEntry(handler_id: "h_l1", target_id: "lantern_1", event_kind: "interact", context: "play", priority: 10, reg_order: 1, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h_l2", target_id: "lantern_2", event_kind: "interact", context: "play", priority: 10, reg_order: 2, exclusive: true, enabled: true),
+            HandlerTableEntry(handler_id: "h_crate", target_id: "crate_1", event_kind: "interact", context: "play", priority: 5, reg_order: 3, exclusive: true, enabled: true)
+        ]
+        val meta = PickRequestMeta(epoch: self.picker.current_epoch, window_id: "win-g2", slot_id: "primary", event_seq: self.host.tick + 1, mask_bits: 1)
+        self.picker.pick_3d(meta, backend, true, targets, handlers, wx, 10.0, wz, 0.0, -1.0, 0.0, 20.0, floor_level, "interact", "play")
+
+    me restore_lantern(lantern_id: text) -> bool:
+        var i: i64 = 0
+        while i < self.lit_lanterns.len():
+            if self.lit_lanterns[i] == lantern_id:
+                return false
+            i = i + 1
+        if lantern_id == "lantern_3" and not self.graph.can_traverse("courtyard_low", "workshop"):
+            return false
+        self.lit_lanterns.push(lantern_id)
+        val _ = self.audio.emit_committed_cue("cue:lantern", AudioBusKind.Effects, false, 2.0, 0.5, "Lantern restored: " + lantern_id, self.host.tick)
+        if self.lit_lanterns.len() >= 3:
+            self.completed = true
+        true
+
+    fn save_gate_state() -> text:
+        self.graph.encode_gates_state()
+
+    me restore_gate_state(encoded: text):
+        self.graph.restore_gates_state(encoded)
+
+    fn render_ortho_frame(width: i64, height: i64) -> [i64]:
+        self.host.render_software_frame(width, height, true)
+
+    fn is_complete() -> bool:
+        self.completed
+
+    me close():
+        self.host.close()
+
+export LanternBoroughGame

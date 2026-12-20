@@ -12,9 +12,9 @@
 | Milestone | Status | Notes |
 |---|---|---|
 | M1 (Wave 0) — Docs, SPipe reqs/arch/design, Viewport Slot, Render Provider, Simple Web Shell | `done` | Merged PR #18698 (`c6112be2394`) |
-| M2 (Wave 1–2) — Event routing, picking, audio bus, replay/diag, A19–A24 mechanics, host & Studio Play-Here hardening | `in_progress` | Branch `work/rel100-game-sdk-api-hardening` |
-| M3 (Wave 3–4) — GPU parity adapter, Studio Play-Here hardening, G1–G6 | `pending` | — |
-| M4 (Wave 5) — G7–G8, CLI export/templates, final SPipe verify | `pending` | — |
+| M2 (Wave 1–2) — Event routing, picking, audio bus, replay/diag, A19–A24 mechanics, host & Studio Play-Here hardening | `done` | Merged PR #18704 (`0a6dc034ed3`) |
+| M3 (Wave 3–4) — Games G1–G4 + category benchmark exercises & standalone examples | `done` | Branch `work/rel100-games-g1-to-g4` |
+| M4 (Wave 5) — G5–G8, CLI export/templates, final Q01–Q08 matrix & `/verify` | `pending` | — |
 
 ## Host Environment Notes
 - Linux `aarch64` (`spark-f0ce`), Vulkan 1.4.312 (`NVIDIA GB10`) + `llvmpipe` (1.4.318).
