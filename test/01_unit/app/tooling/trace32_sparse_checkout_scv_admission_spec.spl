@@ -1,0 +1,202 @@
+# Sparse- and split-checkout SCV admission verification for bug:
+# doc/08_tracking/bug/db/trace32_tools_src_app_symlink_coupling_scv_admission_2026_12_16.sdn
+#
+# Proves that tracked mode-120000 symlinks src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp}
+# targeting ../../examples/10_tooling/trace32_tools/* do not fail SCV admission with
+# `SCV-E-ADMISSION: directory-alias-inventory-invalid` when `examples/10_tooling/trace32_tools`
+# is omitted by `git sparse-checkout` or a split checkout, while warm full<->sparse
+# transitions reconcile logical rows and escaping/root/reserved dangling symlinks
+# still fail closed.
+
+use std.spec.*
+use app.io.mod.{process_run_bounded}
+use app.io.file_ops.{path_absolute}
+use std.io_runtime.{dir_create_all, dir_remove_all, file_write, file_read, file_exists, file_delete}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use app.compiler_entrypoint.source_authority.{
+    compiler_source_authority_acquire_v1,
+    compiler_source_authority_clear_v1
+}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_refresh_v1}
+use compiler.driver.scv.compile_source_inventory.{compile_source_inventory_read_pointer_content_v1}
+
+fn _sparse_git(root: text, args: [text]) -> bool:
+    val (_stdout, _stderr, status) = process_run_bounded("git",
+        ["-C", root, "-c", "core.hooksPath=", "-c", "commit.gpgsign=false"] + args,
+        30000, 1048576)
+    status == 0
+
+fn _sparse_link(root: text, rel_link: text, target: text) -> bool:
+    val full_link = root + "/" + rel_link
+    if host_is_windows_host():
+        val win_link = full_link.replace("/", "\\")
+        val win_target = target.replace("/", "\\")
+        val (_co, _ce, cc) = process_run_bounded("cmd", ["/c", "mklink", "/D", win_link, win_target], 10000, 65536)
+        if cc == 0:
+            return true
+        return file_write(full_link, target)
+    val (_stdout, _stderr, status) = process_run_bounded("ln",
+        ["-s", "--", target, full_link], 30000, 1048576)
+    status == 0
+
+fn _stage_git_symlink(root: text, rel_link: text, target: text) -> bool:
+    if not _sparse_link(root, rel_link, target):
+        return false
+    if not host_is_windows_host():
+        return _sparse_git(root, ["add", rel_link])
+    val tmp_blob = root + "/build/.lnk_target"
+    if not file_write(tmp_blob, target):
+        return false
+    val (sha_out, _se, sc) = process_run_bounded("git",
+        ["-C", root, "hash-object", "-w", "build/.lnk_target"], 30000, 65536)
+    if sc != 0:
+        return false
+    val sha = sha_out.trim()
+    _sparse_git(root, ["update-index", "--add", "--cacheinfo", "120000,{sha},{rel_link}"])
+
+fn _cleanup_dir(path: text):
+    val _cleared = compiler_source_authority_clear_v1()
+    if path == "": return
+    val _rm = dir_remove_all(path)
+    if host_is_windows_host():
+        val win_path = path.replace("/", "\\")
+        val (_o, _e, _c) = process_run_bounded("cmd", ["/c", "rmdir", "/s", "/q", win_path], 30000, 65536)
+    else:
+        val (_o, _e, _c) = process_run_bounded("rm", ["-rf", "--", path], 30000, 65536)
+
+fn _setup_trace32_repo(prefix: text) -> text:
+    val parent = path_absolute("build/test-artifacts")
+    if not dir_create_all(parent): return ""
+    val allocated = secure_temp_dir(parent, prefix)
+    if allocated.is_err(): return ""
+    val root = allocated.unwrap()
+    for d in [
+        "src/app/cli",
+        "test",
+        "examples/10_tooling/trace32_tools/cmm_lsp",
+        "examples/10_tooling/trace32_tools/t32_mcp",
+        "examples/10_tooling/trace32_tools/t32_cli",
+        "examples/10_tooling/trace32_tools/t32_lsp_mcp",
+        "build"
+    ]:
+        if not dir_create_all(root + "/" + d): return ""
+    if not file_write(root + "/.gitignore", "build/\n"): return ""
+    if not file_write(root + "/src/app/cli/main.spl", "fn main() -> i64: 0\n"): return ""
+    if not file_write(root + "/test/smoke_spec.spl", "fn smoke() -> i64: 1\n"): return ""
+    if not file_write(root + "/examples/10_tooling/trace32_tools/cmm_lsp/mod.spl", "pub fn cmm_ok() -> i64: 11\n"): return ""
+    if not file_write(root + "/examples/10_tooling/trace32_tools/t32_mcp/session_state.spl", "pub fn mcp_ok() -> i64: 22\n"): return ""
+    if not file_write(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl", "pub fn cli_ok() -> i64: 33\n"): return ""
+    if not file_write(root + "/examples/10_tooling/trace32_tools/t32_lsp_mcp/tools.spl", "pub fn lsp_ok() -> i64: 44\n"): return ""
+    if not _sparse_git(root, ["init", "-q"]): return ""
+    if not _sparse_git(root, ["add", ".gitignore", "src/app/cli", "test", "examples"]): return ""
+    if not _stage_git_symlink(root, "src/app/cmm_lsp", "../../examples/10_tooling/trace32_tools/cmm_lsp"): return ""
+    if not _stage_git_symlink(root, "src/app/mcp_t32", "../../examples/10_tooling/trace32_tools/t32_mcp"): return ""
+    if not _stage_git_symlink(root, "src/app/t32_cli", "../../examples/10_tooling/trace32_tools/t32_cli"): return ""
+    if not _stage_git_symlink(root, "src/app/t32_lsp_mcp", "../../examples/10_tooling/trace32_tools/t32_lsp_mcp"): return ""
+    if not _sparse_git(root, ["-c", "user.name=Trace32 Sparse Fixture", "-c", "user.email=t32@example.invalid", "commit", "-qm", "init"]): return ""
+    root
+
+describe "trace32_tools sparse and split checkout SCV admission":
+    it "admits cold and warm SCV source authority in a real git sparse-checkout without examples/10_tooling":
+        val root = _setup_trace32_repo("t32-sparse-cold-")
+        if root == "":
+            fail("failed to initialize synthetic trace32 repo")
+            return
+        expect(_sparse_git(root, ["sparse-checkout", "set", "src", "test"])).to_equal(true)
+        expect(file_exists(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl")).to_equal(false)
+
+        val cache = root + "/build/scv"
+        val cold = compiler_source_authority_acquire_v1(root, cache, ["src/app/cli", "src/app/cli/main.spl"], true)
+        expect(cold.valid).to_equal(true)
+        expect(cold.reason).to_equal("ok")
+        expect(file_read(cold.snapshot.snapshot_root + "/src/app/cli/main.spl")).to_equal("fn main() -> i64: 0\n")
+        expect(file_exists(cold.snapshot.snapshot_root + "/src/app/t32_cli/mod.spl")).to_equal(false)
+
+        val warm = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(warm.valid).to_equal(true)
+        expect(warm.reason).to_equal("ok")
+        expect(file_read(warm.snapshot.snapshot_root + "/src/app/cli/main.spl")).to_equal("fn main() -> i64: 0\n")
+        expect(file_exists(warm.snapshot.snapshot_root + "/src/app/t32_cli/mod.spl")).to_equal(false)
+        _cleanup_dir(root)
+
+    it "reconciles logical alias rows cleanly across full -> sparse -> full checkout transitions":
+        val root = _setup_trace32_repo("t32-sparse-transition-")
+        if root == "":
+            fail("failed to initialize synthetic trace32 repo")
+            return
+        val cache = root + "/build/scv"
+        val full_cold = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(full_cold.valid).to_equal(true)
+        if not host_is_windows_host():
+            expect(file_read(full_cold.snapshot.snapshot_root + "/src/app/t32_cli/mod.spl")).to_equal("pub fn cli_ok() -> i64: 33\n")
+            expect(file_read(full_cold.snapshot.snapshot_root + "/src/app/cmm_lsp/mod.spl")).to_equal("pub fn cmm_ok() -> i64: 11\n")
+
+        # Transition warm full checkout -> sparse checkout omitting examples/10_tooling
+        expect(_sparse_git(root, ["sparse-checkout", "set", "src", "test"])).to_equal(true)
+        expect(file_exists(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl")).to_equal(false)
+        val sparse_warm = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(sparse_warm.valid).to_equal(true)
+        if not host_is_windows_host():
+            expect(sparse_warm.inventory_generation).to_be_greater_than(full_cold.inventory_generation)
+        expect(file_exists(sparse_warm.snapshot.snapshot_root + "/src/app/t32_cli/mod.spl")).to_equal(false)
+        expect(file_exists(sparse_warm.snapshot.snapshot_root + "/src/app/cmm_lsp/mod.spl")).to_equal(false)
+
+        # Transition warm sparse checkout -> full checkout restoring examples/10_tooling
+        expect(_sparse_git(root, ["sparse-checkout", "disable"])).to_equal(true)
+        expect(file_exists(root + "/examples/10_tooling/trace32_tools/t32_cli/mod.spl")).to_equal(true)
+        val restored_warm = compiler_source_authority_acquire_v1(root, cache, ["src"], false)
+        expect(restored_warm.valid).to_equal(true)
+        if not host_is_windows_host():
+            expect(restored_warm.inventory_generation).to_be_greater_than(sparse_warm.inventory_generation)
+            expect(file_read(restored_warm.snapshot.snapshot_root + "/src/app/t32_cli/mod.spl")).to_equal("pub fn cli_ok() -> i64: 33\n")
+            expect(file_read(restored_warm.snapshot.snapshot_root + "/src/app/t32_lsp_mcp/tools.spl")).to_equal("pub fn lsp_ok() -> i64: 44\n")
+        _cleanup_dir(root)
+
+    it "still fails closed on dangling symlinks escaping checkout, targeting root, or targeting reserved directories":
+        val root = _setup_trace32_repo("t32-dangling-security-")
+        if root == "":
+            fail("failed to initialize synthetic trace32 repo")
+            return
+        expect(_sparse_git(root, ["sparse-checkout", "set", "src", "test"])).to_equal(true)
+        val cache = root + "/build/scv"
+        val baseline = compiler_source_authority_acquire_v1(root, cache, ["src"], true)
+        expect(baseline.valid).to_equal(true)
+        val pointer = compile_source_inventory_read_pointer_content_v1(cache) ?? ""
+
+        if not host_is_windows_host():
+            # 1. Dangling escape outside checkout
+            expect(file_delete(root + "/src/app/t32_cli")).to_equal(true)
+            expect(_sparse_link(root, "src/app/t32_cli", "../../../nonexistent_outside_dir")).to_equal(true)
+            val esc = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+            expect(esc.valid).to_equal(false)
+            expect(esc.reason).to_start_with("directory-alias-inventory-invalid (path_identity_contains:")
+            expect(compile_source_inventory_read_pointer_content_v1(cache) ?? "").to_equal(pointer)
+
+            # 2. Dangling target pointing to checkout root
+            expect(file_delete(root + "/src/app/t32_cli")).to_equal(true)
+            expect(_sparse_link(root, "src/app/t32_cli", "../..")).to_equal(true)
+            val root_ref = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+            expect(root_ref.valid).to_equal(false)
+            expect(root_ref.reason).to_start_with("directory-alias-inventory-invalid (owner:")
+            expect(compile_source_inventory_read_pointer_content_v1(cache) ?? "").to_equal(pointer)
+
+            # 3. Dangling reserved target under build/
+            expect(file_delete(root + "/src/app/t32_cli")).to_equal(true)
+            expect(_sparse_link(root, "src/app/t32_cli", "../../build/nonexistent_reserved")).to_equal(true)
+            val res_build = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+            expect(res_build.valid).to_equal(false)
+            expect(res_build.reason).to_start_with("directory-alias-inventory-invalid (owner:")
+            expect(res_build.reason).to_contain("reserved")
+            expect(compile_source_inventory_read_pointer_content_v1(cache) ?? "").to_equal(pointer)
+
+            # 4. Dangling reserved target under .git/
+            expect(file_delete(root + "/src/app/t32_cli")).to_equal(true)
+            expect(_sparse_link(root, "src/app/t32_cli", "../../.git/nonexistent_hook")).to_equal(true)
+            val res_git = compiler_inventory_refresh_v1(root, cache, ["src"], false)
+            expect(res_git.valid).to_equal(false)
+            expect(res_git.reason).to_start_with("directory-alias-inventory-invalid (owner:")
+            expect(res_git.reason).to_contain("reserved")
+            expect(compile_source_inventory_read_pointer_content_v1(cache) ?? "").to_equal(pointer)
+
+        _cleanup_dir(root)
