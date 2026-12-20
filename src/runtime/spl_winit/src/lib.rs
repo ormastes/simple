@@ -53,6 +53,10 @@ const EVENT_TEXT_INPUT: i64 = 11;
 const EVENT_MOUSE_BUTTON: i64 = 20;
 const EVENT_MOUSE_MOVED: i64 = 21;
 const EVENT_MOUSE_WHEEL: i64 = 22;
+const EVENT_INPUT_OVERFLOW: i64 = 23;
+const MAX_PENDING_EVENTS: usize = 1024;
+const MAX_LEASED_EVENTS: usize = 4096;
+const MAX_EVENT_TEXT_BYTES: usize = 4096;
 
 #[derive(Clone)]
 enum StoredEvent {
@@ -67,6 +71,9 @@ enum StoredEvent {
         y: i64,
     },
     Close {
+        window_id: i64,
+    },
+    InputOverflow {
         window_id: i64,
     },
     Focused {
@@ -115,6 +122,7 @@ impl StoredEvent {
             StoredEvent::Resized { .. } => EVENT_WINDOW_RESIZED,
             StoredEvent::Moved { .. } => EVENT_WINDOW_MOVED,
             StoredEvent::Close { .. } => EVENT_WINDOW_CLOSE_REQUESTED,
+            StoredEvent::InputOverflow { .. } => EVENT_INPUT_OVERFLOW,
             StoredEvent::Focused { focused: true, .. } => EVENT_WINDOW_FOCUSED,
             StoredEvent::Focused { focused: false, .. } => EVENT_WINDOW_UNFOCUSED,
             StoredEvent::ScaleFactor { .. } => EVENT_WINDOW_SCALE_FACTOR_CHANGED,
@@ -130,6 +138,7 @@ impl StoredEvent {
             StoredEvent::Resized { window_id, .. }
             | StoredEvent::Moved { window_id, .. }
             | StoredEvent::Close { window_id }
+            | StoredEvent::InputOverflow { window_id }
             | StoredEvent::Focused { window_id, .. }
             | StoredEvent::ScaleFactor { window_id, .. }
             | StoredEvent::Keyboard { window_id, .. }
@@ -188,6 +197,8 @@ struct Inner {
     id_map: HashMap<WindowId, i64>,
     pending_events: VecDeque<StoredEvent>,
     window_input: HashMap<i64, WindowInputState>,
+    overflow_pending: HashSet<i64>,
+    close_pending: HashSet<i64>,
     stored_events: HashMap<i64, StoredEvent>,
     next_event_id: i64,
     create_requests: Vec<CreateReq>,
@@ -258,6 +269,18 @@ impl Inner {
     // Only change adjacent absolute observations. The queue owns these values
     // until a reader polls them, so replacement cannot mutate a leased event.
     fn push_event(&mut self, ev: StoredEvent, merge_hover: bool) {
+        let window_id = ev.window_id();
+        // Keep at most one close and one refusal notice per live window, even
+        // when the ordinary lane is full. Accepted entries stay in order.
+        if matches!(&ev, StoredEvent::Close { .. }) {
+            if self.close_pending.insert(window_id) {
+                self.pending_events.push_back(ev);
+            }
+            return;
+        }
+        if self.overflow_pending.contains(&window_id) || self.close_pending.contains(&window_id) {
+            return;
+        }
         if let Some(tail) = self.pending_events.back_mut() {
             let interchangeable = match (&*tail, &ev) {
                 (StoredEvent::Resized { .. }, StoredEvent::Resized { .. })
@@ -270,7 +293,25 @@ impl Inner {
                 return;
             }
         }
+        let oversized = matches!(&ev, StoredEvent::Text { text, .. } if text.len() > MAX_EVENT_TEXT_BYTES);
+        if self.pending_events.len() >= MAX_PENDING_EVENTS || oversized {
+            self.overflow_pending.insert(window_id);
+            self.pending_events.push_back(StoredEvent::InputOverflow { window_id });
+            return;
+        }
         self.pending_events.push_back(ev);
+    }
+
+    fn lease_next_event(&mut self, window: Option<i64>) -> i64 {
+        if self.stored_events.len() >= MAX_LEASED_EVENTS {
+            return -1;
+        }
+        let event = match window {
+            Some(id) => self.pending_events.iter().position(|event| event.window_id() == id)
+                .and_then(|position| self.pending_events.remove(position)),
+            None => self.pending_events.pop_front(),
+        };
+        self.publish_event(event)
     }
 
     fn publish_event(&mut self, event: Option<StoredEvent>) -> i64 {
@@ -278,6 +319,11 @@ impl Inner {
         let id = next_native_id();
         if id == 0 {
             return -1;
+        }
+        match &event {
+            StoredEvent::InputOverflow { window_id } => { self.overflow_pending.remove(window_id); }
+            StoredEvent::Close { window_id } => { self.close_pending.remove(window_id); }
+            _ => {}
         }
         self.stored_events.insert(id, event);
         id
@@ -850,8 +896,7 @@ pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            let event = ps.inner.pending_events.pop_front();
-            ps.inner.publish_event(event)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -884,9 +929,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(ps) = borrow.as_mut() else { return -1; };
-        let index = ps.inner.pending_events.iter().position(|event| event.window_id() == win);
-        let event = index.and_then(|position| ps.inner.pending_events.remove(position));
-        ps.inner.publish_event(event)
+        ps.inner.lease_next_event(Some(win))
     })
 }
 
@@ -898,8 +941,7 @@ pub extern "C" fn rt_winit_event_loop_wait_events(el: i64, timeout_ms: i64) -> i
     PUMP.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ps) = borrow.as_mut() {
-            let event = ps.inner.pending_events.pop_front();
-            ps.inner.publish_event(event)
+            ps.inner.lease_next_event(None)
         } else {
             -1
         }
@@ -1398,6 +1440,8 @@ pub extern "C" fn rt_winit_window_free(win: i64) -> bool {
             if let Some(slot) = ps.inner.windows.remove(&win) {
                 ps.inner.id_map.remove(&slot.window.id());
                 ps.inner.window_input.remove(&win);
+                ps.inner.overflow_pending.remove(&win);
+                ps.inner.close_pending.remove(&win);
                 ps.inner.pending_events.retain(|event| event.window_id() != win);
                 ps.inner.stored_events.retain(|_, event| event.window_id() != win);
                 return true;
@@ -2766,6 +2810,68 @@ mod sffi_contract_tests {
         assert!(matches!(inner.stored_events.get(&lease), Some(StoredEvent::MouseMoved { x: 1.0, y: 2.0, .. })));
         assert!(matches!(inner.pending_events.front(), Some(StoredEvent::MouseMoved { x: 5.0, y: 6.0, .. })));
         assert_eq!(inner.pending_events.len(), 1);
+    }
+
+    #[test]
+    fn pressure_delivers_accepted_edges_before_one_refusal_and_close() {
+        let mut inner = Inner::default();
+        for keycode in 0..MAX_PENDING_EVENTS {
+            inner.store_event(StoredEvent::Keyboard {
+                window_id: 1, scancode: 0, keycode: keycode as i64, pressed: true, shift_key: false,
+            });
+        }
+        for _ in 0..10_000 {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "refused".into(), origin_keycode: 0, origin_pressed: false,
+            });
+            inner.store_event(StoredEvent::Close { window_id: 1 });
+        }
+        assert_eq!(inner.pending_events.len(), MAX_PENDING_EVENTS + 2);
+        for keycode in 0..MAX_PENDING_EVENTS {
+            let id = inner.lease_next_event(Some(1));
+            assert!(matches!(inner.stored_events.remove(&id),
+                             Some(StoredEvent::Keyboard { keycode: k, .. }) if k == keycode as i64));
+        }
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { window_id: 1 })));
+        let close = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&close), Some(StoredEvent::Close { window_id: 1 })));
+        assert_eq!(inner.lease_next_event(Some(1)), 0);
+    }
+
+    #[test]
+    fn queued_text_is_bounded_and_resumes_after_an_owner_reads_its_notice() {
+        let mut inner = Inner::default();
+        for length in [MAX_EVENT_TEXT_BYTES, MAX_EVENT_TEXT_BYTES + 1, 1] {
+            inner.store_event(StoredEvent::Text {
+                window_id: 1, text: "a".repeat(length), origin_keycode: 0, origin_pressed: false,
+            });
+        }
+        inner.pointer_moved(2, 1.0, 2.0);
+        assert_eq!(inner.pending_events.len(), 3);
+        let first = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&first),
+                         Some(StoredEvent::Text { text, .. }) if text.len() == MAX_EVENT_TEXT_BYTES));
+        let overflow = inner.lease_next_event(Some(1));
+        assert!(matches!(inner.stored_events.remove(&overflow), Some(StoredEvent::InputOverflow { .. })));
+        inner.pointer_moved(1, 3.0, 4.0);
+        assert_eq!(inner.pending_events.len(), 2);
+    }
+
+    #[test]
+    fn lease_pressure_does_not_remove_a_pending_event() {
+        let mut inner = Inner::default();
+        for _ in 0..MAX_LEASED_EVENTS {
+            inner.store_event(StoredEvent::Moved { window_id: 1, x: 0, y: 0 });
+            assert!(inner.lease_next_event(None) > 0);
+        }
+        inner.store_event(StoredEvent::Close { window_id: 1 });
+        assert_eq!(inner.lease_next_event(None), -1);
+        assert_eq!(inner.pending_events.len(), 1);
+        let first = *inner.stored_events.keys().next().unwrap();
+        inner.stored_events.remove(&first);
+        let close = inner.lease_next_event(None);
+        assert!(matches!(inner.stored_events.get(&close), Some(StoredEvent::Close { window_id: 1 })));
     }
 
     #[test]
