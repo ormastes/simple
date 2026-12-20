@@ -56,6 +56,31 @@ struct CsAgentMonitorRow:
     subagents: [text]
     screen_tail: [text]
 
+const CS_ACTIVITY_ENTRY_CAP: i64 = 256
+
+enum CsEvidenceStatus:
+    Active
+    WorkingQuiet
+    WaitingApproval
+    WaitingDialog
+    Exited
+    Pending
+    Starting
+    Unknown
+
+struct CsActivityEvidence:
+    expected_generation: i64
+    observed_generation: i64
+    process_alive: bool
+    liveness_known: bool
+    transport_connected: bool
+    telemetry_age_ms: i64
+    stale_after_ms: i64
+    heartbeat_fresh: bool
+    waiting_on_children: bool
+    structured_approval: bool
+    screen_silent_ms: i64
+
 var _cs_activity_entries: [CsAgentActivityEntry] = []
 
 fn _fnv_digest(raw: text) -> text:
@@ -99,7 +124,32 @@ fn _find_activity_idx(key: text) -> i64:
 fn cs_monitor_reset():
     _cs_activity_entries = []
 
-fn cs_monitor_observe_agent_v1(session: text, agent_id: text, pid: i64, screen: [text], now_ms: i64):
+fn cs_monitor_activity_entry_count() -> i64:
+    _cs_activity_entries.len()
+
+fn cs_monitor_activity_cap() -> i64:
+    CS_ACTIVITY_ENTRY_CAP
+
+fn _evict_oldest_activity_if_full(cap: i64):
+    val limit = if cap > 0: cap else: CS_ACTIVITY_ENTRY_CAP
+    while _cs_activity_entries.len() >= limit and _cs_activity_entries.len() > 0:
+        var oldest_idx: i64 = 0
+        var i: i64 = 1
+        while i < _cs_activity_entries.len():
+            val cur = _cs_activity_entries[i]
+            val best = _cs_activity_entries[oldest_idx]
+            if cur.last_change_ms < best.last_change_ms or (cur.last_change_ms == best.last_change_ms and cur.first_seen_ms < best.first_seen_ms):
+                oldest_idx = i
+            i = i + 1
+        var kept: [CsAgentActivityEntry] = []
+        var k: i64 = 0
+        while k < _cs_activity_entries.len():
+            if k != oldest_idx:
+                kept.push(_cs_activity_entries[k])
+            k = k + 1
+        _cs_activity_entries = kept
+
+fn cs_monitor_observe_agent_capped_v1(session: text, agent_id: text, pid: i64, screen: [text], now_ms: i64, cap: i64):
     val key = session + "::" + agent_id
     val cleaned = _clean_screen_lines(screen)
     val joined = cleaned.join("\n")
@@ -108,6 +158,7 @@ fn cs_monitor_observe_agent_v1(session: text, agent_id: text, pid: i64, screen: 
     val line_count = cleaned.len()
     val idx = _find_activity_idx(key)
     if idx < 0:
+        _evict_oldest_activity_if_full(cap)
         _cs_activity_entries.push(CsAgentActivityEntry(
             key: key,
             pid: pid,
@@ -135,7 +186,11 @@ fn cs_monitor_observe_agent_v1(session: text, agent_id: text, pid: i64, screen: 
         last_line_count: line_count
     )
 
+fn cs_monitor_observe_agent_v1(session: text, agent_id: text, pid: i64, screen: [text], now_ms: i64):
+    cs_monitor_observe_agent_capped_v1(session, agent_id, pid, screen, now_ms, CS_ACTIVITY_ENTRY_CAP)
+
 fn cs_monitor_observe_dashboard_v1(d: CsDashboard, agent_session_fn: fn(text, text) -> text, now_ms: i64):
+    var captured_cache: Dict<text, [text]> = {}
     var i: i64 = 0
     while i < d.agents.len():
         val a = d.agents[i]
@@ -143,7 +198,12 @@ fn cs_monitor_observe_dashboard_v1(d: CsDashboard, agent_session_fn: fn(text, te
         if i != d.selected:
             if a.pane_id != "":
                 val sess = agent_session_fn(d.session, a.agent_id)
-                lines = pane_capture(sess, a.pane_id, 60)
+                val cache_key = sess + "::" + a.pane_id
+                if captured_cache.contains_key(cache_key):
+                    lines = captured_cache[cache_key]
+                else:
+                    lines = pane_capture(sess, a.pane_id, 60)
+                    captured_cache[cache_key] = lines
             else:
                 lines = []
         cs_monitor_observe_agent_v1(d.session, a.agent_id, a.pid, lines, now_ms)
@@ -175,6 +235,50 @@ fn _looks_like_dialog(screen: [text]) -> bool:
         return true
     false
 
+fn cs_evidence_status_label(s: CsEvidenceStatus) -> text:
+    match s:
+        case CsEvidenceStatus.Active: "active"
+        case CsEvidenceStatus.WorkingQuiet: "working_quiet"
+        case CsEvidenceStatus.WaitingApproval: "waiting_approval"
+        case CsEvidenceStatus.WaitingDialog: "waiting_dialog"
+        case CsEvidenceStatus.Exited: "exited"
+        case CsEvidenceStatus.Pending: "pending"
+        case CsEvidenceStatus.Starting: "starting"
+        case CsEvidenceStatus.Unknown: "unknown"
+
+# Structured generation/evidence-based classifier:
+#   - Keeps quiet working sessions active/working_quiet when live/heartbeat evidence exists.
+#   - Marks stale telemetry, mismatched generation, or disconnected transport Unknown.
+#   - Never collapses >2.5s text silence alone into "idle".
+fn cs_monitor_classify_evidence_v1(status: text, ev: CsActivityEvidence, screen: [text]) -> (CsEvidenceStatus, text):
+    if status.starts_with("gone") or status.starts_with("exited") or status.starts_with("crashed"):
+        return (CsEvidenceStatus.Exited, "owner_status_exited")
+    if status.starts_with("pending"):
+        return (CsEvidenceStatus.Pending, "owner_status_pending")
+    if ev.expected_generation > 0 and ev.observed_generation > 0 and ev.expected_generation != ev.observed_generation:
+        return (CsEvidenceStatus.Unknown, "stale_generation")
+    if not ev.transport_connected:
+        return (CsEvidenceStatus.Unknown, "transport_disconnected")
+    if ev.stale_after_ms > 0 and ev.telemetry_age_ms > ev.stale_after_ms:
+        return (CsEvidenceStatus.Unknown, "stale_telemetry")
+    if not ev.liveness_known:
+        return (CsEvidenceStatus.Unknown, "liveness_unknown")
+    if not ev.process_alive:
+        return (CsEvidenceStatus.Unknown, "process_not_alive_unconfirmed")
+    if ev.structured_approval:
+        return (CsEvidenceStatus.WaitingApproval, "structured_approval")
+    if _looks_like_dialog(screen):
+        return (CsEvidenceStatus.WaitingDialog, "dialog_detected")
+    if ev.heartbeat_fresh:
+        if ev.screen_silent_ms >= 2500:
+            return (CsEvidenceStatus.WorkingQuiet, "heartbeat_fresh")
+        return (CsEvidenceStatus.Active, "heartbeat_fresh")
+    if ev.waiting_on_children:
+        return (CsEvidenceStatus.WorkingQuiet, "waiting_on_children")
+    if ev.screen_silent_ms >= 2500:
+        return (CsEvidenceStatus.WorkingQuiet, "alive_quiet_never_flattened")
+    (CsEvidenceStatus.Active, "alive_recent_activity")
+
 fn cs_monitor_classify_activity_v1(status: text, entry: CsAgentActivityEntry, screen: [text],
         agent_id: text, pid: i64, now_ms: i64) -> (text, i64):
     if status.starts_with("gone") or status.starts_with("exited") or status.starts_with("crashed"):
@@ -184,16 +288,19 @@ fn cs_monitor_classify_activity_v1(status: text, entry: CsAgentActivityEntry, sc
     if _looks_like_dialog(screen):
         val idle = if entry.last_change_ms > 0 and now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
         return ("waiting_dialog", idle)
-    val gen = if pid > 0: observe_agent_generation(agent_id, pid) else: 0
-    val obs = fold_observation(observer_events(), agent_id, gen, now_ms)
+    val obs_gen = if pid > 0: observe_agent_generation(agent_id, pid) else: 0
+    val obs = fold_observation(observer_events(), agent_id, obs_gen, now_ms)
     val cls = classify(obs.facts, policy_default())
     val lbl = class_label(cls.kind)
+    val idle_ms = if entry.last_change_ms > 0 and now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
     if lbl == "needs_user":
-        val idle = if entry.last_change_ms > 0 and now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
-        return ("waiting_approval", idle)
+        return ("waiting_approval", idle_ms)
+    if lbl == "state unknown":
+        return ("unknown", idle_ms)
+    if lbl == "quiet" or lbl == "waiting on children":
+        return ("active", idle_ms)
     if entry.last_change_ms <= 0 or entry.changes == 0:
         return ("starting", 0)
-    val idle_ms = if now_ms >= entry.last_change_ms: now_ms - entry.last_change_ms else: 0
     if idle_ms < 2500:
         return ("active", idle_ms)
     ("idle", idle_ms)
@@ -333,6 +440,7 @@ fn _matches_target(a: CsAgent, idx: i64, query: text) -> bool:
 fn cs_monitor_collect_rows_v1(d: CsDashboard, target_query: text,
         agent_session_fn: fn(text, text) -> text, table: [CsProcNode], now_ms: i64) -> [CsAgentMonitorRow]:
     var rows: [CsAgentMonitorRow] = []
+    var captured_cache: Dict<text, [text]> = {}
     var i: i64 = 0
     while i < d.agents.len():
         val a = d.agents[i]
@@ -340,15 +448,19 @@ fn cs_monitor_collect_rows_v1(d: CsDashboard, target_query: text,
             i = i + 1
             continue
         var screen: [text] = []
-        if a.pane_id != "":
-            val sess = agent_session_fn(d.session, a.agent_id)
-            screen = pane_capture(sess, a.pane_id, 80)
-        elif i == d.selected:
+        val sess_for_term = agent_session_fn(d.session, a.agent_id)
+        if i == d.selected and d.screen.len() > 0:
             screen = d.screen
+        elif a.pane_id != "":
+            val cache_key = sess_for_term + "::" + a.pane_id
+            if captured_cache.contains_key(cache_key):
+                screen = captured_cache[cache_key]
+            else:
+                screen = pane_capture(sess_for_term, a.pane_id, 80)
+                captured_cache[cache_key] = screen
         cs_monitor_observe_agent_v1(d.session, a.agent_id, a.pid, screen, now_ms)
         val entry = _lookup_activity(d.session, a.agent_id)
         val (act, idle_ms) = cs_monitor_classify_activity_v1(a.status, entry, screen, a.agent_id, a.pid, now_ms)
-        val sess_for_term = agent_session_fn(d.session, a.agent_id)
         val term = cs_monitor_term_info_v1(sess_for_term, a.pane_id, screen)
         val subs = cs_monitor_subagents_for_pid_v1(table, a.pid, a.agent_id)
         val cleaned = _clean_screen_lines(screen)
@@ -481,7 +593,9 @@ fn cs_monitor_screen_text_v1(d: CsDashboard, target_query: text,
     clean.join("\n") + "\n"
 
 export CsAgentActivityEntry, CsProcNode, CsTermSnapshot, CsAgentMonitorRow
-export cs_monitor_reset, cs_monitor_observe_agent_v1, cs_monitor_observe_dashboard_v1
-export cs_monitor_classify_activity_v1, cs_monitor_term_info_v1
+export CS_ACTIVITY_ENTRY_CAP, CsEvidenceStatus, CsActivityEvidence, cs_evidence_status_label
+export cs_monitor_reset, cs_monitor_activity_entry_count, cs_monitor_activity_cap
+export cs_monitor_observe_agent_capped_v1, cs_monitor_observe_agent_v1, cs_monitor_observe_dashboard_v1
+export cs_monitor_classify_evidence_v1, cs_monitor_classify_activity_v1, cs_monitor_term_info_v1
 export cs_monitor_parse_process_table_v1, cs_monitor_process_table_v1, cs_monitor_subagents_for_pid_v1
 export cs_monitor_collect_rows_v1, cs_monitor_format_rows_v1, cs_monitor_report_v1, cs_monitor_screen_text_v1
