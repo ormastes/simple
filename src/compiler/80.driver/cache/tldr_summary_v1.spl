@@ -30,6 +30,9 @@ use std.nogc_sync_mut.io.file_ops.{file_write_bytes,
     file_read_regular_no_follow_bounded_bytes, file_publish_noreplace_raw,
     secure_temp_dir_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_async_mut.sffi.transient.{
+    transient_array_scope_state_v1, transient_scope_begin,
+    transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io.read_only_file_view.{
     PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1,
@@ -688,57 +691,46 @@ fn _tldrp_sort_order_by_key16(keys: [[u8]]) -> [i64]:
         width = width * 2
     if use_a: a else: b
 
-# Encode a batch of module summaries into a sorted, 64-byte-aligned TLDRP1 pack slab.
-# reason: generation is an explicit positive revision integer on the boundary
-@allow(primitive_api)
-pub fn tldr_pack_encode_v1(
-    modules: [TldrPackModuleInputV1],
+fn _tldrp_prepare_one_v1(module_id: text, source: text) -> Result<_TldrPackPreparedMod, text>:
+    if module_id == "":
+        return Err("module-id-empty")
+    val key16 = _tldrp_module_key16(module_id)
+    if key16.len() != 16:
+        return Err("invalid-module-key")
+    val entries = tldr_summary_entries_v1(module_id, source)
+    val body = module_tldr_sections_render_v1(entries)
+    val src_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(source))
+    val sum_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(body))
+    if not _tldrp_hex64_valid(src_hex) or not _tldrp_hex64_valid(sum_hex):
+        return Err("sha256-unavailable")
+    var flags = 0
+    var has_fb = false
+    var needs_cls = false
+    var needs_decl = false
+    for e in entries:
+        if e.starts_with("fallback|"):
+            has_fb = true
+        elif e.starts_with("layout|") or e.starts_with("trait|") or e.starts_with("impl|"):
+            needs_cls = true
+        elif e.starts_with("decl|") or e.starts_with("type|") or e.starts_with("const|"):
+            needs_decl = true
+    if has_fb: flags = flags + TLDRP1_FLAG_HAS_FALLBACK
+    if needs_cls: flags = flags + TLDRP1_FLAG_NEEDS_CLASS_HIR
+    if needs_decl: flags = flags + TLDRP1_FLAG_NEEDS_DECL_HIR
+    Ok(_TldrPackPreparedMod(
+        key16: key16,
+        module_id: module_id,
+        source_sha256: src_hex,
+        summary_digest: sum_hex,
+        entries: entries,
+        flags: flags
+    ))
+
+fn _tldrp_encode_prepared_v1(
+    prepared: [_TldrPackPreparedMod],
+    key16s: [[u8]],
     generation: i64
 ) -> Result<[u8], text>:
-    if generation <= 0:
-        return Err("generation-must-be-positive")
-    var prepared: [_TldrPackPreparedMod] = []
-    var key16s: [[u8]] = []
-    var seen: Dict<text, bool> = {}
-    for m in modules:
-        if m.module_id == "":
-            return Err("module-id-empty")
-        if seen.contains_key(m.module_id):
-            return Err("duplicate-module-id")
-        seen[m.module_id] = true
-        val key16 = _tldrp_module_key16(m.module_id)
-        if key16.len() != 16:
-            return Err("invalid-module-key")
-        val entries = tldr_summary_entries_v1(m.module_id, m.source)
-        val body = module_tldr_sections_render_v1(entries)
-        val src_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(m.source))
-        val sum_hex = _tldrp_strip_sha_prefix(_tldr_sha256_v1(body))
-        if not _tldrp_hex64_valid(src_hex) or not _tldrp_hex64_valid(sum_hex):
-            return Err("sha256-unavailable")
-        var flags = 0
-        var has_fb = false
-        var needs_cls = false
-        var needs_decl = false
-        for e in entries:
-            if e.starts_with("fallback|"):
-                has_fb = true
-            elif e.starts_with("layout|") or e.starts_with("trait|") or e.starts_with("impl|"):
-                needs_cls = true
-            elif e.starts_with("decl|") or e.starts_with("type|") or e.starts_with("const|"):
-                needs_decl = true
-        if has_fb: flags = flags + TLDRP1_FLAG_HAS_FALLBACK
-        if needs_cls: flags = flags + TLDRP1_FLAG_NEEDS_CLASS_HIR
-        if needs_decl: flags = flags + TLDRP1_FLAG_NEEDS_DECL_HIR
-        key16s.push(key16)
-        prepared.push(_TldrPackPreparedMod(
-            key16: key16,
-            module_id: m.module_id,
-            source_sha256: src_hex,
-            summary_digest: sum_hex,
-            entries: entries,
-            flags: flags
-        ))
-
     val order = _tldrp_sort_order_by_key16(key16s)
 
     var intern = _TldrPackIntern.empty()
@@ -813,6 +805,29 @@ pub fn tldr_pack_encode_v1(
         return Err("digest-trailer-length-mismatch")
     enc_buf.append(trailer)
     Ok(enc_buf.bytes)
+
+# Encode a batch of module summaries into a sorted, 64-byte-aligned TLDRP1 pack slab.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn tldr_pack_encode_v1(
+    modules: [TldrPackModuleInputV1],
+    generation: i64
+) -> Result<[u8], text>:
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+    var prepared: [_TldrPackPreparedMod] = []
+    var key16s: [[u8]] = []
+    var seen: Dict<text, bool> = {}
+    for m in modules:
+        if m.module_id == "":
+            return Err("module-id-empty")
+        if seen.contains_key(m.module_id):
+            return Err("duplicate-module-id")
+        seen[m.module_id] = true
+        val pm = _tldrp_prepare_one_v1(m.module_id, m.source)?
+        key16s.push(pm.key16)
+        prepared.push(pm)
+    _tldrp_encode_prepared_v1(prepared, key16s, generation)
 
 fn _tldrp_parse_header_buf(hdr: [u8], total_size: i64) -> Result<TldrPackViewV1, text>:
     if total_size < TLDRP1_MIN_BYTES_V1 or total_size > TLDRP1_MAX_BYTES_V1 or hdr.len() < TLDRP1_HEADER_BYTES_V1:
@@ -1075,6 +1090,225 @@ pub fn tldr_pack_seal_v1(
                         return Err("tldrp1-concurrent-read-failed")
             Err("tldrp1-publish-failed")
 
+fn _tldrp_prepare_path_scoped_v1(module_id: text, file_path: text) -> Result<_TldrPackPreparedMod?, text>:
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val src = file_read(file_path)
+        if src == "":
+            val ended_empty = transient_scope_end()
+            if not ended_empty:
+                return Err("transient-scope-end-failed")
+            return Ok(None)
+        val res = _tldrp_prepare_one_v1(module_id, src)
+        val paused = transient_scope_pause()
+        match res:
+            case Err(err_msg):
+                var err_out: text = err_msg
+                val ok_e = paused and transient_promote(err_out)
+                val ended = transient_scope_end()
+                if not ok_e or not ended:
+                    return Err("transient-promote-failed")
+                return Err(err_out)
+            case Ok(pm):
+                var p_key16: [u8] = pm.key16
+                var p_mid: text = pm.module_id
+                var p_src: text = pm.source_sha256
+                var p_sum: text = pm.summary_digest
+                var p_entries: [text] = pm.entries
+                val p_flags: i64 = pm.flags
+                val ok_p = (paused and
+                    transient_promote(p_key16) and
+                    transient_promote(p_mid) and
+                    transient_promote(p_src) and
+                    transient_promote(p_sum) and
+                    transient_promote(p_entries))
+                val ended = transient_scope_end()
+                if not ok_p or not ended:
+                    return Err("transient-promote-failed")
+                return Ok(Some(_TldrPackPreparedMod(
+                    key16: p_key16,
+                    module_id: p_mid,
+                    source_sha256: p_src,
+                    summary_digest: p_sum,
+                    entries: p_entries,
+                    flags: p_flags
+                )))
+    val src = file_read(file_path)
+    if src == "":
+        return Ok(None)
+    Ok(Some(_tldrp_prepare_one_v1(module_id, src)?))
+
+fn _tldrp_stage_prepared_body_v1(
+    root_dir: text,
+    rel_path: text,
+    prepared: [_TldrPackPreparedMod],
+    key16s: [[u8]],
+    generation: i64
+) -> (bool, text, text, text, text):
+    val enc_r = _tldrp_encode_prepared_v1(prepared, key16s, generation)
+    if enc_r.is_err():
+        return (false, "", "", "", enc_r.unwrap_err())
+    val encoded = enc_r.unwrap()
+    val ver_r = tldr_pack_open_bytes_v1(encoded)
+    if ver_r.is_err():
+        return (false, "", "", "", ver_r.unwrap_err())
+    val verified = ver_r.unwrap()
+    val dest = "{root_dir}/{rel_path}"
+    val slash = dest.rfind("/")
+    val parent = if slash > 0: dest.substring(0, slash) else: root_dir
+    if not dir_create_all(parent):
+        return (false, "", "", "", "tldrp1-dir-create-failed")
+    match file_read_regular_no_follow_bounded_bytes(dest, TLDRP1_MAX_BYTES_V1):
+        case Ok(existing):
+            val parsed_existing = tldr_pack_open_bytes_v1(existing)
+            if parsed_existing.is_ok() and parsed_existing.unwrap().content_digest == verified.content_digest:
+                return (true, verified.content_digest, "", "", "")
+            return (false, "", "", "", "tldrp1-backing-collision")
+        case Err(_):
+            val stage_dir = secure_temp_dir_raw(parent, "tldrp1-stage")
+            if stage_dir == "":
+                return (false, "", "", "", "tldrp1-stage-dir-failed")
+            val staged = "{stage_dir}/pack.tldrp1"
+            if not file_write_bytes(staged, encoded):
+                dir_remove(stage_dir, true)
+                return (false, "", "", "", "tldrp1-stage-write-failed")
+            (false, verified.content_digest, stage_dir, staged, "")
+
+fn _tldrp_stage_prepared_scoped_v1(
+    root_dir: text,
+    rel_path: text,
+    prepared: [_TldrPackPreparedMod],
+    key16s: [[u8]],
+    generation: i64
+) -> Result<(bool, text, text, text), text>:
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val (already, d, sdir, sfile, emsg) = _tldrp_stage_prepared_body_v1(
+            root_dir, rel_path, prepared, key16s, generation)
+        val paused = transient_scope_pause()
+        if emsg != "":
+            var err_out: text = emsg
+            val ok_e = paused and transient_promote(err_out)
+            val ended = transient_scope_end()
+            if not ok_e or not ended:
+                return Err("transient-promote-failed")
+            return Err(err_out)
+        var d_out: text = d
+        var sd_out: text = sdir
+        var sf_out: text = sfile
+        val ok_d = paused and transient_promote(d_out)
+        val ok_s = if already: true else: (ok_d and transient_promote(sd_out) and transient_promote(sf_out))
+        if not already and (not paused or not ok_d or not ok_s):
+            # Remove the staged temp dir before reclaiming the scope if promotion failed.
+            dir_remove(sdir, true)
+        val ended = transient_scope_end()
+        if not paused or not ok_d or not ok_s or not ended:
+            return Err("transient-promote-failed")
+        return Ok((already, d_out, sd_out, sf_out))
+    val (already, d, sdir, sfile, emsg) = _tldrp_stage_prepared_body_v1(
+        root_dir, rel_path, prepared, key16s, generation)
+    if emsg != "":
+        return Err(emsg)
+    Ok((already, d, sdir, sfile))
+
+fn _tldrp_publish_staged_body_v1(
+    dest: text,
+    stage_dir: text,
+    staged: text,
+    expected_digest: text
+) -> Result<text, text>:
+    match file_read_regular_no_follow_bounded_bytes(staged, TLDRP1_MAX_BYTES_V1):
+        case Err(_):
+            dir_remove(stage_dir, true)
+            return Err("tldrp1-stage-readback-failed")
+        case Ok(rb):
+            val rb_parsed = tldr_pack_open_bytes_v1(rb)
+            if rb_parsed.is_err() or rb_parsed.unwrap().content_digest != expected_digest:
+                dir_remove(stage_dir, true)
+                return Err("tldrp1-stage-verify-failed")
+    val pub_status = file_publish_noreplace_raw(staged, dest)
+    dir_remove(stage_dir, true)
+    if pub_status == 1:
+        return Ok(expected_digest)
+    if pub_status == 0:
+        match file_read_regular_no_follow_bounded_bytes(dest, TLDRP1_MAX_BYTES_V1):
+            case Ok(existing2):
+                val p2 = tldr_pack_open_bytes_v1(existing2)
+                if p2.is_ok() and p2.unwrap().content_digest == expected_digest:
+                    return Ok(expected_digest)
+                return Err("tldrp1-concurrent-mismatch")
+            case Err(_):
+                return Err("tldrp1-concurrent-read-failed")
+    Err("tldrp1-publish-failed")
+
+fn _tldrp_publish_staged_scoped_v1(
+    dest: text,
+    stage_dir: text,
+    staged: text,
+    expected_digest: text
+) -> Result<text, text>:
+    if transient_array_scope_state_v1() == 0 and transient_scope_begin():
+        val res = _tldrp_publish_staged_body_v1(dest, stage_dir, staged, expected_digest)
+        val paused = transient_scope_pause()
+        match res:
+            case Err(err_msg):
+                var err_out: text = err_msg
+                val ok_e = paused and transient_promote(err_out)
+                val ended = transient_scope_end()
+                if not ok_e or not ended:
+                    return Err("transient-promote-failed")
+                return Err(err_out)
+            case Ok(dig):
+                var dig_out: text = dig
+                val ok_d = paused and transient_promote(dig_out)
+                val ended = transient_scope_end()
+                if not ok_d or not ended:
+                    return Err("transient-promote-failed")
+                return Ok(dig_out)
+    _tldrp_publish_staged_body_v1(dest, stage_dir, staged, expected_digest)
+
+# Atomically publish a TLDRP1 pack slab from on-disk module paths using one
+# transient scope per module plus separate encode/stage and readback/publish
+# scopes so coordinator peak RSS stays bounded on large closures.
+# reason: generation is an explicit positive revision integer on the boundary
+@allow(primitive_api)
+pub fn tldr_pack_seal_paths_v1(
+    root_dir: text,
+    rel_path: text,
+    module_ids: [text],
+    file_paths: [text],
+    generation: i64
+) -> Result<text, text>:
+    if root_dir == "" or rel_path == "":
+        return Err("invalid-seal-path")
+    if generation <= 0:
+        return Err("generation-must-be-positive")
+    if module_ids.len() != file_paths.len():
+        return Err("module-path-count-mismatch")
+    var prepared: [_TldrPackPreparedMod] = []
+    var key16s: [[u8]] = []
+    var seen: Dict<text, bool> = {}
+    var i: i64 = 0
+    while i < module_ids.len():
+        val mid = module_ids[i]
+        val fpath = file_paths[i]
+        if mid == "":
+            return Err("module-id-empty")
+        if seen.contains_key(mid):
+            return Err("duplicate-module-id")
+        seen[mid] = true
+        val opt_pm = _tldrp_prepare_path_scoped_v1(mid, fpath)?
+        if val Some(pm) = opt_pm:
+            key16s.push(pm.key16)
+            prepared.push(pm)
+        i = i + 1
+    if prepared.len() == 0:
+        return Err("tldrp1-empty-modules")
+    val staged_r = _tldrp_stage_prepared_scoped_v1(
+        root_dir, rel_path, prepared, key16s, generation)?
+    if staged_r.0:
+        return Ok(staged_r.1)
+    val dest = "{root_dir}/{rel_path}"
+    _tldrp_publish_staged_scoped_v1(dest, staged_r.2, staged_r.3, staged_r.1)
+
 fn _tldrp_read_slice(pack: TldrPackViewV1, off: i64, length: i64) -> Result<[u8], text>:
     if not pack.valid or off < 0 or length < 0 or off + length > pack.payload_end:
         return Err("truncated-or-out-of-bounds")
@@ -1227,7 +1461,7 @@ export TLDRP1_TRAILER_DIGEST_BYTES_V1, TLDRP1_MAX_BYTES_V1, TLDRP1_MIN_BYTES_V1
 export TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR, TLDRP1_FLAG_NEEDS_DECL_HIR
 export TldrPackModuleInputV1, TldrPackPortV1, TldrPackViewV1, TldrPackLookupResultV1
 export tldr_pack_port_custom_v1, tldr_pack_port_live_v1
-export tldr_pack_encode_v1, tldr_pack_seal_v1
+export tldr_pack_encode_v1, tldr_pack_seal_v1, tldr_pack_seal_paths_v1
 export tldr_pack_open_bytes_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1
 export tldr_pack_lookup_v1, tldr_pack_render_module_v1
 export tldr_summary_fallback_count_v1, tldr_summary_path_v1, tldr_summary_entries_v1
