@@ -1,0 +1,538 @@
+# std.game.web_shell — Simple Web Game Window Shell, ViewModel & Command Bridge
+#
+# Pure contract (zero I/O, zero SFFI) covering A03 & A04:
+# Typed screen states, modal focus save/restore, event-driven HUD deltas,
+# accessibility/WCAG 2.2 AA settings (up to 200% text scale, high contrast,
+# reduced motion <= 60ms, 44x44px touch targets), and gui_guide.md compliant
+# HTML/CSS shell rendering with embedded data-viewport-slot composition.
+
+use std.common.game.actions.{DeviceKind}
+use std.common.game.render_provider.{
+    RenderQualityPreset, render_quality_preset_name
+}
+use std.common.ui.viewport_slot.{
+    ViewportColorSpace, ViewportRect, ViewportSlotRegistry
+}
+
+enum GameScreenMode:
+    Library
+    TitleMenu
+    Playing
+    Paused
+    Settings
+    Results
+    ErrorScreen
+
+enum GameShellTheme:
+    AquaLight
+    AquaDark
+    LiquidLight
+    LiquidDark
+
+enum GameUiCommand:
+    StartGame(game_id: text)
+    Pause
+    Resume
+    Restart
+    OpenSettings
+    CloseModal
+    SetMasterVolume(level: f64)
+    SetHighContrast(enabled: bool)
+    SetReducedMotion(enabled: bool)
+    SetRenderPreset(preset: RenderQualityPreset)
+    SetTextScalePct(scale_pct: i64)
+    ToggleFullscreen
+    SelectAssist(enabled: bool)
+    RetryAfterError
+    BackToLibrary
+    Quit
+    FocusNext
+    FocusPrev
+    ActivateFocused
+
+struct GameUiSettings:
+    master_volume: f64
+    effects_volume: f64
+    music_volume: f64
+    high_contrast: bool
+    reduced_motion: bool
+    assist_enabled: bool
+    fullscreen: bool
+    theme: GameShellTheme
+    render_preset: RenderQualityPreset
+    text_scale_pct: i64
+
+impl GameUiSettings:
+    static fn default() -> GameUiSettings:
+        GameUiSettings(
+            master_volume: 1.0,
+            effects_volume: 1.0,
+            music_volume: 0.7,
+            high_contrast: false,
+            reduced_motion: false,
+            assist_enabled: false,
+            fullscreen: false,
+            theme: GameShellTheme.AquaLight,
+            render_preset: RenderQualityPreset.SoftwareDesktop,
+            text_scale_pct: 100
+        )
+
+struct GameHudDelta:
+    rev: i64
+    score: i64
+    objective: text
+    timer_ms: i64
+    device_hint: text
+    status_banner: text
+    caption_text: text
+    screen_mode: GameScreenMode
+    modal_open: bool
+    touch_controls_visible: bool
+
+struct GameUiViewModel:
+    title: text
+    game_id: text
+    screen_mode: GameScreenMode
+    hud: GameHudDelta
+    settings: GameUiSettings
+    focus_ids: [text]
+    focused_index: i64
+    saved_focus_before_modal: i64
+    previous_mode_before_settings: GameScreenMode
+    error_message: text
+    active_device: DeviceKind
+    viewport_slot_ids: [text]
+    quit_requested: bool
+    restart_requested: bool
+
+fn game_screen_mode_name(mode: GameScreenMode) -> text:
+    match mode:
+        case GameScreenMode.Library: "library"
+        case GameScreenMode.TitleMenu: "title_menu"
+        case GameScreenMode.Playing: "playing"
+        case GameScreenMode.Paused: "paused"
+        case GameScreenMode.Settings: "settings"
+        case GameScreenMode.Results: "results"
+        case GameScreenMode.ErrorScreen: "error"
+
+fn game_shell_theme_name(theme: GameShellTheme) -> text:
+    match theme:
+        case GameShellTheme.AquaLight: "aqua_light"
+        case GameShellTheme.AquaDark: "aqua_dark"
+        case GameShellTheme.LiquidLight: "liquid_light"
+        case GameShellTheme.LiquidDark: "liquid_dark"
+
+fn _device_hint(dev: DeviceKind) -> text:
+    match dev:
+        case DeviceKind.Keyboard: "WASD/Arrows Move | Space Jump | E Interact | Esc Pause"
+        case DeviceKind.Controller: "Left Stick Move | A Jump | X Interact | Start Pause"
+        case DeviceKind.Touch: "Touch Pad Move | Jump | Interact | Pause"
+
+fn _clamp_unit(v: f64) -> f64:
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    v
+
+fn _clamp_text_scale(pct: i64) -> i64:
+    if pct < 100:
+        return 100
+    if pct > 200:
+        return 200
+    pct
+
+fn _focus_ids_for_mode(mode: GameScreenMode) -> [text]:
+    match mode:
+        case GameScreenMode.Library: ["btn-play", "btn-settings", "btn-quit"]
+        case GameScreenMode.TitleMenu: ["btn-start", "btn-settings", "btn-back"]
+        case GameScreenMode.Playing: ["btn-pause", "viewport-primary"]
+        case GameScreenMode.Paused: ["btn-resume", "btn-restart", "btn-settings", "btn-back"]
+        case GameScreenMode.Settings: ["chk-contrast", "chk-reduced-motion", "chk-assist", "rng-volume", "btn-close-modal"]
+        case GameScreenMode.Results: ["btn-restart", "btn-back"]
+        case GameScreenMode.ErrorScreen: ["btn-retry", "btn-back"]
+
+fn _is_modal_mode(mode: GameScreenMode) -> bool:
+    mode == GameScreenMode.Paused or mode == GameScreenMode.Settings or mode == GameScreenMode.ErrorScreen
+
+fn _theme_well_bg(theme: GameShellTheme, high_contrast: bool) -> text:
+    if high_contrast:
+        return "#000000"
+    match theme:
+        case GameShellTheme.AquaLight: "#FFFFFF"
+        case GameShellTheme.AquaDark: "#1E1E20"
+        case GameShellTheme.LiquidLight: "#FCFDFE"
+        case GameShellTheme.LiquidDark: "#0D1322"
+
+fn _theme_text_primary(theme: GameShellTheme, high_contrast: bool) -> text:
+    if high_contrast:
+        return "#FFFFFF"
+    match theme:
+        case GameShellTheme.AquaLight: "#1D1D1F"
+        case GameShellTheme.AquaDark: "#F5F5F7"
+        case GameShellTheme.LiquidLight: "#0F172A"
+        case GameShellTheme.LiquidDark: "#F1F5F9"
+
+fn _theme_accent(theme: GameShellTheme) -> text:
+    match theme:
+        case GameShellTheme.AquaLight: "#007AFF"
+        case GameShellTheme.AquaDark: "#0A84FF"
+        case GameShellTheme.LiquidLight: "#0071E3"
+        case GameShellTheme.LiquidDark: "#38BDF8"
+
+fn _css_radius(theme: GameShellTheme) -> text:
+    match theme:
+        case GameShellTheme.AquaLight: "12px"
+        case GameShellTheme.AquaDark: "12px"
+        case GameShellTheme.LiquidLight: "22px"
+        case GameShellTheme.LiquidDark: "22px"
+
+class GameWebShellBridge:
+    window_id: text
+    session_id: text
+    view_model: GameUiViewModel
+    viewports: ViewportSlotRegistry
+
+impl GameWebShellBridge:
+    static fn new(window_id: text, game_id: text, title: text) -> GameWebShellBridge:
+        val start_mode = GameScreenMode.TitleMenu
+        val initial_hud = GameHudDelta(
+            rev: 1,
+            score: 0,
+            objective: "",
+            timer_ms: 0,
+            device_hint: _device_hint(DeviceKind.Keyboard),
+            status_banner: "",
+            caption_text: "",
+            screen_mode: start_mode,
+            modal_open: false,
+            touch_controls_visible: false
+        )
+        val vm = GameUiViewModel(
+            title: title,
+            game_id: game_id,
+            screen_mode: start_mode,
+            hud: initial_hud,
+            settings: GameUiSettings.default(),
+            focus_ids: _focus_ids_for_mode(start_mode),
+            focused_index: 0,
+            saved_focus_before_modal: 0,
+            previous_mode_before_settings: start_mode,
+            error_message: "",
+            active_device: DeviceKind.Keyboard,
+            viewport_slot_ids: [],
+            quit_requested: false,
+            restart_requested: false
+        )
+        GameWebShellBridge(
+            window_id: window_id,
+            session_id: "session:" + game_id,
+            view_model: vm,
+            viewports: ViewportSlotRegistry.new()
+        )
+
+    me bind_viewport(slot_id: text, rect: ViewportRect) -> i64:
+        self.bind_viewport_for_player(slot_id, 0, rect, "software")
+
+    me bind_viewport_for_player(slot_id: text, player_index: i64, rect: ViewportRect, backend_name: text) -> i64:
+        val surface_gen = self.viewports.register_slot(
+            slot_id,
+            self.window_id,
+            self.session_id,
+            player_index,
+            rect,
+            ViewportColorSpace.Srgb,
+            backend_name
+        )
+        var found = false
+        var i: i64 = 0
+        while i < self.view_model.viewport_slot_ids.len():
+            if self.view_model.viewport_slot_ids[i] == slot_id:
+                found = true
+            i = i + 1
+        if not found:
+            self.view_model.viewport_slot_ids.push(slot_id)
+        surface_gen
+
+    me _set_mode(next_mode: GameScreenMode, save_focus: bool):
+        if save_focus and not _is_modal_mode(self.view_model.screen_mode):
+            self.view_model.saved_focus_before_modal = self.view_model.focused_index
+        self.view_model.screen_mode = next_mode
+        self.view_model.focus_ids = _focus_ids_for_mode(next_mode)
+        if not _is_modal_mode(next_mode):
+            val max_idx = self.view_model.focus_ids.len() - 1
+            if max_idx < 0:
+                self.view_model.focused_index = 0
+            elif self.view_model.saved_focus_before_modal <= max_idx:
+                self.view_model.focused_index = self.view_model.saved_focus_before_modal
+            else:
+                self.view_model.focused_index = 0
+        else:
+            self.view_model.focused_index = 0
+        var h = self.view_model.hud
+        h.rev = h.rev + 1
+        h.screen_mode = next_mode
+        h.modal_open = _is_modal_mode(next_mode)
+        self.view_model.hud = h
+
+    fn consumes_gameplay_input() -> bool:
+        self.view_model.screen_mode != GameScreenMode.Playing
+
+    fn focused_control_id() -> text:
+        val n = self.view_model.focus_ids.len()
+        if n == 0:
+            return ""
+        val idx = self.view_model.focused_index
+        if idx < 0 or idx >= n:
+            return self.view_model.focus_ids[0]
+        self.view_model.focus_ids[idx]
+
+    me dispatch_command(cmd: GameUiCommand) -> bool:
+        match cmd:
+            case GameUiCommand.StartGame(gid):
+                if gid != "":
+                    self.view_model.game_id = gid
+                self.view_model.error_message = ""
+                self.view_model.restart_requested = false
+                self._set_mode(GameScreenMode.Playing, false)
+                true
+            case GameUiCommand.Pause:
+                if self.view_model.screen_mode == GameScreenMode.Playing:
+                    self._set_mode(GameScreenMode.Paused, true)
+                    return true
+                false
+            case GameUiCommand.Resume:
+                if self.view_model.screen_mode == GameScreenMode.Paused:
+                    self._set_mode(GameScreenMode.Playing, false)
+                    return true
+                false
+            case GameUiCommand.Restart:
+                self.view_model.restart_requested = true
+                self.view_model.error_message = ""
+                self._set_mode(GameScreenMode.Playing, false)
+                true
+            case GameUiCommand.OpenSettings:
+                if self.view_model.screen_mode != GameScreenMode.Settings:
+                    self.view_model.previous_mode_before_settings = self.view_model.screen_mode
+                    self._set_mode(GameScreenMode.Settings, true)
+                true
+            case GameUiCommand.CloseModal:
+                if self.view_model.screen_mode == GameScreenMode.Settings:
+                    self._set_mode(self.view_model.previous_mode_before_settings, false)
+                    return true
+                if self.view_model.screen_mode == GameScreenMode.Paused:
+                    self._set_mode(GameScreenMode.Playing, false)
+                    return true
+                false
+            case GameUiCommand.SetMasterVolume(level):
+                var st = self.view_model.settings
+                st.master_volume = _clamp_unit(level)
+                self.view_model.settings = st
+                true
+            case GameUiCommand.SetHighContrast(enabled):
+                var st = self.view_model.settings
+                st.high_contrast = enabled
+                self.view_model.settings = st
+                true
+            case GameUiCommand.SetReducedMotion(enabled):
+                var st = self.view_model.settings
+                st.reduced_motion = enabled
+                self.view_model.settings = st
+                true
+            case GameUiCommand.SetRenderPreset(preset):
+                var st = self.view_model.settings
+                st.render_preset = preset
+                self.view_model.settings = st
+                true
+            case GameUiCommand.SetTextScalePct(scale_pct):
+                var st = self.view_model.settings
+                st.text_scale_pct = _clamp_text_scale(scale_pct)
+                self.view_model.settings = st
+                true
+            case GameUiCommand.ToggleFullscreen:
+                var st = self.view_model.settings
+                st.fullscreen = not st.fullscreen
+                self.view_model.settings = st
+                true
+            case GameUiCommand.SelectAssist(enabled):
+                var st = self.view_model.settings
+                st.assist_enabled = enabled
+                self.view_model.settings = st
+                true
+            case GameUiCommand.RetryAfterError:
+                self.view_model.error_message = ""
+                self.view_model.restart_requested = true
+                self._set_mode(GameScreenMode.Playing, false)
+                true
+            case GameUiCommand.BackToLibrary:
+                self.view_model.error_message = ""
+                self._set_mode(GameScreenMode.Library, false)
+                true
+            case GameUiCommand.Quit:
+                self.view_model.quit_requested = true
+                true
+            case GameUiCommand.FocusNext:
+                val n = self.view_model.focus_ids.len()
+                if n > 0:
+                    self.view_model.focused_index = (self.view_model.focused_index + 1) % n
+                true
+            case GameUiCommand.FocusPrev:
+                val n = self.view_model.focus_ids.len()
+                if n > 0:
+                    self.view_model.focused_index = (self.view_model.focused_index + n - 1) % n
+                true
+            case GameUiCommand.ActivateFocused:
+                val cid = self.focused_control_id()
+                if cid == "btn-start" or cid == "btn-play":
+                    return self.dispatch_command(GameUiCommand.StartGame(self.view_model.game_id))
+                if cid == "btn-resume":
+                    return self.dispatch_command(GameUiCommand.Resume)
+                if cid == "btn-pause":
+                    return self.dispatch_command(GameUiCommand.Pause)
+                if cid == "btn-restart":
+                    return self.dispatch_command(GameUiCommand.Restart)
+                if cid == "btn-settings":
+                    return self.dispatch_command(GameUiCommand.OpenSettings)
+                if cid == "btn-close-modal":
+                    return self.dispatch_command(GameUiCommand.CloseModal)
+                if cid == "btn-retry":
+                    return self.dispatch_command(GameUiCommand.RetryAfterError)
+                if cid == "btn-back":
+                    return self.dispatch_command(GameUiCommand.BackToLibrary)
+                if cid == "btn-quit":
+                    return self.dispatch_command(GameUiCommand.Quit)
+                false
+
+    me set_error(msg: text):
+        self.view_model.error_message = msg
+        var h = self.view_model.hud
+        h.status_banner = msg
+        self.view_model.hud = h
+        self._set_mode(GameScreenMode.ErrorScreen, true)
+
+    me set_results(banner: text):
+        var h = self.view_model.hud
+        h.status_banner = banner
+        self.view_model.hud = h
+        self._set_mode(GameScreenMode.Results, false)
+
+    me sync_hud_snapshot(
+        score: i64,
+        objective: text,
+        timer_ms: i64,
+        caption: text,
+        device: DeviceKind
+    ) -> GameHudDelta?:
+        val old = self.view_model.hud
+        val hint = _device_hint(device)
+        val touch_vis = (device == DeviceKind.Touch)
+        val modal_open = _is_modal_mode(self.view_model.screen_mode)
+        val changed = (
+            old.score != score or
+            old.objective != objective or
+            old.timer_ms != timer_ms or
+            old.caption_text != caption or
+            old.device_hint != hint or
+            old.touch_controls_visible != touch_vis or
+            old.modal_open != modal_open or
+            old.screen_mode != self.view_model.screen_mode
+        )
+        if not changed:
+            return None
+        self.view_model.active_device = device
+        val next_delta = GameHudDelta(
+            rev: old.rev + 1,
+            score: score,
+            objective: objective,
+            timer_ms: timer_ms,
+            device_hint: hint,
+            status_banner: old.status_banner,
+            caption_text: caption,
+            screen_mode: self.view_model.screen_mode,
+            modal_open: modal_open,
+            touch_controls_visible: touch_vis
+        )
+        self.view_model.hud = next_delta
+        Some(next_delta)
+
+    fn render_shell_css() -> text:
+        val theme = self.view_model.settings.theme
+        val hc = self.view_model.settings.high_contrast
+        val well = _theme_well_bg(theme, hc)
+        val fg = _theme_text_primary(theme, hc)
+        val accent = _theme_accent(theme)
+        val radius = _css_radius(theme)
+        val anim_ms = if self.view_model.settings.reduced_motion: "60ms" else: "160ms"
+        val scale_pct = self.view_model.settings.text_scale_pct.to_text() + "%"
+        val lb = r"{"
+        val rb = r"}"
+        var css = ":root " + lb + " --app-content-well: " + well + "; --color-text-primary: " + fg + "; --color-accent: " + accent + "; --radius-lg: " + radius + "; --motion-duration: " + anim_ms + "; " + rb + "\n"
+        css = css + "body " + lb + " font-size: " + scale_pct + "; color: var(--color-text-primary); background: var(--app-content-well); margin: 0; " + rb + "\n"
+        css = css + ".wm-titlebar " + lb + " border-radius: var(--radius-lg) var(--radius-lg) 0 0; display: flex; justify-content: space-between; padding: 8px 12px; " + rb + "\n"
+        css = css + ".wm-control " + lb + " min-width: 24px; min-height: 24px; margin-left: 8px; " + rb + "\n"
+        css = css + ".game-viewport " + lb + " background: var(--app-content-well); backdrop-filter: none; " + rb + "\n"
+        css = css + ".game-touch-btn " + lb + " min-width: 44px; min-height: 44px; " + rb + "\n"
+        css = css + ":focus-visible " + lb + " outline: 2px solid var(--color-accent); outline-offset: 2px; " + rb + "\n"
+        css = css + "@media (prefers-reduced-motion: reduce) " + lb + " * " + lb + " transition-duration: 60ms !important; " + rb + " " + rb + "\n"
+        css
+
+    fn render_shell_html() -> text:
+        val vm = self.view_model
+        val mode_name = game_screen_mode_name(vm.screen_mode)
+        var html = "<div class=\"game-shell\" data-theme=\"" + game_shell_theme_name(vm.settings.theme) + "\" data-mode=\"" + mode_name + "\" data-preset=\"" + render_quality_preset_name(vm.settings.render_preset) + "\">\n"
+        html = html + "  <header class=\"wm-titlebar\" role=\"banner\">\n"
+        html = html + "    <span class=\"wm-title\">" + vm.title + "</span>\n"
+        html = html + "    <div class=\"wm-controls\" aria-label=\"Window controls\">\n"
+        html = html + "      <button class=\"wm-control\" aria-label=\"Minimize\" data-action=\"minimize\">─</button>\n"
+        html = html + "      <button class=\"wm-control\" aria-label=\"Maximize\" data-action=\"maximize\">□</button>\n"
+        html = html + "      <button class=\"wm-control\" aria-label=\"Close\" data-action=\"close\">×</button>\n"
+        html = html + "    </div>\n"
+        html = html + "  </header>\n"
+        html = html + "  <main class=\"game-viewport-grid\" role=\"main\">\n"
+        var si: i64 = 0
+        while si < vm.viewport_slot_ids.len():
+            val sid = vm.viewport_slot_ids[si]
+            html = html + "    <div class=\"game-viewport\" data-viewport-slot=\"" + sid + "\" role=\"img\" aria-label=\"Game viewport " + sid + "\" tabindex=\"0\"></div>\n"
+            si = si + 1
+        html = html + "  </main>\n"
+        html = html + "  <section class=\"game-hud\" role=\"status\" aria-live=\"polite\">\n"
+        html = html + "    <span class=\"hud-score\">Score: " + vm.hud.score.to_text() + "</span>\n"
+        html = html + "    <span class=\"hud-objective\">" + vm.hud.objective + "</span>\n"
+        html = html + "    <span class=\"hud-hint\">" + vm.hud.device_hint + "</span>\n"
+        if vm.hud.caption_text != "":
+            html = html + "    <span class=\"hud-caption\" role=\"region\" aria-label=\"Audio caption\">" + vm.hud.caption_text + "</span>\n"
+        html = html + "  </section>\n"
+        if vm.hud.touch_controls_visible:
+            html = html + "  <div class=\"game-touch-controls\" role=\"group\" aria-label=\"Touch controls\">\n"
+            html = html + "    <button class=\"game-touch-btn\" aria-label=\"Move\">Move</button>\n"
+            html = html + "    <button class=\"game-touch-btn\" aria-label=\"Jump\">Jump</button>\n"
+            html = html + "    <button class=\"game-touch-btn\" aria-label=\"Interact\">Act</button>\n"
+            html = html + "    <button class=\"game-touch-btn\" aria-label=\"Pause\">Pause</button>\n"
+            html = html + "  </div>\n"
+        if vm.screen_mode == GameScreenMode.Paused:
+            html = html + "  <div class=\"game-modal\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Paused\">\n"
+            html = html + "    <button id=\"btn-resume\">Resume</button>\n"
+            html = html + "    <button id=\"btn-restart\">Restart</button>\n"
+            html = html + "    <button id=\"btn-settings\">Settings</button>\n"
+            html = html + "    <button id=\"btn-back\">Library</button>\n"
+            html = html + "  </div>\n"
+        elif vm.screen_mode == GameScreenMode.Settings:
+            html = html + "  <div class=\"game-modal\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Settings\">\n"
+            html = html + "    <button id=\"chk-contrast\">High Contrast</button>\n"
+            html = html + "    <button id=\"chk-reduced-motion\">Reduced Motion</button>\n"
+            html = html + "    <button id=\"chk-assist\">Assist Mode</button>\n"
+            html = html + "    <button id=\"btn-close-modal\">Close</button>\n"
+            html = html + "  </div>\n"
+        elif vm.screen_mode == GameScreenMode.ErrorScreen:
+            html = html + "  <div class=\"game-modal\" role=\"alertdialog\" aria-modal=\"true\" aria-label=\"Error\">\n"
+            html = html + "    <p>" + vm.error_message + "</p>\n"
+            html = html + "    <button id=\"btn-retry\">Retry</button>\n"
+            html = html + "    <button id=\"btn-back\">Back</button>\n"
+            html = html + "  </div>\n"
+        html = html + "</div>\n"
+        html
+
+export GameScreenMode, GameShellTheme, GameUiCommand
+export GameUiSettings, GameHudDelta, GameUiViewModel
+export game_screen_mode_name, game_shell_theme_name
+export GameWebShellBridge

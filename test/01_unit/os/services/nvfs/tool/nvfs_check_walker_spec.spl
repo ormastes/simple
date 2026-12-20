@@ -1,0 +1,71 @@
+# @cover src/os/services/nvfs/tool/nvfs_check.spl
+use std.spec.{describe, it, expect}
+use os.services.nvfs.tool.nvfs_check.{
+    NvfsCheckOpts,
+    SuperblockReplicaSnap,
+    CheckpointSlotSnap,
+    PmapExtentSnap,
+    ReflinkEntrySnap,
+    IntentLogRecordSnap,
+    NvfsCheckSnapshot,
+    nvfs_check_run,
+    nvfs_check_exit_code
+}
+
+describe "NVFS 5-phase offline integrity walker (C11)":
+    it "returns exit 0 on a consistent snapshot":
+        val opts = NvfsCheckOpts(path: "disk0", verbose: false, check_checksums: true, check_refcount: true)
+        val snap = NvfsCheckSnapshot(
+            live_arena_ids: [1, 2],
+            ring_capacity: 16,
+            last_checkpoint_gen: 11,
+            checkpoint_lsn: 5,
+            superblocks: [SuperblockReplicaSnap(replica_id: 0, magic: "NVFS0003", generation: 11, stored_crc: 77u32, computed_crc: 77u32)],
+            checkpoints: [
+                CheckpointSlotSnap(slot_index: 0, generation: 10, stored_crc: 1u32, computed_crc: 1u32, arena_ids: [1]),
+                CheckpointSlotSnap(slot_index: 1, generation: 11, stored_crc: 2u32, computed_crc: 2u32, arena_ids: [1, 2])
+            ],
+            pmap_extents: [
+                PmapExtentSnap(arena_id: 1, offset: 0, length: 4096, arena_size: 8192, logical_page_no: 100, reachable: true, stored_crc: 9u32, computed_crc: 9u32)
+            ],
+            reflinks: [ReflinkEntrySnap(logical_page_no: 100, stored_refcount: 1u32, freed: false)],
+            intent_log: [IntentLogRecordSnap(lsn: 6, arena_id: 2, stored_crc: 5u32, computed_crc: 5u32)]
+        )
+        val report = nvfs_check_run(opts, snap)
+        expect(report.clean).to_equal(true)
+        expect(nvfs_check_exit_code(report)).to_equal(0)
+
+    it "returns fatal exit 3 when all superblock replicas are corrupt":
+        val opts = NvfsCheckOpts(path: "bad", verbose: false, check_checksums: true, check_refcount: false)
+        val snap = NvfsCheckSnapshot(
+            live_arena_ids: [], ring_capacity: 16, last_checkpoint_gen: 0, checkpoint_lsn: 0,
+            superblocks: [SuperblockReplicaSnap(replica_id: 0, magic: "BAD!", generation: 1, stored_crc: 1u32, computed_crc: 2u32)],
+            checkpoints: [], pmap_extents: [], reflinks: [], intent_log: []
+        )
+        val report = nvfs_check_run(opts, snap)
+        expect(report.fatal_count).to_equal(1)
+        expect(nvfs_check_exit_code(report)).to_equal(3)
+
+    it "detects orphaned extents, refcount mismatches, checkpoint gaps, and intent-log anomalies":
+        val opts = NvfsCheckOpts(path: "corrupt", verbose: false, check_checksums: true, check_refcount: true)
+        val snap = NvfsCheckSnapshot(
+            live_arena_ids: [1],
+            ring_capacity: 4,
+            last_checkpoint_gen: 5,
+            checkpoint_lsn: 10,
+            superblocks: [SuperblockReplicaSnap(replica_id: 0, magic: "NVFS0002", generation: 5, stored_crc: 1u32, computed_crc: 1u32)],
+            checkpoints: [
+                CheckpointSlotSnap(slot_index: 0, generation: 1, stored_crc: 1u32, computed_crc: 1u32, arena_ids: [1]),
+                CheckpointSlotSnap(slot_index: 1, generation: 7, stored_crc: 1u32, computed_crc: 9u32, arena_ids: [99])
+            ],
+            pmap_extents: [
+                PmapExtentSnap(arena_id: 99, offset: 0, length: 4096, arena_size: 2048, logical_page_no: 42, reachable: false, stored_crc: 1u32, computed_crc: 2u32)
+            ],
+            reflinks: [ReflinkEntrySnap(logical_page_no: 42, stored_refcount: 5u32, freed: false)],
+            intent_log: [IntentLogRecordSnap(lsn: 8, arena_id: 99, stored_crc: 3u32, computed_crc: 4u32)]
+        )
+        val report = nvfs_check_run(opts, snap)
+        expect(report.clean).to_equal(false)
+        expect(report.error_count).to_be_greater_than(4)
+        expect(report.warn_count).to_be_greater_than(1)
+        expect(nvfs_check_exit_code(report)).to_equal(2)

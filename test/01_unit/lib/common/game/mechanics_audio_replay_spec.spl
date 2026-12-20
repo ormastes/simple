@@ -1,0 +1,128 @@
+# @req REQ-GAME-015
+# @req REQ-GAME-016
+# @req REQ-GAME-017
+# @req REQ-GAME-018
+# @req REQ-GAME-019
+# @cover src/lib/common/game/audio_bus.spl 85%
+# @cover src/lib/common/game/replay_diagnostics.spl 85%
+# @cover src/lib/common/game/mechanics.spl 85%
+
+use std.spec.{describe, it, expect}
+use std.game.{
+    AudioBusKind, AudioBusMixer, limit_audio_sample, spatial_attenuation,
+    ReplayTape, PerfTelemetryWindow,
+    MovementFeelConfig, PlatformerFeelState,
+    ProgressionGraph, EncounterPhase, EncounterDirector,
+    PuzzleGraph, GhostRecording, SectorGateTracker, CoopLobbySession
+}
+
+describe "AudioBusMixer & ReplayDiagnostics":
+    it "mixes audio buses, attenuates spatially, limits samples, and preserves captions on mute/loss":
+        expect(limit_audio_sample(2.5)).to_equal(1.0)
+        expect(limit_audio_sample(-3.0)).to_equal(-1.0)
+        expect(spatial_attenuation(0.0, 1.0)).to_equal(1.0)
+        expect(spatial_attenuation(3.0, 1.0)).to_equal(0.25)
+
+        var mixer = AudioBusMixer.new()
+        mixer.set_volume(AudioBusKind.Master, 0.5)
+        mixer.set_muted(AudioBusKind.Effects, true)
+        val cue = mixer.emit_committed_cue("coin", AudioBusKind.Effects, false, 0.0, 1.0, "Coin collected", 12)
+        expect(cue.effective_gain).to_equal(0.0)
+        expect(mixer.active_captions().len()).to_equal(1)
+
+        mixer.inject_audio_device_loss()
+        val cue2 = mixer.emit_committed_cue("goal", AudioBusKind.Dialogue, false, 0.0, 1.0, "Goal reached", 40)
+        expect(cue2.effective_gain).to_equal(0.0)
+        expect(mixer.active_captions().len()).to_equal(2)
+
+    it "detects first divergent tick and reports sorted telemetry percentiles in SDN":
+        var a = ReplayTape.new(42, 60)
+        var b = ReplayTape.new(42, 60)
+        a.record_tick(1, "h1", 0, false)
+        a.record_tick(2, "h2", 1, false)
+        b.record_tick(1, "h1", 0, false)
+        b.record_tick(2, "hX", 1, false)
+        val diff = a.compare_with(b)
+        expect(diff.diverged).to_equal(true)
+        expect(diff.first_divergent_tick).to_equal(2)
+
+        a.truncate_from(2)
+        expect(a.records.len()).to_equal(1)
+
+        var tw = PerfTelemetryWindow.new()
+        tw.record_tick_us(100)
+        tw.record_tick_us(500)
+        tw.record_tick_us(200)
+        tw.record_tick_us(400)
+        tw.record_tick_us(300)
+        expect(tw.p50_tick_us()).to_equal(300)
+        val sdn = tw.to_sdn_report("Coin Garden")
+        expect(sdn).to_contain("tick_p50_us: 300")
+
+describe "Category Mechanics A19-A24":
+    it "supports A19 coyote time & jump buffer and A20 persisted progression gates":
+        var feel = PlatformerFeelState.create(MovementFeelConfig.standard())
+        expect(feel.tick_step(true, 1.0, false)).to_equal(false)
+        # Coyote jump 2 ticks after leaving ground.
+        expect(feel.tick_step(false, 1.0, false)).to_equal(false)
+        expect(feel.tick_step(false, 1.0, true)).to_equal(true)
+        feel.warm_retry()
+        expect(feel.warm_retry_count).to_equal(1)
+
+        var g = ProgressionGraph.new(1)
+        g.add_room("courtyard", 0, 1, 1)
+        g.add_room("upper_terrace", 1, 2, 2)
+        g.add_gate("gate_north", "courtyard", "upper_terrace", false, "valve_key")
+        expect(g.can_traverse("courtyard", "upper_terrace")).to_equal(false)
+        expect(g.set_gate_open("gate_north", true)).to_equal(true)
+        g.grant_flag("valve_key")
+        expect(g.can_traverse("courtyard", "upper_terrace")).to_equal(true)
+        val saved = g.encode_gates_state()
+        expect(g.set_gate_open("gate_north", false)).to_equal(true)
+        g.restore_gates_state(saved)
+        expect(g.can_traverse("courtyard", "upper_terrace")).to_equal(true)
+
+    it "supports A21 cosmetic shedding, A22 puzzle undo/preview, A23 gates/ghosts, A24 coop resync":
+        var enc = EncounterDirector.create(7, 5, 1)
+        expect(enc.spawn_cosmetic_particle()).to_equal(true)
+        expect(enc.spawn_cosmetic_particle()).to_equal(false)
+        expect(enc.shed_cosmetic_count).to_equal(1)
+        enc.set_phase(EncounterPhase.Active)
+        enc.apply_upgrade("charge", 2, 10)
+        expect(enc.commit_target_hit(10, true)).to_equal(false)
+        expect(enc.commit_target_hit(10, false)).to_equal(true)
+        expect(enc.score).to_equal(12)
+
+        var puz = PuzzleGraph.new(1)
+        expect(puz.commit_connect("a", "b", "amber").is_ok()).to_equal(true)
+        expect(puz.preview_connect("a", "c", "blue").valid).to_equal(false)
+        expect(puz.commit_connect("a", "c", "blue").is_err()).to_equal(true)
+        expect(puz.undo_author_edit()).to_equal(true)
+        expect(puz.edges.len()).to_equal(0)
+        expect(puz.redo_author_edit()).to_equal(true)
+        expect(puz.edges.len()).to_equal(1)
+
+        var gates = SectorGateTracker.new(3)
+        expect(gates.cross_gate(1)).to_equal(false)
+        expect(gates.cross_gate(0)).to_equal(true)
+        expect(gates.cross_gate(0)).to_equal(false)
+        expect(gates.cross_gate(1)).to_equal(true)
+        expect(gates.cross_gate(2)).to_equal(true)
+        expect(gates.laps_completed).to_equal(1)
+        val ghost = GhostRecording.new(2)
+        expect(ghost.can_replay_on(2)).to_equal(true)
+        expect(ghost.can_replay_on(3)).to_equal(false)
+
+        var lobby = CoopLobbySession.two_player("p0", "kb0", "p1", "pad1")
+        expect(lobby.set_ready("p0", true)).to_equal(true)
+        expect(lobby.set_ready("p1", true)).to_equal(true)
+        expect(lobby.all_ready()).to_equal(true)
+        lobby.swap_roles()
+        expect(lobby.players[0].role_id).to_equal("switch_op")
+        expect(lobby.players[0].device_id).to_equal("kb0")
+        expect(lobby.claim_shared_objective("p0", 5)).to_equal(true)
+        expect(lobby.claim_shared_objective("p1", 6)).to_equal(false)
+        expect(lobby.disconnect_player("p1")).to_equal(true)
+        val snap = lobby.reconnect_and_resync("p1").unwrap()
+        expect(snap.objective_done).to_equal(true)
+        expect(snap.claimed_by).to_equal("p0")

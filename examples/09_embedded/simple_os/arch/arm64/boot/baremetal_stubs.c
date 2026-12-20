@@ -1695,6 +1695,7 @@ static int64_t arm64_svc_file_open(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_read(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_write(uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_file_close(uint64_t);
+static int64_t arm64_svc_file_sync(uint64_t);
 static int64_t arm64_svc_file_stat(uint64_t, uint64_t, uint64_t, uint64_t);
 static int64_t arm64_svc_clock_gettime(uint64_t, uint64_t);
 static int64_t arm64_svc_file_lseek(uint64_t, uint64_t, uint64_t);
@@ -1805,7 +1806,7 @@ int64_t userlib__syscall_raw__syscall(uint64_t id, uint64_t a0, uint64_t a1,
         case 39: return arm64_svc_file_unlink(a0, a1);
         case 43: return arm64_svc_file_ftruncate(a0, a1);
         case 44: return arm64_svc_file_rename(a0, a1, a2, a3);
-        case 78: return arm64_dispatch_file_shim(78, spl_handle_file_sync, a0, 0, 0, 0, 0);
+        case 78: return arm64_svc_file_sync(a0);
         /* Ring-3 server payloads have no ambient hardware authority. Device
          * enumeration/grant/BAR/DMA remain kernel-only until the canonical
          * Device* capability shims replace these historical raw shortcuts. */
@@ -6873,6 +6874,17 @@ static int64_t arm64_svc_file_write(uint64_t fd_v, uint64_t buf_va, uint64_t cou
         g_svc_ram_files[ri].size = g_svc_fds[fd].offset;
     g_svc_fds[fd].size = g_svc_ram_files[ri].size;
     return (int64_t)r;
+}
+
+/* A live C descriptor shadows any equally numbered kernel descriptor.
+ * RAM writes cannot be persisted and the boot image is read-only here.
+ * Only the mounted kernel owner may acknowledge a durable FAT32 flush. */
+static int64_t arm64_svc_file_sync(uint64_t fd)
+{
+    if (fd > INT32_MAX) return -9; /* EBADF before the Simple i32 conversion */
+    if (fd < SVC_MAX_FDS && g_svc_fds[fd].used)
+        return g_svc_fds[fd].ram_index >= 0 ? -95 : -30; /* EOPNOTSUPP / EROFS */
+    return arm64_dispatch_file_shim(78, spl_handle_file_sync, fd, 0, 0, 0, 0);
 }
 
 /* syscall 33: close(fd). Returns 0, -errno. */
