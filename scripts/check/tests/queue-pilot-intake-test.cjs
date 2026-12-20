@@ -102,7 +102,10 @@ test('stale candidate-bound SSpec receipt is refused even with matching file has
 
 test('zero broad or pilot tally is refused', () => {
     assert.throws(() => verify(fixture(files => {
-        files['sspec.sdn'] = files['sspec.sdn'].replace('executed: 2', 'executed: 0');
+        // Keep every count consistent so only the nonzero requirement can
+        // refuse a broad run that discovered one skipped case and ran none.
+        files['sspec.sdn'] = files['sspec.sdn'].replace('expected: 3\n  executed: 2\n  passed: 2',
+            'expected: 1\n  executed: 0\n  passed: 0');
     })), /invalid executed/);
     assert.throws(() => verify(fixture(files => { files.result = 'simple-bdd-v1\n0\n0\n'; })),
         error => /rule=R-QUEUE-TALLY/.test(error.stderr));
