@@ -62,12 +62,22 @@ Extend the existing [Caret traceability acceptance plan](../sys_test/caret_trace
 | Claim | Current evidence and completion condition |
 | --- | --- |
 | Extremely typed APIs and strictness | The public API lint has an export graph and exemptions. Strictness profiles and GC modes are separate configuration axes. Admit the queue compile/diagnostic matrix for the documented SDK. Publish a tier/engine matrix from observed results. Reuse the [strict no-GC ownership guide](../../07_guide/compiler/strict_nogc_ownership_gate.md) for the admitted route. |
-| Verified queue behavior | `Queue.lean` in the NVMe emulator models a guarded cursor over appended entries. It proves bounded access in that model. Generate or formally connect the model from the actual guarded Simple function with `@verify`, bind the lowering and runtime assertion coverage, and replay against the shipped artifact. Use the [Lean workflow](../../07_guide/compiler/lean_verification_workflow.md) evidence levels. The old recursion issue was repaired and the bounded worker still needs a successful qualified run. |
+| Verified queue behavior | `Queue.lean` in the NVMe emulator models a guarded cursor over appended entries. The model and guard mutation were replayed on Windows. Generate or formally connect the model from the actual guarded Simple function with `@verify`, bind the lowering and runtime assertion coverage, and replay against the shipped artifact. Use the [Lean workflow](../../07_guide/compiler/lean_verification_workflow.md) evidence levels. The old recursion issue was repaired and the bounded worker still needs a successful qualified run. |
 | MDSOC visibility | CLI/MCP/LSP expose requester-relative visibility, with tests of the projections. Exercise the same-layer and outside-feature views through real entry points, with and without a requester and after an export mutation. The claim about end-to-end trace enforcement follows Section 2. |
 | Loader, macros, AOP and Spy | Qualify hot-swap against interface, ABI and policy mutants, then race replacement with a live pinned caller and confirm rollback and reclamation. Run matching hygiene and advice scenarios through actual backend entry points. Replay complete, lost and truncated Spy event streams through the shipped decoder and check incomplete profile labeling. |
 | JIT and native performance | The December Windows results are historical observations for the tested cases. Repeat on an admitted candidate with checked outputs, matched workload and host, and separate startup from warmed throughput. Publish raw samples, median, p95 and peak RSS. Prioritize the array/map gaps and check cold/warm compilation before optimizing. |
 | Firmware, SimpleOS, JTAG and RTL | The host NVMe path, RV32 GHDL SimpleOS boot, and RV64 Linux handoff demonstrate different targets. Qualify the no-allocation firmware on an admitted image, measure IRQ and storage operations, and record QEMU, generated RTL simulation and board runs independently. The remote JIT upload/run and the proposed target-memory interpreter need distinct receipts. |
 | SIMD, GPU and distributed execution | Check each advertised CPU/SIMD/GPU device with CPU-reference output, no fallback for required acceleration, and end-to-end time including transfer. GPU parsing stays a CPU-fallback/required-diagnostic claim until a backend passes token/AST/error parity and a crossover benchmark. For orchestrator acceptance replay Windows to Linux ARM64 with container PTY and writer lease transfer, then run the actual provider through the same route. |
+
+### Guarded cursor model replay
+
+At checkout `ebc1ee9ce07f62e14c8b23a931622b953ea076c7`, the model blob `2e23312ad76c378e2d12ce55350cd5aa027ad225` passed on `x86_64-w64-windows-gnu` using Lean 4.33.0, toolchain commit `d8b18978322de05a8f3dba51ef03cf5461676c17`.
+
+```sh
+elan run leanprover/lean4:v4.33.0 lean examples/09_embedded/simpleos_nvme_fw/emu/proofs/Queue.lean
+```
+
+In a temporary copy, changing `guarded_reap_in_bounds` to admit `head ≤ count` while retaining the strict postcondition made `omega` reject the proof at `head = count`. This checks the model's dependency on the guard. Linking the model to the implementation's writers, lowering and shipped runtime is still pending.
 
 ## Order and completion
 
