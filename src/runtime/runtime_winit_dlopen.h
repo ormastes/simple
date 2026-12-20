@@ -107,12 +107,14 @@ static void* spl_winit_open_candidate_file(const char* path) {
     if (!path || path[0] == '\0') return NULL;
 #if defined(_WIN32)
     DWORD attrs = GetFileAttributesA(path);
-    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         return NULL;
     }
     return (void*)LoadLibraryA(path);
 #elif defined(__linux__)
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -129,10 +131,21 @@ static void* spl_winit_open_candidate_file(const char* path) {
     return handle;
 #else
     struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         return NULL;
     }
-    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (strchr(path, '/') != NULL) {
+        return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    }
+    size_t plen = strlen(path);
+    char* rel = (char*)malloc(plen + 3);
+    if (!rel) return NULL;
+    rel[0] = '.';
+    rel[1] = '/';
+    memcpy(rel + 2, path, plen + 1);
+    void* handle = dlopen(rel, RTLD_NOW | RTLD_LOCAL);
+    free(rel);
+    return handle;
 #endif
 }
 
