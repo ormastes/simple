@@ -3,48 +3,85 @@ set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 TMP_BASE="${TMPDIR:-/tmp}"
-TMP="$(mktemp -d "$TMP_BASE/simple-gpu-provider-unload-race.XXXXXX")"
 cleanup() {
     case "$TMP" in
         "$TMP_BASE"/simple-gpu-provider-unload-race.*) rm -rf "$TMP" ;;
         *) exit 2 ;;
     esac
 }
-trap cleanup EXIT HUP INT TERM
+case "$#" in
+    0)
+        TMP="$(mktemp -d "$TMP_BASE/simple-gpu-provider-unload-race.XXXXXX")"
+        trap cleanup EXIT HUP INT TERM
+        ;;
+    1)
+        [ ! -e "$1" ] && [ ! -L "$1" ] || { echo 'evidence directory exists' >&2; exit 2; }
+        mkdir -- "$1"
+        TMP="$(CDPATH= cd -- "$1" && pwd)"
+        ;;
+    *)
+        echo "usage: $0 [NEW_EVIDENCE_DIR]" >&2
+        exit 2
+        ;;
+esac
 
 SOURCE="$ROOT/test/02_integration/runtime/gpu_provider_unload_load_race.c"
 COMMON="-D_GNU_SOURCE -std=gnu11 -O1 -g -Wall -Wextra -Werror"
+cc=$(command -v "${CC:-clang}")
+unset SIMPLE_CUDA_PROVIDER_SHA256 SIMPLE_CUDA_PROVIDER_RECEIPT \
+    SIMPLE_VULKAN_PROVIDER_SHA256 SIMPLE_VULKAN_PROVIDER_RECEIPT
+if [ "$#" -eq 1 ]; then
+    "$cc" --version > "$TMP/toolchain.log"
+    sha256sum "$cc" "$SOURCE" "$ROOT/scripts/check/check-gpu-provider-unload-load-race.shs" \
+        "$ROOT/src/runtime/runtime_native.c" "$ROOT/src/runtime/runtime_dynload.c" > "$TMP/source.sha256"
+fi
 
 build_and_run() {
     suffix="$1"
     sanitize="$2"
-    "${CC:-clang}" $COMMON $sanitize -shared -fPIC -fvisibility=hidden \
+    "$cc" $COMMON $sanitize -shared -fPIC -fvisibility=hidden \
         -DSIMPLE_GPU_RACE_PROVIDER=1 -DSIMPLE_GPU_RACE_SLOW_CALL=1 \
         -DSIMPLE_GPU_RACE_DEVICE_COUNT=7 -I"$ROOT/src/runtime" \
         "$SOURCE" -o "$TMP/slow-$suffix.so"
-    "${CC:-clang}" $COMMON $sanitize -shared -fPIC -fvisibility=hidden \
+    "$cc" $COMMON $sanitize -shared -fPIC -fvisibility=hidden \
         -DSIMPLE_GPU_RACE_PROVIDER=1 -DSIMPLE_GPU_RACE_DEVICE_COUNT=9 \
         -I"$ROOT/src/runtime" "$SOURCE" -o "$TMP/replacement-$suffix.so"
-    "${CC:-clang}" $COMMON -Wno-error=misleading-indentation -Wno-error=unused-result \
+    "$cc" $COMMON $sanitize -shared -fPIC -fvisibility=hidden \
+        -DSIMPLE_GPU_RACE_PROVIDER=1 -DSIMPLE_GPU_RACE_REJECTED_PROVIDER=1 \
+        -DSIMPLE_GPU_RACE_ABI=99 -I"$ROOT/src/runtime" \
+        "$SOURCE" -o "$TMP/rejected-$suffix.so"
+    "$cc" $COMMON -Wno-error=misleading-indentation -Wno-error=unused-result \
         $sanitize -ffunction-sections -fdata-sections \
         -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1 -I"$ROOT/src/runtime" \
         -I"$ROOT/src/runtime/platform" -c "$ROOT/src/runtime/runtime_native.c" \
         -o "$TMP/runtime-native-$suffix.o"
-    "${CC:-clang}" $COMMON $sanitize -ffunction-sections -fdata-sections \
+    "$cc" $COMMON $sanitize -ffunction-sections -fdata-sections \
         -DSIMPLE_GPU_PROVIDER_TEST_HOOKS=1 -I"$ROOT/src/runtime" \
         -I"$ROOT/src/runtime/platform" \
         -c "$ROOT/src/runtime/runtime_dynload.c" \
         -o "$TMP/runtime-dynload-$suffix.o"
-    "${CC:-clang}" $COMMON $sanitize -Wl,--gc-sections -I"$ROOT/src/runtime" "$SOURCE" \
+    "$cc" $COMMON $sanitize -Wl,--gc-sections -I"$ROOT/src/runtime" "$SOURCE" \
         "$TMP/runtime-native-$suffix.o" "$TMP/runtime-dynload-$suffix.o" \
         -ldl -lm -pthread -o "$TMP/harness-$suffix"
-    "$TMP/harness-$suffix" "$TMP/slow-$suffix.so" \
-        "$TMP/replacement-$suffix.so" "$TMP/entered-$suffix" \
-        "$TMP/closed-$suffix"
+    if "$TMP/harness-$suffix" "$TMP/slow-$suffix.so" \
+        "$TMP/replacement-$suffix.so" "$TMP/rejected-$suffix.so" \
+        "$TMP/entered-$suffix" "$TMP/closed-$suffix" "$TMP/rejected-closed-$suffix" \
+        > "$TMP/run-$suffix.stdout.log" 2> "$TMP/run-$suffix.stderr.log"; then
+        cat "$TMP/run-$suffix.stdout.log"
+    else
+        status=$?
+        cat "$TMP/run-$suffix.stderr.log" >&2
+        echo "GPU provider race fixture failed ($suffix, exit $status)" >&2
+        return "$status"
+    fi
 }
 
 build_and_run normal ""
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
     build_and_run sanitized "-fsanitize=address,undefined -fno-omit-frame-pointer"
+if [ "$#" -eq 1 ]; then
+    sha256sum -c "$TMP/source.sha256" > "$TMP/source-verification.log"
+    sha256sum "$TMP"/harness-* "$TMP"/*.so "$TMP"/runtime-*.o "$TMP"/run-*.log > "$TMP/artifacts.sha256"
+fi
 echo "gpu_provider_unload_load_race_status=pass"
