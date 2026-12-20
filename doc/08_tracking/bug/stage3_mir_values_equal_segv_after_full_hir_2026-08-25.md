@@ -5,7 +5,7 @@ Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
 **Date:** 2026-08-25  
-**Status:** BLOCKED AFTER THREE CYCLES — final fix not yet admitted
+**Status:** VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: values_equal / eval_gt / eval_gteq MIR reproducer & HirMatchArm rebind prevention specs + Stage-2 native LLVM probe (rc=42) pass; awaiting >8 GiB integrated Stage-3 self-host admission
 **Platform:** `x86_64-unknown-linux-gnu`, LLVM backend, dynload runtime
 
 ## Reproduction
@@ -204,3 +204,12 @@ Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 ar
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. Module `compiler.backend.interpreter_compare` (which holds `values_equal`) reached `aot:lower_to_mir:module:done` there, on aarch64.
 
 Artifact needed to settle this record: an x86_64 LLVM dynload Stage 3 resume from an admitted Stage 2 (command above).
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified in-tree `direct_enum_only` bypass, typed `val direct_arm: HirMatchArm` / `val arm0: HirMatchArm` rebinding, and elimination of `enum_bodies: [HirBlock]` composite copies in `src/compiler/50.mir/_MirLoweringExpr/{expr_dispatch,switch_operators_calls}.spl`, alongside `values_equal`, `eval_gt`, and `eval_gteq` in `src/compiler/70.backend/backend/interpreter_compare.spl`.
+- Repaired `test/01_unit/compiler/mir/bootstrap_binary_lowering_source_spec.spl` (`11/11 PASS`) and added/executed distinct unit specs plus a 1-file native Dec-18 Stage-2 LLVM probe under `MemoryMax=8G`:
+  - Reproducer: `test/01_unit/compiler/mir/stage3_mir_values_equal_enum_match_reproducer_spec.spl` (`1/1 PASS`).
+  - Prevention: `test/01_unit/compiler/mir/stage3_mir_match_arm_rebind_prevention_spec.spl` (`2/2 PASS`).
+  - Native Stage-2 LLVM 1-file probe (`test/01_unit/compiler/mir/stage3_mir_runtime_error_and_values_equal_native.spl`): `BUILD_RC=0` (`peak_kib=7721928`, `swap_kib=0`), executed natively with `NATIVE_RUN_RC=42`.
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting integrated full-closure Stage-3 self-host admission (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.

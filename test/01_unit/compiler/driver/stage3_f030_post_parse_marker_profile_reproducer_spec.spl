@@ -1,0 +1,81 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 f030 post-parse marker sequence and alias retention reproducer
+
+Reproduces the attribution boundary and acceptance marker sequence from
+doc/08_tracking/bug/stage3_f030_final_parse_marker_rss_growth_2026-08-08.md:
+1. Under `SIMPLE_COMPILER_PHASE_PROFILE=1` and `SIMPLE_PHASE_RSS=1` with
+   `SIMPLE_COMPILER_PHASE_PROFILE_FILE`, the retained entry-closure pipeline
+   writes durable `mem_snapshot.v1` phase records distinguishing
+   `phase2:parse:file:done`, `phase2:parse:returned`, `phase2:parse:done`, and
+   `phase3:hir_typecheck:start` with live heap and RSS counters.
+2. Resolver aliases for the same physical file share scalar surface indices
+   instead of duplicating `ParserModule` entries in `ctx.modules`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 f030 post-parse marker profile and alias retention reproducer":
+    it "emits durable parse-to-HIR transition markers with heap/RSS counters and deduplicates physical ParserModules":
+        val scratch_dir = "build/c3b_bug96_repro_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val profile_path = scratch_dir + "/f030_phase_profile.log"
+
+        val _e1 = env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1")
+        val _e2 = env_set("SIMPLE_PHASE_RSS", "1")
+        val _e3 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", profile_path)
+        val _e4 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+
+        val shared_body = "pub fn sffi_helper() -> i64:\n    return 11\n"
+        val entry_body = "use c3b_f030.sffi_common.*\n\nfn main() -> i64:\n    return sffi_helper()\n"
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = false
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_f030/sffi_common.spl", shared_body, "c3b_f030.sffi_common"),
+            _src("build/c3b_f030/sffi_common.spl", shared_body, "std.io.sffi_common"),
+            _src("build/c3b_f030/sffi_common.spl", shared_body, "lib.nogc_sync_mut.io.sffi_common"),
+            _src("build/c3b_f030/bootstrap_main.spl", entry_body, "c3b_f030.bootstrap_main")
+        ]
+
+        val parse_stop = driver.stage_parse()
+        expect(parse_stop.is_none()).to_equal(true)
+        # Only 2 unique physical files exist, so ctx.modules must hold 2 ParserModules (not 4 copies!).
+        expect(driver.ctx.modules.keys().len()).to_equal(2)
+        val surfaces = driver.ctx.module_surfaces.unwrap()
+        expect(surfaces.surfaces.len()).to_equal(2)
+        expect(surfaces.index_by_name["c3b_f030.sffi_common"]).to_equal(0)
+        expect(surfaces.index_by_name["std.io.sffi_common"]).to_equal(0)
+        expect(surfaces.index_by_name["lib.nogc_sync_mut.io.sffi_common"]).to_equal(0)
+
+        val hir_stop = driver.stage_lower_hir("aot")
+        expect(hir_stop.is_none()).to_equal(true)
+
+        val profile_text = file_read(profile_path) ?? ""
+        expect(profile_text).to_contain("schema=simple.compiler.mem_snapshot.v1")
+        expect(profile_text).to_contain("heap_live_bytes=")
+        expect(profile_text).to_contain("rss_kib=")
+        val p_file_done = profile_text.index_of("phase=phase2:parse:file:done")
+        val p_returned = profile_text.index_of("phase=phase2:parse:returned")
+        val p_parse_done = profile_text.index_of("phase=phase2:parse:done")
+        val p_hir_start = profile_text.index_of("phase=phase3:hir_typecheck:start")
+        expect(p_file_done).to_be_greater_than(-1)
+        expect(p_returned).to_be_greater_than(p_file_done)
+        expect(p_parse_done).to_be_greater_than(p_returned)
+        expect(p_hir_start).to_be_greater_than(p_parse_done)
+
+        val _e5 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "")
+        val _e6 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "")
+        val _rm1 = dir_remove_all(scratch_dir)

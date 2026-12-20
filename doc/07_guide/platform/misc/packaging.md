@@ -2,6 +2,16 @@
 
 Covers building distribution packages, installing/publishing Simple packages, GitHub registry setup, and deployment.
 
+## Official Developer SDK
+
+For the official online Developer SDK route, `spm simple list --profile=sdk`
+and `spm simple install --profile=sdk` use public HTTPS through the system
+`curl` executable. The official route requires no GitHub CLI or account.
+Pass `--github-cli=<path>` to select an explicit GitHub CLI, for example for
+an authenticated release provider. The manifest binds the archive length
+and digest checked before extraction. Local archive and manifest inputs
+can be used without a network connection.
+
 ## Registry implementation status
 
 The current contract is [Simple Registry, Package Manager, and Release

@@ -1,0 +1,132 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 MIR values_equal, eval_gt, and eval_gteq enum-match lowering reproducer
+
+Reproduces the shrunk MIR lowering frontier from
+doc/08_tracking/bug/stage3_mir_values_equal_segv_after_full_hir_2026-08-25.md:
+nested explicit enum-only + wildcard matches matching `InterpreterBackendImpl`
+`values_equal`, `eval_gt`, and `eval_gteq` in
+`src/compiler/70.backend/backend/interpreter_compare.spl` must lower completely
+beyond `block:stmt 0` with zero fatal errors and multi-block control flow.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val VALUES_EQUAL_COMPARE_SRC = (
+    "enum InterpVal:\n" +
+    "    Nil\n" +
+    "    Unit\n" +
+    "    Bool(bool)\n" +
+    "    Int(i64)\n" +
+    "    Float(f64)\n" +
+    "    Str(text)\n" +
+    "    EnumVal(text, text, i64)\n\n" +
+    "struct EvalCmp:\n" +
+    "    strict: bool\n\n" +
+    "impl EvalCmp:\n" +
+    "    fn eval_gt(left: InterpVal, right: InterpVal) -> Result<InterpVal, text>:\n" +
+    "        match left:\n" +
+    "            case InterpVal.Int(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Int(r): Ok(InterpVal.Bool(l > r))\n" +
+    "                    case _: Err(\"invalid operands for >\")\n" +
+    "            case InterpVal.Float(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Float(r): Ok(InterpVal.Bool(l > r))\n" +
+    "                    case _: Err(\"invalid operands for >\")\n" +
+    "            case InterpVal.Str(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Str(r): Ok(InterpVal.Bool(l > r))\n" +
+    "                    case _: Err(\"invalid operands for >\")\n" +
+    "            case _:\n" +
+    "                Err(\"invalid operands for >\")\n\n" +
+    "    fn eval_gteq(left: InterpVal, right: InterpVal) -> Result<InterpVal, text>:\n" +
+    "        match left:\n" +
+    "            case InterpVal.Int(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Int(r): Ok(InterpVal.Bool(l >= r))\n" +
+    "                    case _: Err(\"invalid operands for >=\")\n" +
+    "            case InterpVal.Float(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Float(r): Ok(InterpVal.Bool(l >= r))\n" +
+    "                    case _: Err(\"invalid operands for >=\")\n" +
+    "            case InterpVal.Str(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Str(r): Ok(InterpVal.Bool(l >= r))\n" +
+    "                    case _: Err(\"invalid operands for >=\")\n" +
+    "            case _:\n" +
+    "                Err(\"invalid operands for >=\")\n\n" +
+    "    fn values_equal(left: InterpVal, right: InterpVal) -> bool:\n" +
+    "        match left:\n" +
+    "            case InterpVal.Nil:\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Nil: true\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.Unit:\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Unit: true\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.Bool(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Bool(r): l == r\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.Int(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Int(r): l == r\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.Float(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Float(r): l == r\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.Str(l):\n" +
+    "                match right:\n" +
+    "                    case InterpVal.Str(r): l == r\n" +
+    "                    case _: false\n" +
+    "            case InterpVal.EnumVal(lt, lv, lp):\n" +
+    "                val lt_t: text = lt\n" +
+    "                val lv_t: text = lv\n" +
+    "                match right:\n" +
+    "                    case InterpVal.EnumVal(rt, rv, rp):\n" +
+    "                        val rt_t: text = rt\n" +
+    "                        val rv_t: text = rv\n" +
+    "                        lt_t == rt_t and lv_t == rv_t and lp == rp\n" +
+    "                    case _: false\n" +
+    "            case _: false\n"
+)
+
+describe "Stage 3 MIR values_equal, eval_gt, and eval_gteq lowering reproducer":
+    it "lowers values_equal, eval_gt, and eval_gteq nested enum matches into full MIR bodies":
+        val parsed = parse_full_frontend(VALUES_EQUAL_COMPARE_SRC, "values_eq.spl", "values_eq", Logger(level: 0))
+        var hl = HirLowering.with_filename("values_eq.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var fatal_errors: [text] = []
+        for err in ml.errors:
+            if err.fatal:
+                fatal_errors = fatal_errors.push(err.message)
+        expect(fatal_errors).to_equal([])
+
+        var blocks_values_eq = 0
+        var blocks_eval_gt = 0
+        var blocks_eval_gteq = 0
+        for fn_val in mir.functions.values():
+            if fn_val.name.ends_with("values_equal"):
+                blocks_values_eq = fn_val.blocks.len()
+            elif fn_val.name.ends_with("eval_gt"):
+                blocks_eval_gt = fn_val.blocks.len()
+            elif fn_val.name.ends_with("eval_gteq"):
+                blocks_eval_gteq = fn_val.blocks.len()
+
+        expect(blocks_values_eq).to_be_greater_than(8)
+        expect(blocks_eval_gt).to_be_greater_than(4)
+        expect(blocks_eval_gteq).to_be_greater_than(4)

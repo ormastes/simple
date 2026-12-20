@@ -1,0 +1,81 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 MIR HirMatchArm typed rebind, direct-enum bypass, and guard parity prevention
+
+Prevents regressions on the 3 match-arm carrier fixes documented in
+doc/08_tracking/bug/stage3_mir_values_equal_segv_after_full_hir_2026-08-25.md:
+1. Explicit enum-only + wildcard matches route directly to `lower_enum_match`
+   before constructing `norm_arms`, with typed `val direct_arm: HirMatchArm`
+   rebinding and zero `enum_bodies: [HirBlock]` copies.
+2. Mixed bare unit-variant bindings, deep nested enum subpatterns, and guarded
+   enum arms lower with zero `E-MIR-MATCH-GUARD` advisories.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val MIXED_AND_DEEP_ENUM_MATCH_SRC = (
+    "enum Inner:\n" +
+    "    Empty\n" +
+    "    Leaf(i64)\n\n" +
+    "enum Outer:\n" +
+    "    Blank\n" +
+    "    Wrap(Inner)\n" +
+    "    Tagged(i64, text)\n\n" +
+    "fn classify_deep(x: Outer) -> i64:\n" +
+    "    match x:\n" +
+    "        case Blank: 0\n" +
+    "        case Outer.Wrap(Inner.Empty): 1\n" +
+    "        case Outer.Wrap(Inner.Leaf(n)) if n > 10: n\n" +
+    "        case Outer.Wrap(Inner.Leaf(n)): n + 100\n" +
+    "        case Outer.Tagged(code, label) if label != \"\": code + label.len()\n" +
+    "        case _: -1\n"
+)
+
+describe "Stage 3 MIR HirMatchArm rebind and direct-enum match prevention":
+    it "lowers bare unit variants, deep nested enum subpatterns, and guarded arms with zero guard advisories":
+        val parsed = parse_full_frontend(MIXED_AND_DEEP_ENUM_MATCH_SRC, "deep_match.spl", "deep_match", Logger(level: 0))
+        var hl = HirLowering.with_filename("deep_match.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var fatal_errors: [text] = []
+        for err in ml.errors:
+            if err.fatal:
+                fatal_errors = fatal_errors.push(err.message)
+        expect(fatal_errors).to_equal([])
+
+        var guard_advisories: [text] = []
+        for adv in ml.mir_advisories:
+            if adv.message.contains("E-MIR-MATCH-GUARD") or adv.message.contains("guard"):
+                guard_advisories = guard_advisories.push(adv.message)
+        expect(guard_advisories).to_equal([])
+
+        var classify_blocks = 0
+        for fn_val in mir.functions.values():
+            if fn_val.name.ends_with("classify_deep"):
+                classify_blocks = fn_val.blocks.len()
+        expect(classify_blocks).to_be_greater_than(6)
+
+    it "retains direct_enum_only bypass, typed HirMatchArm rebinding, and zero enum_bodies array copies":
+        val expr_src = file_read("src/compiler/50.mir/_MirLoweringExpr/expr_dispatch.spl") ?? ""
+        val switch_src = file_read("src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl") ?? ""
+
+        val direct_pos = expr_src.index_of("val direct_arm: HirMatchArm = arms[direct_enum_i]")
+        val return_direct_pos = expr_src.index_of("if direct_enum_seen and direct_enum_only:\n            return self.lower_enum_match(scrutinee, arms, expected_type)")
+        val norm_pos = expr_src.index_of("var norm_arms: [HirMatchArm] = []")
+        val arm0_pos = expr_src.index_of("val arm0: HirMatchArm = arms[norm_i]")
+        expect(direct_pos).to_be_greater_than(-1)
+        expect(return_direct_pos).to_be_greater_than(direct_pos)
+        expect(norm_pos).to_be_greater_than(return_direct_pos)
+        expect(arm0_pos).to_be_greater_than(norm_pos)
+        expect(switch_src.contains("enum_bodies: [HirBlock]")).to_equal(false)
