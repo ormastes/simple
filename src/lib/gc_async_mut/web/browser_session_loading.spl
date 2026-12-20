@@ -108,7 +108,7 @@ fn _image_hex_bytes(canonical_hex: text) -> Result<[u8], text>:
             return Err("invalid image payload")
         bytes.push((hi * 16 + lo).to_u8())
         index = index + 2
-    bytes
+    Ok(bytes)
 
 # Inverse of `_image_hex_bytes`: the canonical lowercase-hex image body that
 # every image response (network or data: URL) carries into the session.
@@ -796,16 +796,17 @@ impl BrowserSession:
     ) -> text:
         if response.error != "":
             return "image load error: {response.error}"
+        if response.status >= 400:
+            return "image load error: HTTP status {response.status}"
         self._apply_response_headers(response.headers, response.url)
         val image_format = image_decoder_format(
             browser_header_media_type(response.headers)
         )
         if image_format == "":
             return "image load error: unsupported content type"
-        val encoded = _image_hex_bytes(response.body)
-        if val Err(reason) = encoded:
-            return "image load error: {reason}"
-        val bytes = encoded.unwrap()
+        val bytes = match _image_hex_bytes(response.body):
+            Ok(raw_bytes): raw_bytes
+            Err(reason): return "image load error: {reason}"
         if not image_signature_valid(image_format, bytes):
             return "image load error: invalid " +
                 image_format_label(image_format) + " signature"
@@ -817,12 +818,11 @@ impl BrowserSession:
                 retained.push(existing)
                 retained_pixels = retained_pixels + existing.pixels.len()
         val remaining_pixels = BROWSER_MAX_IMAGE_PIXELS - retained_pixels
-        val decoded = decode_image_to_argb_bounded(
+        val image = match decode_image_to_argb_bounded(
             image_format, bytes, remaining_pixels
-        )
-        if val Err(reason) = decoded:
-            return "image load error: {reason}"
-        val image = decoded.unwrap()
+        ):
+            Ok(decoded_img): decoded_img
+            Err(reason): return "image load error: {reason}"
         val pixel_count = image.width.to_i64() * image.height.to_i64()
         if (image.width <= 0 or image.height <= 0 or
             pixel_count != image.pixels.len() or
@@ -988,24 +988,25 @@ impl BrowserSession:
         if source.resolved_url.lower().starts_with("data:"):
             # data: images are decoded here, never fetched; the decoded bytes
             # enter the same store a network response does.
-            val data_url = browser_data_url_decode(source.resolved_url)
-            val warning = if data_url.is_none():
-                "image load error: malformed data: URL"
-            elif not browser_resource_size_allowed(data_url.unwrap().body.len()):
-                "image load error: data: URL exceeds 50 MiB resource limit"
-            else:
-                self._store_image_response(
-                    BrowserResponse.create(
-                        request_id: "",
-                        kind: "image",
-                        url: source.resolved_url,
-                        status: 200,
-                        headers: "Content-Type: {data_url.unwrap().mime}",
-                        body: _image_bytes_hex(data_url.unwrap().body),
-                        error: ""
-                    ),
-                    render_resource_key
-                )
+            val warning = match browser_data_url_decode(source.resolved_url):
+                None:
+                    "image load error: malformed data: URL"
+                Some(data_url):
+                    if not browser_resource_size_allowed(data_url.body.len()):
+                        "image load error: data: URL exceeds 50 MiB resource limit"
+                    else:
+                        self._store_image_response(
+                            BrowserResponse.create(
+                                request_id: "",
+                                kind: "image",
+                                url: source.resolved_url,
+                                status: 200,
+                                headers: "Content-Type: {data_url.mime}",
+                                body: _image_bytes_hex(data_url.body),
+                                error: ""
+                            ),
+                            render_resource_key
+                        )
             if warning != "":
                 self._remove_failed_image_source(render_resource_key)
                 return Err(warning)
