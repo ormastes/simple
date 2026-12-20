@@ -1,6 +1,6 @@
 # DrawIR 8K Native Evidence Blocked — 2026-08-12
 
-Status: OPEN (P2) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P2) — 2026-12-20 wave-c2a: trimmed 8K bench to 4-module CPU DrawIR leaf closure (unit specs 25/25 PASS); Dec-18 Stage-2 hit 8 GiB cgroup cap on unit 2/4 (draw_ir.spl), awaiting post-PR-#18687 Stage-2/Stage-4 native build
 Status re-verified 2026-08-17 by source inspection (triage shard 01).
 
 The canonical retained-damage benchmark is
@@ -79,3 +79,15 @@ Verified on Windows Stage-4 `rc-1.0.0-rc.71` (`bin/release/x86_64-pc-windows-msv
 
 ## Blocker Sync (2026-12-18)
 - Transitioned shard status `open` -> `blocked` matching active `bug_blockers` (`blk_scv_sparse_mcp_t32_and_native_8k_bench`; `environment`).
+
+## 2026-12-20 — Wave C2-A Trimmed CPU Leaf Closure & Stage-2 Cgroup Verification (`linux_aarch64_gb10`, `source_sha=301a29b2b83038ba1beaeb78c502125b5f8f57ad`)
+
+- Added leaf pure-CPU DrawIR retained-damage surface and prepared-plan executor `src/lib/common/ui/draw_ir_cpu_damage.spl` and trimmed `test/05_perf/graphics_2d/draw_ir_damage_8k_bench.spl` to CPU `common.ui.draw_ir*` leaf imports (`328` modules -> **`4` modules**), preserving the full `7680x4320` (`33,177,600`-pixel) CPU framebuffer, content-bound prepared damage plan, stale content-identity fail-closed guard (`prepared-damage-stale-content-identity`), 20 timed frames, full-frame readback verification, and all `draw_ir_damage_8k_*` stdout receipt keys.
+- Verified unit regressions on Rust seed (`sha256:c5c106ccbc9713b42eae4bc49d45678c3dca7bf89cf011b40e7d98d608871b23`):
+  - `test/01_unit/app/cli_native_build_main_contract_spec.spl`: `16/16 PASS` (`388ms`)
+  - `test/01_unit/app/cli/filter_internal_flags_spec.spl`: `5/5 PASS` (`306ms`)
+  - `test/01_unit/lib/common/ui/draw_ir_retained_damage_spec.spl`: `4/4 PASS` (`228ms`)
+- Tested native compilation of the 4-module `draw_ir_damage_8k_bench.spl` closure via Dec-18 Stage-2 LLVM (`/tmp/p1-boot-s2/stage2/aarch64-unknown-linux-gnu/simple`, `sha256:d49786bf6ddd84545a3ca1f4467f0acb09c155fa3b179a853b0f0e1b899edb4f`) under `systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0 -- timeout 240`:
+  - Entry closure selected `4` modules (`coordinator peak 752,272 KiB`).
+  - Under `SIMPLE_FILE_WORKER_SINGLE_LOW_MEMORY=1` (`SIMPLE_FILE_WORKERS=1`, `--threads 1`), unit `1/4` (`draw_ir_v4_state.spl`) compiled cleanly in `3.08s` (`rss_mib=469`), then unit `2/4` (`src/lib/common/ui/draw_ir.spl`, 1,018 lines) hit the `MemoryMax=8G` cgroup cap (`oom-kill`, `rc=143` at `21.1s` CPU) due to pre-PR-#18687 unreclaimed SCV/surface heap in the Dec-18 Stage-2 binary.
+- Transitioned `open` -> `verification_pending` awaiting native 8K bench compilation and execution on a post-PR-#18687 rebuilt Stage-2/Stage-4 compiler. Evidence: `doc/08_tracking/evidence/wave_c2a_2026-12-20.md`.

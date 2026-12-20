@@ -1,0 +1,327 @@
+# Leaf CPU retained-damage DrawIR surface and prepared-plan executor.
+#
+# Deliberately imports only `common.ui.draw_ir` so CPU DrawIR retained-damage
+# benchmarks and verification harnesses compile with a 4-module pure-CPU entry
+# closure without pulling GPU/Vulkan/CUDA/Metal/font subsystems.
+
+use common.ui.draw_ir.{
+    DRAW_IR_BACKEND_CPU,
+    DRAW_IR_COMMAND_RECT,
+    DrawIrBatch,
+    DrawIrCommand,
+    DrawIrComposition,
+    DrawIrRect,
+    draw_ir_command_has_unsupported_v4_state,
+    draw_ir_no_rect,
+    draw_ir_rect_bounds,
+    draw_ir_rect_intersection,
+    simple_2d_draw_ir_adv_composition_plan
+}
+
+pub struct DrawIrCpuSurface:
+    width: i32
+    height: i32
+    selected_backend: text
+    pixels: [u32]
+    initialized: bool
+
+pub struct DrawIrCpuReadback:
+    pixels: [u32]
+    source: text
+
+pub struct DrawIrCpuSeedResult:
+    surface: DrawIrCpuSurface
+    selected_backend: text
+    fallback_required: bool
+    fallback_reason: text
+    rendered_command_count: i32
+    skipped_command_count: i32
+
+pub struct PreparedCpuDrawIrDamagePlan:
+    valid: bool
+    content_identity: text
+    surface_width: i32
+    surface_height: i32
+    damage_clip: DrawIrRect
+    commands: [DrawIrCommand]
+    commands_considered: i32
+    commands_culled_by_damage: i32
+
+pub struct DrawIrCpuPreparedDamageOutcome:
+    surface: DrawIrCpuSurface
+    unsupported_kinds: text
+    ops_rendered: i32
+    ops_skipped: i32
+    commands_considered: i32
+    commands_culled_by_damage: i32
+
+pub fn draw_ir_cpu_surface_create(width: i32, height: i32, initial_color: u32) -> DrawIrCpuSurface:
+    if width <= 0 or height <= 0:
+        return DrawIrCpuSurface(
+            width: 0,
+            height: 0,
+            selected_backend: DRAW_IR_BACKEND_CPU,
+            pixels: [],
+            initialized: false
+        )
+    val total: i64 = width.to_i64() * height.to_i64()
+    DrawIrCpuSurface(
+        width: width,
+        height: height,
+        selected_backend: DRAW_IR_BACKEND_CPU,
+        pixels: [initial_color; total],
+        initialized: true
+    )
+
+pub fn draw_ir_cpu_surface_shutdown(surface: DrawIrCpuSurface) -> DrawIrCpuSurface:
+    DrawIrCpuSurface(
+        width: 0,
+        height: 0,
+        selected_backend: surface.selected_backend,
+        pixels: [],
+        initialized: false
+    )
+
+pub fn draw_ir_cpu_read_pixels_with_source(surface: DrawIrCpuSurface) -> DrawIrCpuReadback:
+    DrawIrCpuReadback(pixels: surface.pixels, source: "cpu_mirror")
+
+fn _draw_ir_cpu_plain_rect_valid(command: DrawIrCommand) -> bool:
+    if command.kind != DRAW_IR_COMMAND_RECT:
+        return false
+    if draw_ir_command_has_unsupported_v4_state(command):
+        return false
+    val has_frac = match command.fractional_geometry:
+        case Some(_): true
+        case None: false
+    if has_frac:
+        return false
+    command.computed_style.len() == 0
+
+fn _draw_ir_cpu_command_effective_bounds(command: DrawIrCommand, offset_x: i32, offset_y: i32) -> DrawIrRect:
+    val base = draw_ir_rect_bounds(
+        command.x + offset_x,
+        command.y + offset_y,
+        command.width,
+        command.height
+    )
+    if not command.clip_rect.present:
+        return base
+    val translated_clip = draw_ir_rect_bounds(
+        command.clip_rect.x + offset_x,
+        command.clip_rect.y + offset_y,
+        command.clip_rect.width,
+        command.clip_rect.height
+    )
+    draw_ir_rect_intersection(base, translated_clip)
+
+fn _draw_ir_cpu_fill_clipped_rect(pixels: [u32], surface_width: i32, rect: DrawIrRect, color: u32):
+    if rect.width <= 0 or rect.height <= 0:
+        return
+    if color < 0x01000000u32:
+        return
+    val stride: i64 = surface_width.to_i64()
+    val x0: i64 = rect.x.to_i64()
+    val x1: i64 = (rect.x + rect.width).to_i64()
+    var py: i64 = rect.y.to_i64()
+    val y1: i64 = (rect.y + rect.height).to_i64()
+    while py < y1:
+        val row_base: i64 = py * stride
+        var px: i64 = x0
+        while px < x1:
+            pixels[row_base + px] = color
+            px += 1
+        py += 1
+
+pub fn draw_ir_cpu_seed_composition(surface: DrawIrCpuSurface, composition: DrawIrComposition) -> DrawIrCpuSeedResult:
+    val plan = simple_2d_draw_ir_adv_composition_plan(composition, false)
+    if not surface.initialized or surface.width <= 0 or surface.height <= 0:
+        return DrawIrCpuSeedResult(
+            surface: surface,
+            selected_backend: plan.selected_backend,
+            fallback_required: true,
+            fallback_reason: "cpu-surface-uninitialized",
+            rendered_command_count: 0,
+            skipped_command_count: plan.command_count
+        )
+    val surface_bounds = draw_ir_rect_bounds(0, 0, surface.width, surface.height)
+    var rendered: i32 = 0
+    var skipped: i32 = 0
+    var bi: i64 = 0
+    while bi < composition.batches.len():
+        val batch: DrawIrBatch = composition.batches[bi]
+        val emb = batch.embedding
+        if emb.opacity_milli < 1000 or emb.width <= 0 or emb.height <= 0:
+            skipped += batch.commands.len().to_i32()
+        else:
+            val batch_limit = if emb.clip:
+                draw_ir_rect_intersection(
+                    surface_bounds,
+                    draw_ir_rect_bounds(emb.x, emb.y, emb.width, emb.height)
+                )
+            else:
+                surface_bounds
+            var ci: i64 = 0
+            while ci < batch.commands.len():
+                val cmd: DrawIrCommand = batch.commands[ci]
+                if not _draw_ir_cpu_plain_rect_valid(cmd):
+                    skipped += 1
+                else:
+                    val cmd_bounds = _draw_ir_cpu_command_effective_bounds(cmd, emb.x, emb.y)
+                    val paint_rect = draw_ir_rect_intersection(cmd_bounds, batch_limit)
+                    if paint_rect.width > 0 and paint_rect.height > 0:
+                        _draw_ir_cpu_fill_clipped_rect(surface.pixels, surface.width, paint_rect, cmd.color)
+                        rendered += 1
+                    else:
+                        skipped += 1
+                ci += 1
+        bi += 1
+    DrawIrCpuSeedResult(
+        surface: surface,
+        selected_backend: plan.selected_backend,
+        fallback_required: plan.fallback_required,
+        fallback_reason: plan.fallback_reason,
+        rendered_command_count: rendered,
+        skipped_command_count: skipped
+    )
+
+pub fn draw_ir_cpu_prepare_damage_plan(
+    composition: DrawIrComposition,
+    damage_rects: [i64],
+    width: i32,
+    height: i32,
+    content_identity: text
+) -> PreparedCpuDrawIrDamagePlan:
+    if (content_identity == "" or width <= 0 or height <= 0 or
+        composition.batches.len() != 1 or damage_rects.len() != 4):
+        return PreparedCpuDrawIrDamagePlan(
+            valid: false,
+            content_identity: content_identity,
+            surface_width: width,
+            surface_height: height,
+            damage_clip: draw_ir_no_rect(),
+            commands: [],
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    val dx = damage_rects[0].to_i32()
+    val dy = damage_rects[1].to_i32()
+    val dw = damage_rects[2].to_i32()
+    val dh = damage_rects[3].to_i32()
+    if dx < 0 or dy < 0 or dw <= 0 or dh <= 0 or dx + dw > width or dy + dh > height:
+        return PreparedCpuDrawIrDamagePlan(
+            valid: false,
+            content_identity: content_identity,
+            surface_width: width,
+            surface_height: height,
+            damage_clip: draw_ir_no_rect(),
+            commands: [],
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    val batch = composition.batches[0]
+    val emb = batch.embedding
+    if (emb.x != 0 or emb.y != 0 or emb.width != width or
+        emb.height != height or emb.opacity_milli < 1000):
+        return PreparedCpuDrawIrDamagePlan(
+            valid: false,
+            content_identity: content_identity,
+            surface_width: width,
+            surface_height: height,
+            damage_clip: draw_ir_no_rect(),
+            commands: [],
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    val damage_clip = draw_ir_rect_bounds(dx, dy, dw, dh)
+    var selected: [DrawIrCommand] = []
+    var considered: i32 = 0
+    var culled: i32 = 0
+    var i: i64 = 0
+    while i < batch.commands.len():
+        val cmd = batch.commands[i]
+        if not _draw_ir_cpu_plain_rect_valid(cmd):
+            return PreparedCpuDrawIrDamagePlan(
+                valid: false,
+                content_identity: content_identity,
+                surface_width: width,
+                surface_height: height,
+                damage_clip: draw_ir_no_rect(),
+                commands: [],
+                commands_considered: 0,
+                commands_culled_by_damage: 0
+            )
+        val bounds = _draw_ir_cpu_command_effective_bounds(cmd, 0, 0)
+        val overlap = draw_ir_rect_intersection(bounds, damage_clip)
+        if overlap.width > 0 and overlap.height > 0:
+            selected.push(cmd)
+            considered += 1
+        else:
+            culled += 1
+        i += 1
+    PreparedCpuDrawIrDamagePlan(
+        valid: true,
+        content_identity: content_identity,
+        surface_width: width,
+        surface_height: height,
+        damage_clip: damage_clip,
+        commands: selected,
+        commands_considered: considered,
+        commands_culled_by_damage: culled
+    )
+
+pub fn draw_ir_cpu_render_prepared_damage_plan(
+    surface: DrawIrCpuSurface,
+    plan: PreparedCpuDrawIrDamagePlan,
+    content_identity: text
+) -> DrawIrCpuPreparedDamageOutcome:
+    if not plan.valid:
+        return DrawIrCpuPreparedDamageOutcome(
+            surface: surface,
+            unsupported_kinds: "invalid-prepared-damage-plan",
+            ops_rendered: 0,
+            ops_skipped: 0,
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    if content_identity == "" or plan.content_identity != content_identity:
+        return DrawIrCpuPreparedDamageOutcome(
+            surface: surface,
+            unsupported_kinds: "prepared-damage-stale-content-identity",
+            ops_rendered: 0,
+            ops_skipped: 0,
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    if (not surface.initialized or surface.width != plan.surface_width or
+        surface.height != plan.surface_height):
+        return DrawIrCpuPreparedDamageOutcome(
+            surface: surface,
+            unsupported_kinds: "prepared-damage-surface-mismatch",
+            ops_rendered: 0,
+            ops_skipped: 0,
+            commands_considered: 0,
+            commands_culled_by_damage: 0
+        )
+    var rendered: i32 = 0
+    var i: i64 = 0
+    while i < plan.commands.len():
+        val cmd = plan.commands[i]
+        val bounds = _draw_ir_cpu_command_effective_bounds(cmd, 0, 0)
+        val paint_rect = draw_ir_rect_intersection(bounds, plan.damage_clip)
+        if paint_rect.width > 0 and paint_rect.height > 0:
+            _draw_ir_cpu_fill_clipped_rect(surface.pixels, surface.width, paint_rect, cmd.color)
+            rendered += 1
+        i += 1
+    DrawIrCpuPreparedDamageOutcome(
+        surface: surface,
+        unsupported_kinds: "none",
+        ops_rendered: rendered,
+        ops_skipped: plan.commands_culled_by_damage,
+        commands_considered: plan.commands_considered,
+        commands_culled_by_damage: plan.commands_culled_by_damage
+    )
+
+export DrawIrCpuSurface, DrawIrCpuReadback, DrawIrCpuSeedResult
+export PreparedCpuDrawIrDamagePlan, DrawIrCpuPreparedDamageOutcome
+export draw_ir_cpu_surface_create, draw_ir_cpu_surface_shutdown, draw_ir_cpu_read_pixels_with_source
+export draw_ir_cpu_seed_composition, draw_ir_cpu_prepare_damage_plan, draw_ir_cpu_render_prepared_damage_plan
