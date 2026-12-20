@@ -6,8 +6,10 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { deflateRawSync } = require('node:zlib');
+const { createHash } = require('node:crypto');
 const { WORKFLOW_PATH, JOB_NAME, MANIFEST, Refused, discover, sha256, unpack } =
     require('../fetch-whole-test-actions-handoff.cjs');
+const pilot = require('../fetch-queue-pilot-intake.cjs');
 
 const repo = 'ormastes/simple';
 const prefix = 'repos/' + repo;
@@ -106,6 +108,15 @@ test('binds the exact artifact and refuses duplicate or malformed metadata', () 
 const value = Buffer.from('abc');
 const crc = 0x352441c2;
 
+function fixtureCrc(bytes) {
+    let result = 0xffffffff;
+    for (const byte of bytes) {
+        result ^= byte;
+        for (let bit = 0; bit < 8; bit++) result = (result >>> 1) ^ ((result & 1) ? 0xedb88320 : 0);
+    }
+    return (~result) >>> 0;
+}
+
 function archiveBytes(names, options = {}) {
     const locals = [];
     const central = [];
@@ -114,8 +125,9 @@ function archiveBytes(names, options = {}) {
         const nameBytes = Buffer.from(name);
         const method = options.descriptor ? 8 : 0;
         const flags = options.descriptor ? 8 : 0;
-        const data = options.descriptor ? deflateRawSync(value) : value;
-        const checksum = options.badCrc ? crc ^ 1 : crc;
+        const content = options.contents?.[name] || value;
+        const data = options.descriptor ? deflateRawSync(content) : content;
+        const checksum = (content === value ? crc : fixtureCrc(content)) ^ (options.badCrc ? 1 : 0);
         const local = Buffer.alloc(30);
         local.writeUInt32LE(0x04034b50, 0);
         local.writeUInt16LE(20, 4);
@@ -123,9 +135,9 @@ function archiveBytes(names, options = {}) {
         local.writeUInt16LE(method, 8);
         local.writeUInt16LE(nameBytes.length, 26);
         const fields = Buffer.alloc(12);
-        fields.writeUInt32LE(checksum, 0);
+        fields.writeUInt32LE(checksum >>> 0, 0);
         fields.writeUInt32LE(data.length, 4);
-        fields.writeUInt32LE(value.length, 8);
+        fields.writeUInt32LE(content.length, 8);
         const descriptor = Buffer.alloc(16);
         if (options.descriptor) {
             descriptor.writeUInt32LE(0x08074b50, 0);
@@ -143,7 +155,8 @@ function archiveBytes(names, options = {}) {
         directory.writeUInt16LE(method, 10);
         fields.copy(directory, 16);
         directory.writeUInt16LE(nameBytes.length, 28);
-        directory.writeUInt16LE(name === packageName && options.symlink ? 0xa180 : 0x8180, 40);
+        const link = options.symlink === name || (options.symlink === true && name === packageName);
+        directory.writeUInt16LE(link ? 0xa180 : 0x8180, 40);
         directory.writeUInt32LE(offset, 42);
         central.push(Buffer.concat([directory, nameBytes]));
         offset += member.length;
@@ -194,4 +207,166 @@ test('rejects modified digest, traversal, duplicate, link and conflicting local 
 test('rejects a bad member CRC even with a matching archive digest', async t => {
     const { runUnpack } = await archiveCase(t, { descriptor: true, badCrc: true });
     await assert.rejects(runUnpack, /CRC mismatch/);
+});
+
+test('producer archive cannot select the nested policy', async () => {
+    await assert.rejects(() => unpack('unused', 'unused', null, 'unused'), /exact flat member set/);
+});
+
+const pilotWorkflow = '.github/workflows/whole-test-lanes.yml';
+const pilotFiles = ['resolution-receipt.sdn', 'sspec.sdn', 'queue/gate.log',
+    ...['result', 'result.expectations', 'result.trace-events.sdnstream'].map(name => `queue/trace-queue.abc/${name}`)];
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+
+function pilotArchive(names, options = {}) {
+    const worker = options.worker || 'trace-queue.abc';
+    const referenceWorker = options.referenceWorker || worker;
+    const verdict = `TRACE_QUEUE source_sha=${sha} executed_count=2 scenarios=S1,S2 result=pass`
+        + ` worker_sha256=${'c'.repeat(64)} attempt_id=queue_ctrl_pilot:${sha}:${worker}`
+        + ` evidence_ref=/fixture/build/whole-test-lanes/sspec/queue/${referenceWorker}/result.trace-events.sdnstream\n`;
+    return archiveBytes(names, { ...options, contents: { 'queue/gate.log': Buffer.from(verdict) } });
+}
+
+function pilotFixture(bytes = pilotArchive(pilotFiles)) {
+    const repository = { id: 10, full_name: repo };
+    const runData = {
+        id: 200, run_attempt: 1, workflow_id: 21, path: pilotWorkflow, head_sha: sha,
+        repository, head_repository: repository, event: 'workflow_dispatch', status: 'completed', conclusion: 'success',
+    };
+    const jobList = ['Resolve Attested Phase 4 CLI', 'Whole Test Lane (sspec)'].map(name => ({
+        name, run_id: 200, run_attempt: 1, head_sha: sha, status: 'completed', conclusion: 'success',
+    }));
+    const artifact = {
+        id: 300, name: 'whole-test-lane-sspec-200', expired: false, expires_at: '2099-12-31T00:00:00Z',
+        digest: 'sha256:' + hash(bytes), size_in_bytes: bytes.length,
+        workflow_run: { id: 200, repository_id: 10, head_repository_id: 10, head_sha: sha },
+    };
+    const runAttempt = { ...runData };
+    const matches = [artifact];
+    const comparison = { status: 'ahead' };
+    const responses = {
+        [prefix]: repository,
+        [prefix + '/actions/workflows/whole-test-lanes.yml']: { id: 21, path: pilotWorkflow },
+        [run]: runData, [attempt]: runAttempt,
+        [prefix + '/branches/main']: { protected: true, commit: { sha: 'b'.repeat(40) } },
+        [prefix + '/compare/' + sha + '...' + 'b'.repeat(40)]: comparison,
+        [prefix + '/branches/release%2F1.0.0']: { protected: false },
+        [jobs]: [{ jobs: [jobList[0]] }, { jobs: [jobList[1]] }],
+        [artifacts]: [{ artifacts: [] }, { artifacts: matches }],
+        [artifactPath]: artifact,
+    };
+    const api = (endpoint, paginated = false) => {
+        assert.equal(paginated, [jobs, artifacts].includes(endpoint));
+        assert.ok(Object.hasOwn(responses, endpoint), endpoint);
+        return responses[endpoint];
+    };
+    const download = endpoint => {
+        assert.equal(endpoint, artifactPath + '/zip');
+        return bytes;
+    };
+    const requested = { repository: repo, candidateSha: sha, workflowSha: sha, run: 200, attempt: 1 };
+    return { runData, runAttempt, jobList, artifact, comparison, matches, requested, api, download };
+}
+
+test('pilot refuses differing candidate SHA and re-run before API access', () => {
+    const { requested } = pilotFixture();
+    const noApi = () => assert.fail('untrusted request reached the API');
+    assert.throws(() => pilot.discover(noApi, { ...requested, attempt: 2 }), /first attempt/);
+    assert.throws(() => pilot.discover(noApi, { ...requested, candidateSha: 'f'.repeat(40) }), /exact protected workflow SHA/);
+});
+
+test('pilot authenticates both run endpoints, protected ancestry and required jobs', () => {
+    for (const edit of [
+        data => { data.runData.run_attempt = 2; }, data => { data.runData.head_repository = { id: 999 }; },
+        data => { data.runAttempt.event = 'pull_request'; }, data => { data.runAttempt.workflow_id = 22; },
+        data => { data.runAttempt.head_sha = 'f'.repeat(40); }, data => { data.runAttempt.conclusion = 'failure'; },
+        data => { data.comparison.status = 'diverged'; }, data => { data.jobList[1].conclusion = 'failure'; },
+        data => { data.jobList[0].run_attempt = 2; },
+    ]) {
+        const data = pilotFixture();
+        edit(data);
+        assert.throws(() => pilot.discover(data.api, data.requested), Refused);
+    }
+});
+
+test('pilot verifies unique artifact ownership, expiry, digest and size', () => {
+    for (const edit of [
+        data => { data.matches.push(data.artifact); }, data => { data.artifact.expired = true; },
+        data => { data.artifact.expires_at = '2000-01-01T00:00:00Z'; }, data => { data.artifact.digest = 'bad'; },
+        data => { data.artifact.workflow_run.repository_id = 999; }, data => { data.artifact.size_in_bytes = 99 * 1024 * 1024; },
+    ]) {
+        const data = pilotFixture();
+        edit(data);
+        assert.throws(() => pilot.discover(data.api, data.requested), Refused);
+    }
+});
+
+test('pilot publishes only the six original files and authenticated intake', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-acquire-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const data = pilotFixture(pilotArchive([...pilotFiles, 'sspec.log', 'queue/replays/matching/result'], { descriptor: true }));
+    const output = path.join(root, 'out');
+    await pilot.acquire(data.api, data.download, { ...data.requested, output });
+    assert.deepEqual(fs.readdirSync(output), ['ready']);
+    const ready = path.join(output, 'ready');
+    assert.deepEqual(fs.readdirSync(ready).sort(), ['gate.log', 'intake.sdn', 'resolution-receipt.sdn',
+        'result', 'result.expectations', 'result.trace-events.sdnstream', 'sspec.sdn']);
+    assert.equal(fs.readFileSync(path.join(ready, 'result'), 'utf8'), 'abc');
+    const intake = fs.readFileSync(path.join(ready, 'intake.sdn'), 'utf8');
+    assert.ok(intake.includes(`  archive_sha256: "${data.artifact.digest.slice(7)}"\n`));
+    assert.ok(intake.includes(`  result_sha256: "${hash(value)}"\n`));
+    assert.ok(intake.includes('  run_id: 200\n  run_attempt: 1\n  artifact_id: 300\n'));
+});
+
+test('pilot never publishes missing, ambiguous, unsafe or corrupt evidence', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-refuse-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const [names, options] of [
+        [pilotFiles.slice(1), {}], [[...pilotFiles, 'queue/trace-queue.other/result'], {}],
+        [[...pilotFiles, '../unsafe'], {}], [[...pilotFiles, 'SSPEC.sdn'], {}],
+        [pilotFiles, { symlink: 'sspec.sdn' }], [pilotFiles, { badCrc: true }],
+    ]) {
+        const data = pilotFixture(pilotArchive(names, options));
+        await assert.rejects(() => pilot.acquire(data.api, data.download, { ...data.requested, output: path.join(root, 'out') }), Refused);
+        assert.deepEqual(fs.readdirSync(root), []);
+    }
+    const data = pilotFixture();
+    data.artifact.digest = 'sha256:' + 'f'.repeat(64);
+    await assert.rejects(() => pilot.acquire(data.api, data.download, { ...data.requested, output: path.join(root, 'out') }), /SHA-256 mismatch/);
+    assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test('pilot refuses a valid-looking gate that names a different original worker', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-worker-mismatch-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const options of [{ worker: 'trace-queue.other' }, { referenceWorker: 'trace-queue.other' }]) {
+        const data = pilotFixture(pilotArchive(pilotFiles, options));
+        await assert.rejects(() => pilot.acquire(data.api, data.download, { ...data.requested, output: path.join(root, 'out') }),
+            /verdict does not bind the selected original attempt directory/);
+        assert.deepEqual(fs.readdirSync(root), []);
+    }
+});
+
+test('pilot cannot replace a destination reserved during download', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-race-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const data = pilotFixture();
+    const output = path.join(root, 'out');
+    await assert.rejects(() => pilot.acquire(data.api, endpoint => {
+        fs.mkdirSync(output);
+        return data.download(endpoint);
+    }, { ...data.requested, output }), { code: 'EEXIST' });
+    assert.deepEqual(fs.readdirSync(root), ['out']);
+    assert.deepEqual(fs.readdirSync(output), []);
+});
+
+test('pilot refuses a newly rerun job before publication', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pilot-rerun-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const data = pilotFixture();
+    await assert.rejects(() => pilot.acquire(data.api, endpoint => {
+        data.runData.run_attempt = 2;
+        return data.download(endpoint);
+    }, { ...data.requested, output: path.join(root, 'out') }), /unexpected pilot workflow run/);
+    assert.deepEqual(fs.readdirSync(root), []);
 });
