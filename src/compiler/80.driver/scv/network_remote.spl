@@ -12,12 +12,13 @@
 # (tests run without a real HTTP server).  HTTPS targets would route
 # through http_client in a future network-layer extension.
 
-use app.io.mod (file_exists, file_read, file_write, file_delete, dir_create, is_dir)
+use app.io.mod (file_exists, file_read, file_write, file_delete, dir_create, dir_walk, is_dir)
 use std.nogc_sync_mut.io.file_ops.{file_read_bytes, file_atomic_write_bytes}
 use std.common.crypto.sha256.{sha256_u8_fast_hex}
 use std.convert.{try_parse_int}
 use compiler.driver.scv.store.{scv_repo_exists, scv_read_workspace_commit, scv_commit_state, scv_write_text, scv_restore_op}
-use compiler.driver.scv.core.{scv_state_public_ready, scv_metadata_path_safe}
+use compiler.driver.scv.core.{scv_state_public_ready, scv_metadata_path_safe, scv_objects_dir}
+use compiler.driver.scv.pack.{scv_pack_verify}
 use compiler.driver.scv.integrity.{scv_fsck}
 use compiler.driver.scv.fast_import.{scv_import_git_fast_import}
 use compiler.driver.scv.fast_import_format.{scv_fast_import_validate_stream_bytes}
@@ -277,6 +278,22 @@ fn scv_net_cas_refs_update(remote_dir: text, branch: text, old_etag: text, new_c
 # Network push
 # ---------------------------------------------------------------------------
 
+# fsck checks loose objects only; a corrupt local pack must also block a push.
+fn scv_net_verify_local_packs(root: text) -> text:
+    val pack_dir = "{scv_objects_dir(root)}/packs"
+    if not file_exists(pack_dir):
+        return ""
+    var has_pack = false
+    for path in dir_walk(pack_dir):
+        if path.ends_with(".pack.gz"):
+            has_pack = true
+    if not has_pack:
+        return ""
+    val verify = scv_pack_verify(root, "")
+    if verify.starts_with("ERROR"):
+        return verify
+    ""
+
 pub fn scv_network_push(base_url: text, remote_dir: text, branch: text) -> text:
     val url_check = scv_net_validate_base_url(base_url)
     if url_check.starts_with("ERROR"):
@@ -294,6 +311,9 @@ pub fn scv_network_push(base_url: text, remote_dir: text, branch: text) -> text:
     val fsck = scv_fsck(".")
     if not fsck.starts_with("OK"):
         return fsck
+    val pack_check = scv_net_verify_local_packs(".")
+    if pack_check != "":
+        return pack_check
     dir_create(remote_dir, true)
     val artifact_dir = "{remote_dir}/branches/{branch}"
     val export_result = scv_public_export(".", artifact_dir, branch)
@@ -328,6 +348,9 @@ pub fn scv_network_push_cas(base_url: text, remote_dir: text, branch: text, old_
     val fsck = scv_fsck(".")
     if not fsck.starts_with("OK"):
         return fsck
+    val pack_check = scv_net_verify_local_packs(".")
+    if pack_check != "":
+        return pack_check
     dir_create(remote_dir, true)
     val artifact_dir = "{remote_dir}/branches/{branch}"
     val export_result = scv_public_export(".", artifact_dir, branch)
@@ -733,6 +756,9 @@ pub fn scv_network_push_chunked(base_url: text, remote_dir: text, branch: text, 
     val fsck = scv_fsck(".")
     if not fsck.starts_with("OK"):
         return fsck
+    val pack_check = scv_net_verify_local_packs(".")
+    if pack_check != "":
+        return pack_check
     dir_create(remote_dir, true)
     val artifact_dir = "{remote_dir}/branches/{branch}"
     val export_result = scv_public_export(".", artifact_dir, branch)
