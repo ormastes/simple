@@ -3511,15 +3511,6 @@ int64_t rt_slice_text_bytes(int64_t value, int64_t start, int64_t end, int64_t s
     return (int64_t)rt_slice(value, start, end, step);
 }
 
-int64_t rt_string_char_count(int64_t value)
-{
-    RuntimeString *s = simpleos_as_string(value);
-    if (!s) return 0;
-    int64_t n = 0;
-    for (uint64_t i = 0; i < s->len; i++) n += ((s->data[i] & 0xC0) != 0x80);
-    return n;
-}
-
 int64_t rt_text_find(int64_t value, int64_t needle, int64_t start)
 {
     RuntimeString *h = simpleos_as_string(value), *n = simpleos_as_string(needle);

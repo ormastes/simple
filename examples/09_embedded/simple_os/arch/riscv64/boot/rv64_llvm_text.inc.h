@@ -38,6 +38,15 @@ static Rv64TextView rv64_text_view(RuntimeValue value)
     return (Rv64TextView){raw, len};
 }
 
+int64_t rt_string_char_count(int64_t value)
+{
+    Rv64TextView text = rv64_text_view(value);
+    int64_t count = 0;
+    for (size_t i = 0; i < text.len; i++)
+        count += ((text.data[i] & 0xc0) != 0x80);
+    return count;
+}
+
 int64_t rt_strlen(const char *value)
 {
     return (int64_t)rv64_text_view((RuntimeValue)(uintptr_t)value).len;
