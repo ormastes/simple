@@ -2,6 +2,10 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+unset HOST_SHS_LOADED SIMPLE_HOST_OS SIMPLE_HOST_FIXTURE SIMPLE_HOST_FIXTURE_UNAME_S \
+    SIMPLE_HOST_FIXTURE_UNAME_M SIMPLE_HOST_FIXTURE_UNAME_P SIMPLE_HOST_FIXTURE_MSYSTEM \
+    SIMPLE_HOST_FIXTURE_HAVE _host_cached_live_os _host_dry
+. "$ROOT/scripts/lib/host.shs"
 TMP_BASE="${TMPDIR:-/tmp}"
 cleanup() {
     case "$TMP" in
@@ -30,10 +34,21 @@ COMMON="-D_GNU_SOURCE -std=gnu11 -O1 -g -Wall -Wextra -Werror"
 cc=$(command -v "${CC:-clang}")
 unset SIMPLE_CUDA_PROVIDER_SHA256 SIMPLE_CUDA_PROVIDER_RECEIPT \
     SIMPLE_VULKAN_PROVIDER_SHA256 SIMPLE_VULKAN_PROVIDER_RECEIPT
+hash_files() {
+    hash_rows=$(host_sha256_batch "$@") || return $?
+    printf '%s\n' "$hash_rows" | awk '{
+        row = index($0, "\t")
+        printf "%s  %s\n", substr($0, 1, row - 1), substr($0, row + 1)
+    }'
+}
+source_manifest() {
+    hash_files "$cc" "$SOURCE" "$ROOT/scripts/check/check-gpu-provider-unload-load-race.shs" \
+        "$ROOT/scripts/lib/host.shs" "$ROOT/src/runtime/runtime_native.c" \
+        "$ROOT/src/runtime/runtime_dynload.c"
+}
 if [ "$#" -eq 1 ]; then
     "$cc" --version > "$TMP/toolchain.log"
-    sha256sum "$cc" "$SOURCE" "$ROOT/scripts/check/check-gpu-provider-unload-load-race.shs" \
-        "$ROOT/src/runtime/runtime_native.c" "$ROOT/src/runtime/runtime_dynload.c" > "$TMP/source.sha256"
+    source_manifest > "$TMP/source.sha256"
 fi
 
 build_and_run() {
@@ -81,7 +96,12 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
     build_and_run sanitized "-fsanitize=address,undefined -fno-omit-frame-pointer"
 if [ "$#" -eq 1 ]; then
-    sha256sum -c "$TMP/source.sha256" > "$TMP/source-verification.log"
-    sha256sum "$TMP"/harness-* "$TMP"/*.so "$TMP"/runtime-*.o "$TMP"/run-*.log > "$TMP/artifacts.sha256"
+    source_manifest > "$TMP/source-after.sha256"
+    cmp -s "$TMP/source.sha256" "$TMP/source-after.sha256" || {
+        echo 'source or tool digests changed during execution' >&2
+        exit 1
+    }
+    printf '%s\n' 'Source and tool digests verified' > "$TMP/source-verification.log"
+    hash_files "$TMP"/harness-* "$TMP"/*.so "$TMP"/runtime-*.o "$TMP"/run-*.log > "$TMP/artifacts.sha256"
 fi
 echo "gpu_provider_unload_load_race_status=pass"
