@@ -15,6 +15,8 @@ use os.apps.simple_browser.controlled_search_origin.{
     ControlledSearchResult,
     verify_search_result_matches_expected
 }
+use os.services.input.hangul_ime.{HangulIme}
+use os.services.desktop.seat_clipboard_service.{SeatClipboardService}
 
 struct SearchActionReceipt:
     action_id: text
@@ -24,6 +26,7 @@ struct SearchActionReceipt:
     submit_to_feedback_us: i64
     submit_to_results_us: i64
     response_to_paint_us: i64
+    timing_measured: bool
     dom_revision: i64
     surface_generation: i64
     presented_frame_id: i64
@@ -109,7 +112,47 @@ impl BrowserSessionController:
         self.router.commit_text_input("pending-ok", false)
         self.concurrent_editor_text = self.router.delivered[self.router.delivered.len() - 1].text_commit
 
-    me submit_search(origin: ControlledSearchOrigin, action_id: text, query: text, expect_token: text, force_stale: bool, force_mismatch: bool) -> SearchActionReceipt:
+    me compose_search_hangul(keys: text) -> text:
+        """Compose Korean Hangul 2-Beolsik input into the browser search field."""
+        var ime = HangulIme.new()
+        val composed = ime.feed_sequence(keys)
+        self.search_field_text = composed
+        self.router.commit_text_input(composed, false)
+        composed
+
+    me copy_selection_to_seat(
+        clip: SeatClipboardService,
+        seat_id: text,
+        user_id: text,
+        selected_text: text,
+        is_sensitive: bool,
+        now_ms: i64
+    ) -> Result<bool, text>:
+        clip.copy(seat_id, user_id, "text/plain", selected_text, is_sensitive, now_ms, 30000)
+
+    me paste_from_seat(clip: SeatClipboardService, seat_id: text, user_id: text, now_ms: i64) -> Result<text, text>:
+        val res = clip.paste(seat_id, user_id, now_ms)
+        match res:
+            case Err(e):
+                return Err(e)
+            case Ok(maybe_entry):
+                if maybe_entry.is_none():
+                    return Ok("")
+                return Ok(maybe_entry.unwrap().data)
+
+    me submit_search_timed(
+        origin: ControlledSearchOrigin,
+        action_id: text,
+        query: text,
+        expect_token: text,
+        force_stale: bool,
+        force_mismatch: bool,
+        start_us: i64,
+        feedback_us: i64,
+        results_us: i64,
+        paint_us: i64,
+        timing_measured: bool
+    ) -> SearchActionReceipt:
         self.search_field_text = query
         self.router.commit_text_input(query, false)
         val seq = self.router.delivered[self.router.delivered.len() - 1].seq
@@ -127,14 +170,18 @@ impl BrowserSessionController:
             self.current_url = resp.final_url
             self.history_urls.push(self.current_url)
             self.visible_result_link = result.link_url
+        val fb_dur = if timing_measured and feedback_us >= start_us: feedback_us - start_us else: 0
+        val res_dur = if timing_measured and results_us >= start_us: results_us - start_us else: 0
+        val paint_dur = if timing_measured and paint_us >= results_us: paint_us - results_us else: 0
         val rec = SearchActionReceipt(
             action_id: action_id,
             device_seq: seq,
             focused_widget: "search_input",
             query_submitted: query,
-            submit_to_feedback_us: 1200,
-            submit_to_results_us: 28500,
-            response_to_paint_us: 900,
+            submit_to_feedback_us: fb_dur,
+            submit_to_results_us: res_dur,
+            response_to_paint_us: paint_dur,
+            timing_measured: timing_measured,
             dom_revision: result.dom_revision,
             surface_generation: 2,
             presented_frame_id: fid,
@@ -143,6 +190,9 @@ impl BrowserSessionController:
         )
         self.search_receipts.push(rec)
         rec
+
+    me submit_search(origin: ControlledSearchOrigin, action_id: text, query: text, expect_token: text, force_stale: bool, force_mismatch: bool) -> SearchActionReceipt:
+        self.submit_search_timed(origin, action_id, query, expect_token, force_stale, force_mismatch, 0, 0, 0, 0, false)
 
     me s5_scroll_click_result_and_back() -> bool:
         self.router.route_pointer("phys", EVT_KIND_WHEEL, 300, 300, 0, -240)

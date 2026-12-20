@@ -1,56 +1,133 @@
+#![allow(primitive_api)] # SimpleOS Log Viewer wired to JournalObservabilityService (§6.3, F08)
 use common.ui.widget.{WidgetNode, UITree}
 use nogc_sync_mut.ui.session.{UISession}
 use common.ui.builder.{
     column, row, panel, text_widget, button, label, statusbar,
     build_tree_with_title
 }
+use os.services.observability.journal_service.{JournalObservabilityService, JournalRecord}
+
+fn _build_logviewer_session(records: [JournalRecord], active_filter: text, status_msg: text) -> UISession:
+    val toolbar = row("log_toolbar", [
+        button("log_refresh", "Refresh", "refresh"),
+        button("log_clear", "Clear", "clear_view"),
+        button("log_export", "Export Redacted", "export_log")
+    ])
+    val filters = row("log_filters", [
+        label("log_filter_label", "Filter ({active_filter}):"),
+        button("log_all", "All", "filter_all"),
+        button("log_info", "INFO", "filter_info"),
+        button("log_warn", "WARN", "filter_warn"),
+        button("log_error", "ERROR", "filter_error"),
+        button("log_debug", "DEBUG", "filter_debug")
+    ])
+    var entry_widgets: [WidgetNode] = []
+    if records.len() == 0:
+        entry_widgets.push(text_widget("log_empty", "No matching log records."))
+    else:
+        var i: i64 = 0
+        while i < records.len().to_i64() and i < 64:
+            val r = records[i]
+            entry_widgets.push(text_widget("log_e_{i}", "[{r.severity}] {r.unit}: {r.message}"))
+            i = i + 1
+    val status = statusbar("log_status", "{records.len()} entries | filter={active_filter}", status_msg)
+    val root = column("log_root", [
+        toolbar,
+        filters,
+        panel("log_entries", "System Log", entry_widgets),
+        status
+    ])
+    val tree = build_tree_with_title(root, "Log Viewer", "dark")
+    UISession.new(tree)
 
 class LogViewerApp:
+    journal: JournalObservabilityService?
+    records: [JournalRecord]
+    active_filter: text
+    exported_bundle: text
+    status_msg: text
     session: UISession
 
     static fn new() -> LogViewerApp:
-        val toolbar = row("log_toolbar", [
-            button("log_open", "Open Log", "open_log"),
-            button("log_refresh", "Refresh", "refresh"),
-            button("log_clear", "Clear", "clear_view"),
-            button("log_export", "Export", "export_log")
-        ])
+        val sess = _build_logviewer_session([], "ALL", "No journal attached")
+        LogViewerApp(
+            journal: None,
+            records: [],
+            active_filter: "ALL",
+            exported_bundle: "",
+            status_msg: "No journal attached",
+            session: sess
+        )
 
-        val filters = row("log_filters", [
-            label("log_filter_label", "Filter:"),
-            button("log_all", "All", "filter_all"),
-            button("log_info", "INFO", "filter_info"),
-            button("log_warn", "WARN", "filter_warn"),
-            button("log_error", "ERROR", "filter_error"),
-            button("log_debug", "DEBUG", "filter_debug")
-        ])
+    static fn with_journal(j: JournalObservabilityService) -> LogViewerApp:
+        var app = LogViewerApp.new()
+        app.journal = j
+        app.refresh_from_journal()
+        app
 
-        val log_entries = panel("log_entries", "System Log", [
-            text_widget("log_e1", "[2026-05-07 08:00:01] INFO   kernel: SimpleOS v0.1.0 booting"),
-            text_widget("log_e2", "[2026-05-07 08:00:01] INFO   kernel: Memory: 256 MB detected"),
-            text_widget("log_e3", "[2026-05-07 08:00:02] INFO   driver: Framebuffer initialized 1024x768"),
-            text_widget("log_e4", "[2026-05-07 08:00:02] INFO   vfs: Root filesystem mounted"),
-            text_widget("log_e5", "[2026-05-07 08:00:03] WARN   net: No network interface detected"),
-            text_widget("log_e6", "[2026-05-07 08:00:03] INFO   desktop: Shell started"),
-            text_widget("log_e7", "[2026-05-07 08:00:04] INFO   launcher: Registered 28 applications"),
-            text_widget("log_e8", "[2026-05-07 08:00:05] ERROR  audio: Audio device not found"),
-            text_widget("log_e9", "[2026-05-07 08:00:05] INFO   compositor: Window manager ready"),
-            text_widget("log_e10", "[2026-05-07 08:00:06] DEBUG  shell: Taskbar rendered"),
-            text_widget("log_e11", "[2026-05-07 08:00:10] INFO   app: Log Viewer opened"),
-            text_widget("log_e12", "[2026-05-07 08:00:12] WARN   disk: /dev/sda3 usage above 80%")
-        ])
+    me refresh_from_journal():
+        if me.journal.is_none():
+            me.records = []
+            me.status_msg = "No journal attached"
+            me.session = _build_logviewer_session([], me.active_filter, me.status_msg)
+            return
+        val j = me.journal.unwrap()
+        val sev_filter = if me.active_filter == "ALL": "" else: me.active_filter
+        me.records = j.query("", sev_filter, false)
+        me.status_msg = "Loaded {me.records.len()} records"
+        me.session = _build_logviewer_session(me.records, me.active_filter, me.status_msg)
 
-        val status = statusbar("log_status", "12 entries  |  2 warnings  |  1 error", "/var/log/system.log")
+    fn visible_records() -> [JournalRecord]:
+        me.records
 
-        val root = column("log_root", [
-            toolbar,
-            filters,
-            log_entries,
-            status
-        ])
+    me handle_action(action: text) -> bool:
+        if action == "refresh":
+            me.refresh_from_journal()
+            return true
+        if action == "clear_view":
+            me.records = []
+            me.status_msg = "View cleared"
+            me.session = _build_logviewer_session(me.records, me.active_filter, me.status_msg)
+            return true
+        if action == "export_log":
+            if me.journal.is_some():
+                val j = me.journal.unwrap()
+                me.exported_bundle = j.export_redacted_crash_bundle("")
+                me.status_msg = "Exported redacted crash bundle"
+            else:
+                me.exported_bundle = ""
+                me.status_msg = "No journal attached"
+            return true
+        if action == "filter_all":
+            me.active_filter = "ALL"
+            me.refresh_from_journal()
+            return true
+        if action == "filter_info":
+            me.active_filter = "INFO"
+            me.refresh_from_journal()
+            return true
+        if action == "filter_warn":
+            me.active_filter = "WARN"
+            me.refresh_from_journal()
+            return true
+        if action == "filter_error":
+            me.active_filter = "ERROR"
+            me.refresh_from_journal()
+            return true
+        if action == "filter_debug":
+            me.active_filter = "DEBUG"
+            me.refresh_from_journal()
+            return true
+        false
 
-        val tree = build_tree_with_title(root, "Log Viewer", "dark")
-        LogViewerApp(session: UISession.new(tree))
+    fn render_text_view() -> text:
+        var out = "Log Viewer [filter={me.active_filter}] ({me.records.len()} entries)\n"
+        for r in me.records:
+            out = "{out}  [{r.severity}] {r.unit}: {r.message}\n"
+        out
 
     me build_ui() -> UISession:
+        me.session = _build_logviewer_session(me.records, me.active_filter, me.status_msg)
         me.session
+
+export LogViewerApp
