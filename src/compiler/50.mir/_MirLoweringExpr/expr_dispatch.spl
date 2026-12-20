@@ -9543,8 +9543,9 @@ impl MirLowering:
                     val cmp_res = b_cmp.emit_call(cmp_func, [mir_operand_copy(left_local), mir_operand_copy(right_local)], MirType.i64())
                     self.builder = b_cmp
                     if val cmp_local = cmp_res:
+                        val order_mir_op = self.lower_binop(op)
                         var b_order = self.builder
-                        val ordered = b_order.emit_binop(self.lower_binop(op), mir_operand_copy(cmp_local), mir_operand_const_int(0), MirType.bool())
+                        val ordered = b_order.emit_binop(order_mir_op, mir_operand_copy(cmp_local), mir_operand_const_int(0), MirType.bool())
                         self.builder = b_order
                         return ordered
 
@@ -9562,7 +9563,9 @@ impl MirLowering:
                             result_type = if self.local_is_f32(left_local) and self.local_is_f32(right_local): MirType(kind: MirTypeKind.F32) else: MirType.f64()
                     case _:
                         ()
-                var b = self.builder
+                # Direct self.builder calls, no take window: this path mixes
+                # self calls (local_mir_type_of, gpu_u32_local, box_runtime_value,
+                # emit_int_div_zero_trap_v1) and early Eq/NotEq returns.
                 var left_binop = left_local
                 var right_binop = right_local
                 var left_f32 = false
@@ -9619,9 +9622,9 @@ impl MirLowering:
                     case MirTypeKind.F64: result_f64 = true
                     case _: ()
                 if left_f32 and (right_f64 or result_f64):
-                    left_binop = b.emit_cast(mir_operand_copy(left_binop), MirType.f64())
+                    left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), MirType.f64())
                 if right_f32 and (left_f64 or result_f64):
-                    right_binop = b.emit_cast(mir_operand_copy(right_binop), MirType.f64())
+                    right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), MirType.f64())
                 var comparison = false
                 var ordered_comparison = false
                 match op:
@@ -9637,7 +9640,6 @@ impl MirLowering:
                 if gpu_u32_numeric:
                     left_binop = self.gpu_u32_local(left_binop)
                     right_binop = self.gpu_u32_local(right_binop)
-                    b = self.builder
                     if not comparison:
                         result_type = MirType(kind: MirTypeKind.U32)
                 val left_float = left_f32 or left_f64
@@ -9648,13 +9650,9 @@ impl MirLowering:
                 if mixed_numeric_kinds:
                     match op:
                         case Eq:
-                            val strict_eq = b.emit_const_bool(false)
-                            self.builder = b
-                            return strict_eq
+                            return self.builder.emit_const_bool(false)
                         case NotEq:
-                            val strict_ne = b.emit_const_bool(true)
-                            self.builder = b
-                            return strict_ne
+                            return self.builder.emit_const_bool(true)
                         case _: ()
                 # An unsigned int operand promoted to f64 for a mixed
                 # int/float comparison must use an UNSIGNED int->float
@@ -9683,12 +9681,12 @@ impl MirLowering:
                 if ordered_comparison and mixed_numeric_kinds:
                     if not left_f64:
                         if left_int_unsigned:
-                            left_binop = b.emit_cast(mir_operand_copy(left_binop), MirType(kind: MirTypeKind.U64))
-                        left_binop = b.emit_cast(mir_operand_copy(left_binop), MirType.f64())
+                            left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), MirType(kind: MirTypeKind.U64))
+                        left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), MirType.f64())
                     if not right_f64:
                         if right_int_unsigned:
-                            right_binop = b.emit_cast(mir_operand_copy(right_binop), MirType(kind: MirTypeKind.U64))
-                        right_binop = b.emit_cast(mir_operand_copy(right_binop), MirType.f64())
+                            right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), MirType(kind: MirTypeKind.U64))
+                        right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), MirType.f64())
                 val integer_numeric_op = match op:
                     case Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | Eq | NotEq | Is | IsNot | Lt | LtEq | Gt | GtEq: true
                     case _: false
@@ -9699,20 +9697,16 @@ impl MirLowering:
                     # Preserve negative signed operands and out-of-range bounds
                     # in every consumer, including division/remainder and
                     # comparisons; never truncate the signed peer to u8.
-                    left_binop = b.emit_cast(mir_operand_copy(left_binop), widened_integer_type)
-                    right_binop = b.emit_cast(mir_operand_copy(right_binop), widened_integer_type)
+                    left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), widened_integer_type)
+                    right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), widened_integer_type)
                 elif comparison and left_narrow_int and right_i64:
-                    right_binop = b.emit_cast(mir_operand_copy(right_binop), left_binop_type)
+                    right_binop = self.builder.emit_cast(mir_operand_copy(right_binop), left_binop_type)
                 elif comparison and left_i64 and right_narrow_int:
-                    left_binop = b.emit_cast(mir_operand_copy(left_binop), right_binop_type)
+                    left_binop = self.builder.emit_cast(mir_operand_copy(left_binop), right_binop_type)
                 if comparison and self.is_runtime_value_local(left_binop.id) and self.nil_locals.contains(right_binop.id):
-                    self.builder = b
                     right_binop = self.box_runtime_value(right_binop)
-                    b = self.builder
                 elif comparison and self.nil_locals.contains(left_binop.id) and self.is_runtime_value_local(right_binop.id):
-                    self.builder = b
                     left_binop = self.box_runtime_value(left_binop)
-                    b = self.builder
                 # Integer `/` and `%` check the divisor first: a zero divisor
                 # is a runtime error as on the interpreter, never the hardware
                 # answer. Float division keeps IEEE semantics and a non-zero
@@ -9725,12 +9719,8 @@ impl MirLowering:
                             case _: int_div_or_mod = not left_float and not right_float
                     case _: ()
                 if int_div_or_mod and not self.hir_kind_is_nonzero_int_literal_v1(right.kind):
-                    self.builder = b
                     self.emit_int_div_zero_trap_v1(right_binop, op == HirBinOp.Mod)
-                    b = self.builder
-                val binop_result = b.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)
-                self.builder = b
-                binop_result
+                self.builder.emit_binop(mir_op, mir_operand_copy(left_binop), mir_operand_copy(right_binop), result_type)
 
 
     me payload_decode_failed(variant: text, span: Span):

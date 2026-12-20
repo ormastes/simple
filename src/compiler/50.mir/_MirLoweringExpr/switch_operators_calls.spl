@@ -2434,8 +2434,8 @@ impl MirLowering:
         lowers into its own block, stores its result into a shared temp,
         and jumps to a merge block. Mirrors lower_if's
         temp-then-merge pattern."""
-        var b = self.builder
         val result_slot_type = self.match_result_mir_type(expected_type)
+        var b = self.builder
         val result = b.new_temp(result_slot_type)
         val result_slot_payloadless = mir_join_slot_is_payloadless(result_slot_type)
         val result_slot_unit = mir_join_slot_is_unit(result_slot_type)
@@ -2583,8 +2583,8 @@ impl MirLowering:
         """Emit a nested If chain for sparse / small int matches.
         Cheaper than a jump table when arms < 4 or key span > 1024."""
         val compared_scrut = self.widen_unsigned_word_operand(scrut_local, MirType.i64())
-        var b = self.builder
         val result_slot_type = self.match_result_mir_type(expected_type)
+        var b = self.builder
         val result = b.new_temp(result_slot_type)
         val result_slot_payloadless = mir_join_slot_is_payloadless(result_slot_type)
         val result_slot_unit = mir_join_slot_is_unit(result_slot_type)
@@ -4908,8 +4908,8 @@ impl MirLowering:
             vi = vi + 1
 
         val scrut_local = self.lower_expr(scrutinee)
-        var b = self.builder
         val result_slot_type = self.match_result_mir_type(expected_type)
+        var b = self.builder
         val result = b.new_temp(result_slot_type)
         val result_slot_payloadless = mir_join_slot_is_payloadless(result_slot_type)
         val result_slot_unit = mir_join_slot_is_unit(result_slot_type)
@@ -5915,8 +5915,8 @@ impl MirLowering:
         if enum_discs.len() > 0 and not (enum_runtime_key == "" and unresolved_arm):
             expected_enum_id = self.enum_runtime_id(enum_runtime_key)
 
-        var b = self.builder
         val result_slot_type = self.match_result_mir_type(expected_type)
+        var b = self.builder
         val result = b.new_temp(result_slot_type)
         val result_slot_payloadless = mir_join_slot_is_payloadless(result_slot_type)
         val result_slot_unit = mir_join_slot_is_unit(result_slot_type)
@@ -6399,7 +6399,6 @@ impl MirLowering:
                     # Declared slot (skips wildcards), NOT bind index.
                     val idx_local = bg.emit_const_int(bind_pos_row[fi])
                     self.builder = bg
-                    var bget = self.builder
                     val gf = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_tuple_get"),
                         MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64(), MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
@@ -6411,10 +6410,9 @@ impl MirLowering:
                             self.error_fatal("declared wrapper tuple pattern slot out of bounds", Some(scrutinee.span))
                         else:
                             val field_type = self.lower_type(mir_hir_type_at_v1(native_tuple_fields, slot_index))
-                            gr = Some(bget.emit_get_field(mir_operand_copy(tuple_local), slot_index, field_type))
+                            gr = Some(self.builder.emit_get_field(mir_operand_copy(tuple_local), slot_index, field_type))
                     else:
-                        gr = bget.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
-                    self.builder = bget
+                        gr = self.builder.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
                     if val gl = gr:
                         val tuple_owner_key = if enum_key != "":
                             enum_key
@@ -6517,14 +6515,14 @@ impl MirLowering:
                 val semantic_guard_entry = self.builder.current_block
                 val semantic_guard_offset = self.builder.instructions.len()
                 val guard_local = self.lower_cond_operand(body_arm.guard)
-                var b_guard = self.builder
-                val guard_pass = b_guard.new_block(Some("ematch_guard_pass"))
-                b_guard.terminate_if(mir_operand_copy(guard_local), guard_pass, next_block)
+                # Direct self.builder calls, no take window: enum_semantic_guard_v1
+                # runs between terminate_if and switch_to_block.
+                val guard_pass = self.builder.new_block(Some("ematch_guard_pass"))
+                self.builder.terminate_if(mir_operand_copy(guard_local), guard_pass, next_block)
                 self.enum_semantic_guard_v1(enum_semantic_capture, semantic_arm,
-                    semantic_guard_entry, semantic_guard_offset, b_guard.current_block,
+                    semantic_guard_entry, semantic_guard_offset, self.builder.current_block,
                     mir_operand_copy(guard_local), guard_pass, next_block)
-                b_guard.switch_to_block(guard_pass)
-                self.builder = b_guard
+                self.builder.switch_to_block(guard_pass)
                 self.match_guards_lowered = self.match_guards_lowered + 1
             var narrow_arm_literal: i64? = None
             if body_arm.body.has:
@@ -6535,7 +6533,9 @@ impl MirLowering:
                                 narrow_arm_literal = hir_unsuffixed_int_literal_value(body_arm.body.value)
                         case _: ()
             val arm_result = self.lower_block_expected(body_arm.body, expected_type, narrow_arm_literal)
-            var b_arm2 = self.builder
+            # Direct self.builder calls, no take window: this merge block mixes
+            # self calls (merge_result_is_payloadless, preserve_native_trait_match_result,
+            # local_mir_type_of) and struct_value_syms writes.
             # Guard: if the arm body already terminated (e.g. `return r`), emit
             # NOTHING more into this block. set_terminator would clobber the
             # terminator, and emitting a post-terminator copy is worse: the
@@ -6543,14 +6543,14 @@ impl MirLowering:
             # finalize_block REPLACES block.instructions — wiping every
             # instruction the arm body emitted (the `return 17` const vanished
             # this way, leaving rets of undefined locals).
-            if not b_arm2.current_block_has_explicit_terminator():
+            if not self.builder.current_block_has_explicit_terminator():
                 # `.?` + `??` extraction: if-val on this optional evaluates
                 # FALSE on the stage4 lane (pairing class), silently skipping
                 # the arm-result copy — every value-position match printed 0.
                 if arm_result.? and not result_slot_unit and not self.merge_result_is_payloadless(arm_result ?? LocalId(id: 0)):
                     val arm_result_fb = LocalId(id: 0)
                     val arm_result_local = arm_result ?? arm_result_fb
-                    b_arm2.emit_copy(result, arm_result_local)
+                    self.builder.emit_copy(result, arm_result_local)
                     self.preserve_native_trait_match_result(result, arm_result_local, expected_type, result_defined)
                     merged_arm_locals.push(arm_result_local)
                     result_defined = true
@@ -6575,13 +6575,10 @@ impl MirLowering:
                         else:
                             inferred_known = true
                             inferred_ty = arm_ty_found
-                b_arm2.terminate_goto(merge_block)
+                self.builder.terminate_goto(merge_block)
                 merge_has_incoming = true
-            self.builder = b_arm2
             self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_arm, self.builder.current_block)
-            var b_n = self.builder
-            b_n.switch_to_block(next_block)
-            self.builder = b_n
+            self.builder.switch_to_block(next_block)
             ci = ci + 1
 
         # Guarded catch-alls (`case _ if c:` / `case x if c:`), in source
@@ -6611,23 +6608,20 @@ impl MirLowering:
             val semantic_default_arm = self.enum_semantic_arm_v1(enum_semantic_capture,
                 (if enum_semantic_capture >= 0: semantic_source_indices[gd_idx] else: gd_idx), gd_arm.pattern, None, None, semantic_default_entry, BlockId(id: -1))
             val gd_guard = self.lower_cond_operand(gd_arm.guard)
-            var b_gd = self.builder
-            val gd_pass = b_gd.new_block(Some("ematch_default_guard_pass"))
-            val gd_fail = b_gd.new_block(Some("ematch_default_guard_fail"))
-            b_gd.terminate_if(mir_operand_copy(gd_guard), gd_pass, gd_fail)
+            val gd_pass = self.builder.new_block(Some("ematch_default_guard_pass"))
+            val gd_fail = self.builder.new_block(Some("ematch_default_guard_fail"))
+            self.builder.terminate_if(mir_operand_copy(gd_guard), gd_pass, gd_fail)
             self.enum_semantic_guard_v1(enum_semantic_capture, semantic_default_arm,
-                semantic_default_entry, semantic_default_offset, b_gd.current_block,
+                semantic_default_entry, semantic_default_offset, self.builder.current_block,
                 mir_operand_copy(gd_guard), gd_pass, gd_fail)
-            b_gd.switch_to_block(gd_pass)
-            self.builder = b_gd
+            self.builder.switch_to_block(gd_pass)
             self.match_guards_lowered = self.match_guards_lowered + 1
             val gd_result = self.lower_block_expected(gd_arm.body, expected_type)
-            var b_gd2 = self.builder
-            if not b_gd2.current_block_has_explicit_terminator():
+            if not self.builder.current_block_has_explicit_terminator():
                 if gd_result.? and not result_slot_unit and not self.merge_result_is_payloadless(gd_result ?? LocalId(id: 0)):
                     val gd_fb = LocalId(id: 0)
                     val gd_local = gd_result ?? gd_fb
-                    b_gd2.emit_copy(result, gd_local)
+                    self.builder.emit_copy(result, gd_local)
                     self.preserve_native_trait_match_result(result, gd_local, expected_type, result_defined)
                     merged_arm_locals.push(gd_local)
                     result_defined = true
@@ -6637,20 +6631,20 @@ impl MirLowering:
                         else:
                             inferred_known = true
                             inferred_ty = gd_ty
-                b_gd2.terminate_goto(merge_block)
+                self.builder.terminate_goto(merge_block)
                 merge_has_incoming = true
-            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_default_arm, b_gd2.current_block)
-            b_gd2.switch_to_block(gd_fail)
-            self.builder = b_gd2
+            self.enum_semantic_arm_exit_v1(enum_semantic_capture, semantic_default_arm, self.builder.current_block)
+            self.builder.switch_to_block(gd_fail)
             gdi = gdi + 1
         if guarded_default_srcidx.len() > 0 and not has_default:
+            val gtrap_text_ty = self.bootstrap_text_type()
             var b_gtrap = self.builder
             val gtmsg = "enum match on '" + enum_name + "': no arm matched and every guarded catch-all guard was false"
-            val gtmsg_local = b_gtrap.new_temp(self.bootstrap_text_type())
-            b_gtrap.emit_const(gtmsg_local, MirConstValue.Str(gtmsg), self.bootstrap_text_type())
+            val gtmsg_local = b_gtrap.new_temp(gtrap_text_ty)
+            b_gtrap.emit_const(gtmsg_local, MirConstValue.Str(gtmsg), gtrap_text_ty)
             val gtpanic_op = MirOperand(kind: MirOperandKind.Const(
                 MirConstValue.Str("rt_panic"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [self.bootstrap_text_type()], return_type: MirType.unit(), is_variadic: false)))
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [gtrap_text_ty], return_type: MirType.unit(), is_variadic: false)))
             ), call_origin: MirCallOrigin.Runtime)
             b_gtrap.emit_call(gtpanic_op, [mir_operand_copy(gtmsg_local)], MirType.unit())
             b_gtrap.terminate_abort(gtmsg)
@@ -6830,6 +6824,7 @@ impl MirLowering:
                 total_match_trap_ok = false
             var partial_match_trap_ok = fallthrough_trap_ok and missing_v.len() > 0
             if total_match_trap_ok:
+                val tmsg_text_ty = self.bootstrap_text_type()
                 var b_ft = self.builder
                 if not b_ft.current_block_has_explicit_terminator():
                     var tmsg = "total enum match fell through on '" + enum_name
@@ -6837,11 +6832,11 @@ impl MirLowering:
                     tmsg = tmsg + covered_txt + "), which cover every variant of that enum."
                     tmsg = tmsg + " The scrutinee is not a valid '" + enum_name
                     tmsg = tmsg + "' value (mis-bound receiver, corrupt tag, or bare-name enum collision)."
-                    val tmsg_local = b_ft.new_temp(self.bootstrap_text_type())
-                    b_ft.emit_const(tmsg_local, MirConstValue.Str(tmsg), self.bootstrap_text_type())
+                    val tmsg_local = b_ft.new_temp(tmsg_text_ty)
+                    b_ft.emit_const(tmsg_local, MirConstValue.Str(tmsg), tmsg_text_ty)
                     val tpanic_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_panic"),
-                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [self.bootstrap_text_type()], return_type: MirType.unit(), is_variadic: false)))
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [tmsg_text_ty], return_type: MirType.unit(), is_variadic: false)))
                     ), call_origin: MirCallOrigin.Runtime)
                     b_ft.emit_call(tpanic_op, [mir_operand_copy(tmsg_local)], MirType.unit())
                     b_ft.terminate_abort(tmsg)
@@ -6862,6 +6857,7 @@ impl MirLowering:
                 # trap above). A match WITH a default arm is untouched --
                 # the default is the explicit `case _:` opt-out this message
                 # points at.
+                val pmsg_text_ty = self.bootstrap_text_type()
                 var b_ft = self.builder
                 if not b_ft.current_block_has_explicit_terminator():
                     var pmsg = "enum match fell through on '" + enum_name
@@ -6871,11 +6867,11 @@ impl MirLowering:
                         pmsg = pmsg + " Missing: " + miss_txt + "."
                     pmsg = pmsg + " Falling through would silently yield a placeholder 0;"
                     pmsg = pmsg + " add 'case _:' to make an intentional no-op explicit."
-                    val pmsg_local = b_ft.new_temp(self.bootstrap_text_type())
-                    b_ft.emit_const(pmsg_local, MirConstValue.Str(pmsg), self.bootstrap_text_type())
+                    val pmsg_local = b_ft.new_temp(pmsg_text_ty)
+                    b_ft.emit_const(pmsg_local, MirConstValue.Str(pmsg), pmsg_text_ty)
                     val ppanic_op = MirOperand(kind: MirOperandKind.Const(
                         MirConstValue.Str("rt_panic"),
-                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [self.bootstrap_text_type()], return_type: MirType.unit(), is_variadic: false)))
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [pmsg_text_ty], return_type: MirType.unit(), is_variadic: false)))
                     ), call_origin: MirCallOrigin.Runtime)
                     b_ft.emit_call(ppanic_op, [mir_operand_copy(pmsg_local)], MirType.unit())
                     b_ft.terminate_abort(pmsg)
@@ -6894,13 +6890,12 @@ impl MirLowering:
                     (if enum_semantic_capture >= 0: semantic_source_indices[default_arm_srcidx] else: default_arm_srcidx), default_arm.pattern, None, None,
                     self.builder.current_block, BlockId(id: -1))
             val dres = self.lower_block_expected(default_body, expected_type)
-            var b_d2 = self.builder
             # Same post-terminator guard as the arm loop above.
-            if not b_d2.current_block_has_explicit_terminator():
+            if not self.builder.current_block_has_explicit_terminator():
                 if dres.? and not result_slot_unit and not self.merge_result_is_payloadless(dres ?? LocalId(id: 0)):
                     val drl_fb = LocalId(id: 0)
                     val drl = dres ?? drl_fb
-                    b_d2.emit_copy(result, drl)
+                    self.builder.emit_copy(result, drl)
                     self.preserve_native_trait_match_result(result, drl, expected_type, result_defined)
                     merged_arm_locals.push(drl)
                     result_defined = true
@@ -6910,7 +6905,6 @@ impl MirLowering:
                         else:
                             inferred_known = true
                             inferred_ty = drl_ty_found
-            self.builder = b_d2
         var b_end = self.builder
         if not b_end.current_block_has_explicit_terminator():
             b_end.terminate_goto(merge_block)
