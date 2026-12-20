@@ -1,0 +1,31 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.string_core.{text_to_bytes}
+use app.ui.native_gui_control.{NativeWindowRequest, NativeWindowRequestReader}
+
+describe "Native window access framing":
+    it "waits across a split header terminator and a split UTF-8 scalar":
+        var reader = NativeWindowRequestReader.empty()
+        val first = reader.feed(text_to_bytes("POST /api/test/ui/type HTTP/1.1\r\nContent-Length: 3\r\n\r"))
+        match first:
+            case NativeWindowRequest.Pending: expect(reader.body_start).to_equal(0)
+            case _: fail("partial header dispatched")
+        val second: [u8] = [10, 237]
+        match reader.feed(second):
+            case NativeWindowRequest.Pending: expect(reader.body_start > 0).to_be(true)
+            case _: fail("partial body dispatched")
+        val tail: [u8] = [149, 156]
+        match reader.feed(tail):
+            case NativeWindowRequest.Ready(request):
+                expect(request.path).to_equal("/api/test/ui/type")
+                expect(request.body).to_equal("한")
+            case _: fail("complete UTF-8 request refused")
+
+    it "refuses ambiguous lengths and bytes beyond one request":
+        var duplicate = NativeWindowRequestReader.empty()
+        match duplicate.feed(text_to_bytes("POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\nx")):
+            case NativeWindowRequest.Refused: expect(duplicate.body_start).to_equal(0)
+            case _: fail("ambiguous lengths accepted")
+        var trailing = NativeWindowRequestReader.empty()
+        match trailing.feed(text_to_bytes("GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n\r\n")):
+            case NativeWindowRequest.Refused: expect(trailing.body_start > 0).to_be(true)
+            case _: fail("bytes beyond the request accepted")

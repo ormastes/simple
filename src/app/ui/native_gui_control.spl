@@ -10,12 +10,13 @@ use common.json.value.{json_parse_value, json_value_get, json_value_as_text, jso
 use common.text_advanced.{escape_json}
 use std.nogc_sync_mut.io.tcp.{
     TcpStream,
+    tcp_fd_close,
     tcp_fd_read_line_bounded_or_empty,
     tcp_fd_read_text_or_empty,
     tcp_fd_write_text
 }
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
-use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.sosix.time.{sosix_time_now_monotonic_ms}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
@@ -79,68 +80,126 @@ pub fn native_http_read_request(fd: i64) -> NativeHttpRequest:
 
 val NATIVE_HTTP_WINDOW_HEADER_BYTES: i64 = 32768
 val NATIVE_HTTP_WINDOW_BODY_BYTES: i64 = 65536
-val NATIVE_HTTP_WINDOW_IO_MS: i64 = 25
+val NATIVE_HTTP_WINDOW_DEADLINE_MS: i64 = 250
+val NATIVE_HTTP_WINDOW_READ_BYTES: i64 = 4096
 
-fn _window_http_refused() -> NativeHttpRequest:
-    NativeHttpRequest(method: "", path: "", body: "")
+pub enum NativeWindowRequest:
+    Pending
+    Refused
+    Ready(NativeHttpRequest)
 
-# Return a complete request or refuse it. The host still owns the descriptor.
-# Window input and painting get control back on one deadline, regardless of how
-# many packet fragments the sender produces.
-@allow(primitive_api)
-pub fn native_http_read_window_request(fd: i64) -> NativeHttpRequest:
-    val stream = TcpStream.from_accepted_fd(fd)
-    if not stream.set_write_timeout_status(NATIVE_HTTP_WINDOW_IO_MS):
-        return _window_http_refused()
-    val deadline = time_now_unix_micros() + NATIVE_HTTP_WINDOW_IO_MS * 1000
-    val line = match stream.read_line_until(8192, deadline):
-        case Ok(value): value
-        case Err(_): return _window_http_refused()
-    val request = line.trim().split(" ")
-    if not line.ends_with("\n") or request.len() != 3 or request[0] == "" or request[1] == "":
-        return _window_http_refused()
-    var header_bytes = line.byte_len()
-    var content_length: i64 = -1
-    loop:
-        val header = match stream.read_line_until(8192, deadline):
-            case Ok(value): value
-            case Err(_): return _window_http_refused()
-        header_bytes = header_bytes + header.byte_len()
-        if not header.ends_with("\n") or header_bytes > NATIVE_HTTP_WINDOW_HEADER_BYTES:
-            return _window_http_refused()
-        if header == "\n" or header == "\r\n":
-            break
+struct NativeWindowRequestHead:
+    method: text
+    path: text
+    body_bytes: i64
+
+fn _window_http_head(lines: [text]) -> NativeWindowRequestHead?:
+    if lines.len() == 0:
+        return nil
+    val request = lines[0].trim().split(" ")
+    if request.len() != 3 or request[0] == "" or request[1] == "":
+        return nil
+    var length: i64 = -1
+    for header in lines[1:lines.len()]:
         val lower = header.to_lower()
         if lower.starts_with("transfer-encoding:"):
-            return _window_http_refused()
+            return nil
         if lower.starts_with("content-length:"):
             val digits = header.slice(15, header.byte_len()).trim().bytes()
-            if content_length >= 0 or digits.len() == 0 or digits.len() > 5:
-                return _window_http_refused()
-            content_length = 0
+            if length >= 0 or digits.len() == 0 or digits.len() > 5:
+                return nil
+            length = 0
             for digit in digits:
                 if digit < 48 or digit > 57:
-                    return _window_http_refused()
-                content_length = content_length * 10 + digit.to_i64() - 48
-            if content_length > NATIVE_HTTP_WINDOW_BODY_BYTES:
-                return _window_http_refused()
-    if content_length <= 0:
-        return NativeHttpRequest(method: request[0], path: request[1], body: "")
-    var bytes: [u8] = []
-    while bytes.len() < content_length:
-        val remaining_ms = (deadline - time_now_unix_micros()) / 1000
-        if remaining_ms <= 0 or not stream.set_read_timeout_status(remaining_ms):
-            return _window_http_refused()
-        val chunk = match stream.read(content_length - bytes.len()):
-            case Ok(value): value
-            case Err(_): return _window_http_refused()
-        if chunk.len() == 0 or chunk.len() > content_length - bytes.len():
-            return _window_http_refused()
+                    return nil
+                length = length * 10 + digit.to_i64() - 48
+            if length > NATIVE_HTTP_WINDOW_BODY_BYTES:
+                return nil
+    NativeWindowRequestHead(method: request[0], path: request[1], body_bytes: if length < 0: 0 else: length)
+
+# One connection owned by the window loop. The reader keeps split headers and
+# UTF-8 payloads as bytes and dispatches never depend on a partial request.
+pub class NativeWindowRequestReader:
+    fd: i64
+    deadline_ms: i64
+    bytes: [u8]
+    scan_from: i64
+    body_start: i64
+    head: NativeWindowRequestHead?
+
+    static fn empty() -> NativeWindowRequestReader:
+        NativeWindowRequestReader(fd: -1, deadline_ms: 0, bytes: [], scan_from: 0, body_start: 0, head: nil)
+
+    me start(fd: i64):
+        self.close()
+        val stream = TcpStream.from_accepted_fd(fd)
+        val now = sosix_time_now_monotonic_ms()
+        if now < 0 or stream.enable_nonblocking().is_err():
+            _ = tcp_fd_close(fd)
+            return
+        self.fd = fd
+        self.deadline_ms = now + NATIVE_HTTP_WINDOW_DEADLINE_MS
+
+    me close():
+        val fd = self.fd
+        self.fd = -1
+        self.deadline_ms = 0
+        self.bytes = []
+        self.scan_from = 0
+        self.body_start = 0
+        self.head = nil
+        _ = tcp_fd_close(fd)
+
+    me poll() -> NativeWindowRequest:
+        val now = sosix_time_now_monotonic_ms()
+        if self.fd < 0 or now < 0 or now >= self.deadline_ms:
+            return NativeWindowRequest.Refused
+        val stream = TcpStream.from_accepted_fd(self.fd)
+        match stream.read(NATIVE_HTTP_WINDOW_READ_BYTES):
+            case Ok(chunk):
+                if chunk.len() == 0:
+                    return NativeWindowRequest.Refused
+                self.feed(chunk)
+            # The facade currently reports would-block as a read error.
+            case Err(_): NativeWindowRequest.Pending
+
+    me feed(chunk: [u8]) -> NativeWindowRequest:
         for byte in chunk:
-            bytes.push(byte)
-    match bytes_to_text_checked(bytes):
-        case Ok(body): NativeHttpRequest(method: request[0], path: request[1], body: body)
-        case Err(_): _window_http_refused()
+            self.bytes.push(byte)
+        if self.head == nil:
+            var index = self.scan_from
+            while index + 1 < self.bytes.len():
+                var end = 0
+                if self.bytes[index] == 10 and self.bytes[index + 1] == 10:
+                    end = index + 2
+                elif index + 3 < self.bytes.len() and self.bytes[index] == 13 and self.bytes[index + 1] == 10 and self.bytes[index + 2] == 13 and self.bytes[index + 3] == 10:
+                    end = index + 4
+                if end > 0:
+                    if end > NATIVE_HTTP_WINDOW_HEADER_BYTES:
+                        return NativeWindowRequest.Refused
+                    val header = match bytes_to_text_checked(self.bytes[0:index]):
+                        case Ok(text_value): text_value
+                        case Err(_): return NativeWindowRequest.Refused
+                    self.head = _window_http_head(header.split("\n"))
+                    if self.head == nil:
+                        return NativeWindowRequest.Refused
+                    self.body_start = end
+                    break
+                index = index + 1
+            if self.head == nil:
+                if self.bytes.len() >= NATIVE_HTTP_WINDOW_HEADER_BYTES:
+                    return NativeWindowRequest.Refused
+                self.scan_from = if self.bytes.len() > 3: self.bytes.len() - 3 else: 0
+                return NativeWindowRequest.Pending
+        val head = self.head.?
+        val end = self.body_start + head.body_bytes
+        if self.bytes.len() < end:
+            return NativeWindowRequest.Pending
+        if self.bytes.len() > end:
+            return NativeWindowRequest.Refused
+        match bytes_to_text_checked(self.bytes[self.body_start:end]):
+            case Ok(body): NativeWindowRequest.Ready(NativeHttpRequest(method: head.method, path: head.path, body: body))
+            case Err(_): NativeWindowRequest.Refused
 
 # reason: raw POSIX TCP socket fd HTTP JSON writer
 @allow(primitive_api)
