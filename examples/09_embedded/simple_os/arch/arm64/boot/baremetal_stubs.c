@@ -4395,7 +4395,9 @@ static void arm64_invalidate_dcache_range(uint64_t addr, uint64_t size)
 #define ARM64_VIRTIO_NET_DEVICE_ID 1U
 #define ARM64_NET_QUEUE_SIZE 8U
 #define ARM64_NET_BUFFER_SIZE 2048U
-#define ARM64_NET_HEADER_SIZE 10U
+/* We require VIRTIO_F_VERSION_1. The modern header includes num_buffers
+ * even without VIRTIO_NET_F_MRG_RXBUF, on both transmit and receive. */
+#define ARM64_NET_HEADER_SIZE 12U
 #define ARM64_NET_CONFIG_BASE 0x100U
 #define ARM64_NET_F_MAC 5U
 #define ARM64_NET_F_STATUS 16U
