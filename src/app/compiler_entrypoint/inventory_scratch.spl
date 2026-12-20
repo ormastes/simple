@@ -7,7 +7,7 @@
 use std.nogc_sync_mut.sffi.fs.{file_read_text_at_checked}
 use app.io.env_ops.{env_get}
 use compiler.driver.scv.compile_source_inventory_core.{CompileSourceEventV1, compile_source_inventory_git_event_cost_v1}
-use app.compiler_entrypoint.inventory_cold_checkpoint.{cold_checkpoint_lookup_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{cold_checkpoint_match_candidate_v1}
 use compiler.driver.scv.compile_cost_v1.{ScvCompileCostV1, scv_cost_now_v1, scv_cost_elapsed_v1}
 use compiler.mir._MirLowering.transient_owner_sffi.{transient_array_scope_begin_v1, transient_array_scope_pause_v1, transient_array_scope_end_v1, transient_heap_promote_v1}
 
@@ -25,10 +25,10 @@ fn compiler_inventory_file_event_cost_v1(
     ev
 
 @allow(primitive_api) # reason: internal cache-hit flag paired with promoted file event
-fn compiler_inventory_file_event_cached_cost_v1(
+fn compiler_inventory_file_event_candidate_cost_v1(
     operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?,
-    root_bucket: Dict<text, CompileSourceEventV1>? = None,
-    checkpoint: Dict<text, CompileSourceEventV1>? = None
+    root_candidate: CompileSourceEventV1? = None,
+    checkpoint_candidate: CompileSourceEventV1? = None
 ) -> (CompileSourceEventV1?, bool):
     # SIMPLE_SCV_FILE_EVENT_DEBUG=1: localize the cold-init second-file failure
     # (doc/08_tracking/bug/seed_scv_cold_init_second_file_event_fails_2026-11-05.md).
@@ -53,10 +53,10 @@ fn compiler_inventory_file_event_cached_cost_v1(
     # A root-cache or cold-checkpoint row is reused only for byte-identical
     # content (identity + byte_count + sha256); anything else is recomputed.
     var reused: CompileSourceEventV1? = None
-    if operation == "create" and root_bucket.is_some():
-        reused = cold_checkpoint_lookup_v1(root_bucket!, identity, content!)
-    if reused.is_none() and operation == "create" and checkpoint.is_some():
-        reused = cold_checkpoint_lookup_v1(checkpoint!, identity, content!)
+    if operation == "create" and root_candidate.is_some():
+        reused = cold_checkpoint_match_candidate_v1(root_candidate, identity, content!)
+    if reused.is_none() and operation == "create" and checkpoint_candidate.is_some():
+        reused = cold_checkpoint_match_candidate_v1(checkpoint_candidate, identity, content!)
     val cache_hit = reused.is_some()
     val event = if cache_hit:
         reused!
@@ -78,6 +78,28 @@ fn compiler_inventory_file_event_cached_cost_v1(
         return (None, false)
     (Some(event), cache_hit)
 
+@allow(primitive_api) # reason: internal cache-hit flag paired with promoted file event
+fn compiler_inventory_file_event_cached_cost_v1(
+    operation: text, identity: text, absolute: text, cost: ScvCompileCostV1?,
+    root_bucket: Dict<text, CompileSourceEventV1>? = None,
+    checkpoint: Dict<text, CompileSourceEventV1>? = None
+) -> (CompileSourceEventV1?, bool):
+    var root_cand: CompileSourceEventV1? = None
+    if operation == "create" and root_bucket.is_some():
+        val rmap: Dict<text, CompileSourceEventV1> = root_bucket!
+        if rmap.has(identity):
+            val row: CompileSourceEventV1 = rmap[identity]
+            root_cand = Some(row)
+    var ckpt_cand: CompileSourceEventV1? = None
+    if operation == "create" and checkpoint.is_some():
+        val cmap: Dict<text, CompileSourceEventV1> = checkpoint!
+        if cmap.has(identity):
+            val row: CompileSourceEventV1 = cmap[identity]
+            ckpt_cand = Some(row)
+    compiler_inventory_file_event_candidate_cost_v1(
+        operation, identity, absolute, cost, root_cand, ckpt_cand)
+
 export compiler_inventory_file_event_v1
 export compiler_inventory_file_event_cost_v1
 export compiler_inventory_file_event_cached_cost_v1
+export compiler_inventory_file_event_candidate_cost_v1

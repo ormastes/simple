@@ -334,58 +334,64 @@ fn _root_cache_row_encode_v1(event: CompileSourceEventV1) -> text:
         "{event.export_digest}\t{event.initializer_digest}\t{event.provider_digest}\t" +
         "{event.byte_count}"
 
-pub fn compiler_inventory_root_cache_read_bucket_v1(
+fn _root_cache_read_bucket_events_v1(
     cache_root: text, producer: text, bucket: text
-) -> Dict<text, CompileSourceEventV1>:
-    var loaded: Dict<text, CompileSourceEventV1> = {}
+) -> [CompileSourceEventV1]:
+    var empty: [CompileSourceEventV1] = []
     if cache_root == "" or producer == "" or bucket == "":
-        return loaded
+        return empty
     val path = "{compiler_inventory_root_cache_dir_v1(cache_root)}/{bucket}.v1"
     if not file_is_regular_no_follow(path):
-        return loaded
+        return empty
     val size = file_size(path)
     if size <= 0 or size > COLD_ROOT_CACHE_MAX_BYTES_V1:
-        return loaded
+        return empty
     val content = match file_read_regular_no_follow_bounded(path, size):
-        case Err(_): return loaded
+        case Err(_): return empty
         case Ok(value): value
     val header = _root_cache_header_v1(producer)
     if not content.starts_with(header):
         if content.starts_with("{COLD_ROOT_CACHE_HEADER_V1}\nproducer="):
             val _deleted = file_delete(path)
-        return loaded
+        return empty
     val rest = content.substring(header.byte_len())
     if not rest.starts_with("sha256=") or rest.byte_len() < 72:
-        return loaded
+        return empty
     val expected_seal = rest.substring(7, 71)
     if not compile_source_inventory_digest_valid_v1(expected_seal) or
             rest.substring(71, 72) != "\n":
-        return loaded
+        return empty
     val body = rest.substring(72)
     if sha256_text(body) != expected_seal:
-        return loaded
+        return empty
     val lines = body.split("\n")
     if lines.len() < 2 or not lines[0].starts_with("count="):
-        return loaded
+        return empty
     val count = lines[0].substring(6).to_int() ?? -1
     if count <= 0 or count != lines.len() - 1:
-        return loaded
+        return empty
     var parsed: [CompileSourceEventV1] = []
     var idx: i64 = 1
     while idx < lines.len():
         val fields = lines[idx].split("\t")
         if fields.len() != 7:
-            return loaded
+            return empty
         val byte_count = fields[6].to_int() ?? -1
         val ev = CompileSourceEventV1(
             "git", "create", fields[0], fields[1], fields[2], fields[3],
             fields[4], fields[5], byte_count)
         if not _root_cache_event_valid_v1(ev):
-            return loaded
+            return empty
         parsed.push(ev)
         idx = idx + 1
     _root_cache_buckets_loaded_v1 = _root_cache_buckets_loaded_v1 + 1
-    for ev in parsed:
+    parsed
+
+pub fn compiler_inventory_root_cache_read_bucket_v1(
+    cache_root: text, producer: text, bucket: text
+) -> Dict<text, CompileSourceEventV1>:
+    var loaded: Dict<text, CompileSourceEventV1> = {}
+    for ev in _root_cache_read_bucket_events_v1(cache_root, producer, bucket):
         loaded[ev.source_identity] = ev
     loaded
 
@@ -491,6 +497,107 @@ pub fn compiler_inventory_root_cache_session_flush_v1(
             val _ok = compiler_inventory_root_cache_write_bucket_v1(
                 session.cache_root, session.producer, bucket, entries)
 
+var _rc_active_cache_root_v1: text = ""
+var _rc_active_producer_v1: text = ""
+var _rc_active_entries_v1: Dict<text, CompileSourceEventV1> = {}
+var _rc_active_bucket_of_key_v1: Dict<text, text> = {}
+var _rc_active_loaded_buckets_v1: Dict<text, bool> = {}
+var _rc_active_dirty_buckets_v1: Dict<text, bool> = {}
+
+pub fn compiler_inventory_root_cache_active_abort_v1():
+    _rc_active_cache_root_v1 = ""
+    _rc_active_producer_v1 = ""
+    _rc_active_entries_v1 = {}
+    _rc_active_bucket_of_key_v1 = {}
+    _rc_active_loaded_buckets_v1 = {}
+    _rc_active_dirty_buckets_v1 = {}
+
+pub fn compiler_inventory_root_cache_active_begin_v1(cache_root: text):
+    compiler_inventory_root_cache_active_abort_v1()
+    _rc_active_cache_root_v1 = cache_root
+    _rc_active_producer_v1 = if cache_root != "": cold_checkpoint_producer_v1() else: ""
+
+fn _rc_active_ensure_bucket_loaded_v1(bucket: text):
+    if not _rc_active_loaded_buckets_v1.has(bucket):
+        _rc_active_loaded_buckets_v1[bucket] = true
+        val loaded_rows = _root_cache_read_bucket_events_v1(
+            _rc_active_cache_root_v1, _rc_active_producer_v1, bucket)
+        for ev in loaded_rows:
+            if compiler_inventory_root_bucket_v1(ev.source_identity) == bucket:
+                _rc_active_entries_v1[ev.source_identity] = ev
+                _rc_active_bucket_of_key_v1[ev.source_identity] = bucket
+
+pub fn compiler_inventory_root_cache_active_lookup_v1(
+    identity: text
+) -> (text, CompileSourceEventV1?):
+    if _rc_active_cache_root_v1 == "" or _rc_active_producer_v1 == "":
+        return ("", None)
+    val bucket = compiler_inventory_root_bucket_v1(identity)
+    if bucket == "":
+        return ("", None)
+    _rc_active_ensure_bucket_loaded_v1(bucket)
+    if _rc_active_entries_v1.has(identity):
+        val hit: CompileSourceEventV1 = _rc_active_entries_v1[identity]
+        return (bucket, Some(hit))
+    (bucket, None)
+
+pub fn compiler_inventory_root_cache_active_put_v1(
+    bucket: text, event: CompileSourceEventV1
+):
+    if _rc_active_cache_root_v1 == "" or _rc_active_producer_v1 == "" or bucket == "":
+        return
+    val create_ev = if event.operation == "create":
+        event
+    else:
+        CompileSourceEventV1(
+            "git", "create", event.source_identity, event.content_digest,
+            event.semantic_digest, event.export_digest,
+            event.initializer_digest, event.provider_digest, event.byte_count)
+    if not _root_cache_event_valid_v1(create_ev):
+        return
+    if compiler_inventory_root_bucket_v1(create_ev.source_identity) != bucket:
+        return
+    _rc_active_ensure_bucket_loaded_v1(bucket)
+    if _rc_active_entries_v1.has(create_ev.source_identity):
+        val prior: CompileSourceEventV1 = _rc_active_entries_v1[create_ev.source_identity]
+        if prior.content_digest == create_ev.content_digest and
+                prior.byte_count == create_ev.byte_count:
+            return
+    _rc_active_entries_v1[create_ev.source_identity] = create_ev
+    _rc_active_bucket_of_key_v1[create_ev.source_identity] = bucket
+    _rc_active_dirty_buckets_v1[bucket] = true
+
+pub fn compiler_inventory_root_cache_active_flush_and_clear_v1():
+    if _rc_active_cache_root_v1 != "" and _rc_active_producer_v1 != "" and
+            _rc_active_dirty_buckets_v1.len() > 0:
+        var tagged: [text] = []
+        for key in _rc_active_entries_v1.keys():
+            if _rc_active_bucket_of_key_v1.has(key):
+                val b: text = _rc_active_bucket_of_key_v1[key]
+                if _rc_active_dirty_buckets_v1.has(b):
+                    tagged.push("{b}\t{key}")
+        tagged.sort()
+        var cur_bucket = ""
+        var bucket_entries: Dict<text, CompileSourceEventV1> = {}
+        for row in tagged:
+            val sep = row.index_of("\t")
+            if sep <= 0:
+                continue
+            val b = row.substring(0, sep)
+            val key = row.substring(sep + 1)
+            if b != cur_bucket:
+                if cur_bucket != "":
+                    val _ok = compiler_inventory_root_cache_write_bucket_v1(
+                        _rc_active_cache_root_v1, _rc_active_producer_v1, cur_bucket, bucket_entries)
+                cur_bucket = b
+                bucket_entries = {}
+            val ev: CompileSourceEventV1 = _rc_active_entries_v1[key]
+            bucket_entries[key] = ev
+        if cur_bucket != "":
+            val _ok = compiler_inventory_root_cache_write_bucket_v1(
+                _rc_active_cache_root_v1, _rc_active_producer_v1, cur_bucket, bucket_entries)
+    compiler_inventory_root_cache_active_abort_v1()
+
 export COMPILER_INVENTORY_SCOPES_PTR_HEADER_V1, COLD_ROOT_CACHE_HEADER_V1
 export CompilerInventoryRootCacheStatsV1, CompilerInventoryRootCacheSessionV1
 export compiler_inventory_root_cache_reset_stats_v1, compiler_inventory_root_cache_stats_v1
@@ -509,3 +616,8 @@ export compiler_inventory_root_cache_session_open_v1
 export compiler_inventory_root_cache_session_bucket_v1
 export compiler_inventory_root_cache_session_put_v1
 export compiler_inventory_root_cache_session_flush_v1
+export compiler_inventory_root_cache_active_begin_v1
+export compiler_inventory_root_cache_active_abort_v1
+export compiler_inventory_root_cache_active_lookup_v1
+export compiler_inventory_root_cache_active_put_v1
+export compiler_inventory_root_cache_active_flush_and_clear_v1
