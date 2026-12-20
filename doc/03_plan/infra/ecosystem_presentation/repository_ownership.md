@@ -47,6 +47,8 @@ The eight destinations own ongoing product edits. The 15 listed paths are Phase 
 
 The standalone CI jobs need an attested Linux SDK to run qualification. The December 20 jobs stopped during SDK acquisition because they could find no attested Linux x86-64 package in the compiler's GitHub releases. [Browser job](https://github.com/ormastes/simple-browser/actions/runs/50610063417), [Caret Suite job](https://github.com/ormastes/simple-caret-suite/actions/runs/50598093440), [SimpleOS job](https://github.com/ormastes/simple-os/actions/runs/50598093604).
 
+The [round-robin precheck](../../../../config/ci/round_robin_targets.sdn) pins the eight fallback Git checkouts and records the fetched commit. This verifies the package and source and test file presence. Standalone runtime qualification still requires executed behavioral tests with the exact SDK.
+
 | Cohort | Required before Phase 2 |
 | --- | --- |
 | Restaurant and Payment | Qualify a standalone restaurant workflow, a pinned consumer using the existing Payment imports and profile, and the parent callers and Carbon inputs. |

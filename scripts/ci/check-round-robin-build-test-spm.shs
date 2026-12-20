@@ -328,12 +328,21 @@ parse_spm_slot() {
             return s
         }
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        /^spm_ecosystem_slots[[:space:]]*\|/ { in_tbl = 1; next }
+        /^spm_ecosystem_slots[[:space:]]*\|/ {
+            in_tbl = 1
+            requires_pin = index($0, "checkout_pin") > 0
+            next
+        }
         /^[a-zA-Z0-9_]+[[:space:]]*\|/ { in_tbl = 0; next }
         in_tbl {
             s = trim($1)
             if (s == target) {
-                printf "%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6)
+                pin = trim($7)
+                if (requires_pin && (length(pin) != 40 || pin !~ /^[0-9a-f]+$/)) {
+                    printf "Invalid checkout pin for ecosystem slot %s\n", s > "/dev/stderr"
+                    exit 2
+                }
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", trim($1), trim($2), trim($3), trim($4), trim($5), trim($6), pin
                 exit 0
             }
         }
@@ -456,7 +465,7 @@ write_round_robin_receipt() {
         echo "test_exit_code: $_wrr_test_rc"
         echo "strict_tests: $_wrr_strict"
         echo ""
-        echo "spm_results |slot, pkg, status, mode, elapsed_sec, manifest_ok|"
+        echo "spm_results |slot, pkg, status, mode, elapsed_sec, manifest_ok, checkout_commit|"
         if [ -n "$_wrr_spm_rows" ] && [ -f "$_wrr_spm_rows" ]; then
             cat "$_wrr_spm_rows"
         fi
@@ -479,11 +488,15 @@ run_spm_download_check() {
     _rsd_check_path=$7
     _rsd_has_run=$8
     _rsd_out_log=$9
+    _rsd_test_path=${10:-}
+    _rsd_pin=${11:-}
 
     _rsd_ws=$(mktemp -d "${TMPDIR:-/tmp}/ci-spm-check.XXXXXX")
+    _rsd_pkg_dir="$_rsd_ws/pkgs/$_rsd_pkg"
     _rsd_t0=$(date +%s)
     _rsd_mode="spm_cli"
     _rsd_rc=0
+    SPM_CHECK_COMMIT="unreported"
 
     if [ "$_rsd_has_run" -eq 1 ]; then
         (
@@ -492,6 +505,21 @@ run_spm_download_check() {
             SIMPLE_PACKAGES_DIR="$_rsd_ws/pkgs" \
             timeout 60 "$_rsd_runner" run "$_rsd_root/src/app/spm/main.spl" -- install "$_rsd_pkg"
         ) >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+    elif [ -n "$_rsd_pin" ]; then
+        _rsd_mode="git_fallback_pinned"
+        (
+            if ! printf '%s\n' "$_rsd_pin" | grep -Eq '^[0-9a-f]{40}$'; then
+                echo "Invalid ecosystem checkout pin: $_rsd_pin" >&2
+                exit 1
+            fi
+            git init -q "$_rsd_pkg_dir" &&
+            timeout 60 git -C "$_rsd_pkg_dir" fetch --depth 1 -- "$_rsd_repo" "$_rsd_pin" &&
+            git -C "$_rsd_pkg_dir" checkout --quiet --detach FETCH_HEAD &&
+            [ "$(git -C "$_rsd_pkg_dir" rev-parse HEAD)" = "$_rsd_pin" ]
+        ) >"$_rsd_out_log" 2>&1 || _rsd_rc=$?
+        if [ "$_rsd_rc" -eq 0 ]; then
+            SPM_CHECK_COMMIT="$_rsd_pin"
+        fi
     else
         _rsd_mode="git_fallback_no_run"
         mkdir -p "$_rsd_ws/pkgs"
@@ -518,7 +546,6 @@ run_spm_download_check() {
         return 1
     fi
 
-    _rsd_pkg_dir="$_rsd_ws/pkgs/$_rsd_pkg"
     if [ ! -d "$_rsd_pkg_dir" ]; then
         SPM_CHECK_REASON=$(classify_spm_failure_reason "$_rsd_out_log")
         if [ "$SPM_CHECK_REASON" = "download_failed" ]; then
@@ -544,7 +571,18 @@ run_spm_download_check() {
         rm -rf "$_rsd_ws"
         return 1
     fi
-    if [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+    if [ "$_rsd_mode" = "git_fallback_pinned" ]; then
+        for _rsd_target in "$_rsd_check_path" "$_rsd_test_path"; do
+            if [ ! -f "$_rsd_pkg_dir/$_rsd_target" ] || [ ! -s "$_rsd_pkg_dir/$_rsd_target" ]; then
+                echo "Missing or empty standalone target: ${_rsd_target:-<blank>}" >>"$_rsd_out_log"
+                SPM_CHECK_REASON="missing_manifest"
+                SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
+                rm -rf "$_rsd_ws"
+                return 1
+            fi
+        done
+    elif [ "$_rsd_mode" = "git_fallback_no_run" ] && [ -n "$_rsd_check_path" ] && [ ! -s "$_rsd_pkg_dir/$_rsd_check_path" ]; then
+        echo "Missing standalone check target: $_rsd_check_path" >>"$_rsd_out_log"
         SPM_CHECK_REASON="missing_manifest"
         SPM_CHECK_FALLBACK_HINT=$(format_spm_fallback_hint "$_rsd_repo" "$SPM_CHECK_REASON")
         rm -rf "$_rsd_ws"
@@ -684,6 +722,39 @@ EOF
         exit 1
     fi
     echo "PASS (c): mock SPM downloadable pass vs failure"
+
+    # Exercise the same pinned fetch as CI, with a branch that moved after the pin.
+    _st_repo="$_st_dir/satellite"
+    git init -q -b main "$_st_repo"
+    printf 'package:\n  name: example\n' > "$_st_repo/package.sdn"
+    printf 'entry\n' > "$_st_repo/check.spl"
+    printf 'spec\n' > "$_st_repo/test.spl"
+    git -C "$_st_repo" -c core.autocrlf=false add .
+    git -C "$_st_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm 'Pinned fixture'
+    _st_pin=$(git -C "$_st_repo" rev-parse HEAD)
+    git -C "$_st_repo" rm -q test.spl
+    git -C "$_st_repo" -c user.name=fixture -c user.email=fixture@example.invalid commit -qm 'Move main'
+    _st_moved=$(git -C "$_st_repo" rev-parse HEAD)
+
+    run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main check.spl 0 "$_st_dir/pinned.log" test.spl "$_st_pin" || {
+        cat "$_st_dir/pinned.log" >&2
+        echo "SELFTEST FAIL: pinned checkout failed" >&2; exit 1
+    }
+    [ "$SPM_CHECK_COMMIT" = "$_st_pin" ] || { echo "SELFTEST FAIL: missing checkout commit" >&2; exit 1; }
+    if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main check.spl 0 "$_st_dir/moved.log" test.spl "$_st_moved"; then
+        echo "SELFTEST FAIL: pinned checkout accepted the missing test target" >&2; exit 1
+    fi
+    if run_spm_download_check "$_st_dir/mock_root" "" "" example "$_st_repo" main "" 0 "$_st_dir/blank.log" test.spl "$_st_pin"; then
+        echo "SELFTEST FAIL: pinned checkout accepted an empty check path" >&2; exit 1
+    fi
+    cat > "$_st_dir/missing-pin.sdn" <<'EOF'
+spm_ecosystem_slots |slot, pkg, repo, branch, check_path, test_path, checkout_pin|
+  0, example, repo, main, check.spl, test.spl,
+EOF
+    if parse_spm_slot "$_st_dir/missing-pin.sdn" 0 >"$_st_dir/pin-result" 2>&1; then
+        echo "SELFTEST FAIL: pin-aware target accepted a missing pin" >&2; exit 1
+    fi
+    echo "PASS: pinned checkout ignores branch movement and rejects missing pins or targets"
 
     # (d) SDN parser sanity on real targets file if present
     if [ -f "$ROOT_DIR/config/ci/round_robin_targets.sdn" ]; then
@@ -1018,9 +1089,11 @@ for _ss in $SPM_SLOTS; do
     _srepo=$(printf '%s' "$_srow" | cut -f3)
     _sbranch=$(printf '%s' "$_srow" | cut -f4)
     _scheck=$(printf '%s' "$_srow" | cut -f5)
+    _stest=$(printf '%s' "$_srow" | cut -f6)
+    _spin=$(printf '%s' "$_srow" | cut -f7)
     echo "[4/4 SPM $_ss] Checking downloadable install: $_spkg ($_srepo @ $_sbranch)"
     _slog="$WORK_TMP/spm_${_ss}.log"
-    if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog"; then
+    if run_spm_download_check "$ROOT_DIR" "$SIMPLE_BIN" "$RUNNER_BIN" "$_spkg" "$_srepo" "$_sbranch" "$_scheck" "$HAS_RUN" "$_slog" "$_stest" "$_spin"; then
         _sstatus="PASS"
     else
         _sstatus="FAIL"
@@ -1030,7 +1103,7 @@ for _ss in $SPM_SLOTS; do
         tail -n 20 "$_slog" >&2
         printf '  %s, %s, %s, %s, "%s"\n' "$_ss" "$_spkg" "$_srepo" "$SPM_CHECK_REASON" "$_shint_esc" >> "$SPM_DIAGS_FILE"
     fi
-    printf '  %s, %s, %s, %s, %s, %s\n' "$_ss" "$_spkg" "$_sstatus" "$SPM_CHECK_MODE" "$SPM_CHECK_ELAPSED" "$SPM_MANIFEST_OK" >> "$SPM_ROWS_FILE"
+    printf '  %s, %s, %s, %s, %s, %s, %s\n' "$_ss" "$_spkg" "$_sstatus" "$SPM_CHECK_MODE" "$SPM_CHECK_ELAPSED" "$SPM_MANIFEST_OK" "$SPM_CHECK_COMMIT" >> "$SPM_ROWS_FILE"
 done
 
 END_TS=$(date +%s)
