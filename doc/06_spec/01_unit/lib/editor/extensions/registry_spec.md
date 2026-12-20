@@ -132,6 +132,7 @@ match reg.run("no.such", "x"):
 
 - duplicate command id: first wins, conflict recorded
 - Verify: duplicate command id: first wins, conflict recorded
+- Repeat duplicate registration and check the counter advances while registry size stays at one.
    - Expected: d2.kind equals `command-conflict`
    - Expected: reg.count() equals `1`
    - Expected: reg.conflict_count() equals `1`
