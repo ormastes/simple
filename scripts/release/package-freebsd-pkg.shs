@@ -1,0 +1,129 @@
+#!/bin/sh
+# Build a FreeBSD amd64 native installer from an admitted release payload.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+. "$script_dir/../lib/host.shs"
+
+die() { echo "package-freebsd-pkg: $*" >&2; exit 1; }
+
+[ "$#" -eq 7 ] || die "usage: $0 sdk|spm VERSION OS_MAJOR PAYLOAD SHA256 --out-dir|--stage-out DIRECTORY"
+product=$1
+version=$2
+os_major=$3
+payload=$4
+digest=$5
+mode=$6
+output=$7
+prefix=/usr/local
+case "$product" in
+  sdk) name=simple-sdk; other=simple-spm; description="Simple Developer SDK with SPM" ;;
+  spm) name=simple-spm; other=simple-sdk; description="Standalone Simple Package Manager" ;;
+  *) die "unknown product '$product'" ;;
+esac
+case "$mode" in
+  --out-dir)
+    [ "$(uname -s)" = FreeBSD ] && [ "$(uname -m)" = amd64 ] || die "pkg creation requires FreeBSD amd64"
+    [ "$(uname -r | cut -d. -f1)" = "$os_major" ] || die "native FreeBSD major does not match input ABI"
+    command -v pkg >/dev/null 2>&1 || die "pkg is required"
+    ;;
+  --stage-out) ;;
+  *) die "unknown output mode '$mode'" ;;
+esac
+printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' || die "invalid version"
+printf '%s\n' "$os_major" | grep -Eq '^[1-9][0-9]*$' || die "invalid FreeBSD major"
+printf '%s\n' "$digest" | grep -Eq '^[a-f0-9]{64}$' || die "invalid SHA-256"
+[ -f "$payload" ] && [ -s "$payload" ] || die "missing payload"
+[ "$(host_sha256_file "$payload")" = "$digest" ] || die "payload digest mismatch"
+pkg_version=$(printf '%s\n' "$version" | sed 's/-rc\./.rc/')
+abi="FreeBSD:$os_major:amd64"
+
+if [ "$mode" = --stage-out ]; then
+  mkdir "$output" || die "stage output must be a new directory"
+  work=$(CDPATH= cd -- "$output" && pwd -P)
+else
+  mkdir -p "$output"
+  output=$(CDPATH= cd -- "$output" && pwd -P)
+  work=$(mktemp -d "$output/.freebsd-pkg.XXXXXX")
+fi
+complete=no
+trap 'if [ "$mode" = --out-dir ] || [ "$complete" = no ]; then rm -rf -- "$work"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
+stage="$work/root"
+metadata="$work/metadata"
+mkdir -p "$stage$prefix/bin" "$metadata"
+
+if [ "$product" = sdk ]; then
+  # SDK assembly emits a single named root with regular members only.
+  archive_root="simple-sdk-$version-freebsd-x86_64"
+  tar -tzf "$payload" > "$work/members"
+  awk -v root="$archive_root" '
+    index($0, root "/") != 1 && $0 != root { exit 1 }
+    /(^|\/)\.\.?($|\/)|[[:space:]\\]|\/\// { exit 1 }
+    END { if (NR == 0) exit 1 }
+  ' "$work/members" || die "unsafe SDK archive paths or unexpected archive root"
+  tar -tvzf "$payload" > "$work/types"
+  awk 'substr($0,1,1) != "-" && substr($0,1,1) != "d" { exit 1 }' "$work/types" ||
+    die "SDK archive contains a non-regular member"
+
+  sdk="$stage$prefix/libexec/simple-sdk"
+  mkdir -p "$sdk"
+  tar -xzf "$payload" --strip-components 1 --no-same-owner --no-same-permissions -C "$sdk"
+  inventory="$sdk/SDK_INVENTORY.sdn"
+  [ -f "$inventory" ] &&
+    grep -Fxq "version: $version" "$inventory" &&
+    grep -Fxq 'profile: sdk' "$inventory" &&
+    grep -Fxq 'platform: freebsd-x86_64' "$inventory" &&
+    grep -Fxq 'variant: release' "$inventory" &&
+    grep -Fxq 'cap_spm: bin/spm' "$inventory" ||
+    die "SDK inventory must declare the matching FreeBSD release and standalone bin/spm"
+  for binary in simple simple-runtime simple_build_runner simple_test_runner spm; do
+    [ -s "$sdk/bin/$binary" ] && [ -x "$sdk/bin/$binary" ] || die "SDK is missing executable $binary"
+  done
+  printf '#!/bin/sh\nexec /usr/local/libexec/simple-sdk/bin/simple "$@"\n' > "$stage$prefix/bin/simple"
+  chmod 0755 "$stage$prefix/bin/simple"
+  ln -s ../libexec/simple-sdk/bin/spm "$stage$prefix/bin/spm"
+  spm_binary="$sdk/bin/spm"
+else
+  install -m 0755 "$payload" "$stage$prefix/bin/spm"
+  spm_binary="$stage$prefix/bin/spm"
+fi
+printf '%s\n' \
+  "name: $name" \
+  "version: $pkg_version" \
+  "origin: devel/$name" \
+  "comment: \"$description\"" \
+  "desc: \"$description\"" \
+  "www: \"https://github.com/ormastes/simple\"" \
+  "maintainer: \"https://github.com/ormastes/simple/issues\"" \
+  "abi: \"$abi\"" \
+  "prefix: $prefix" \
+  "categories: [devel]" \
+  "annotations: {simple_release_version: \"$version\", simple_payload_sha256: \"$digest\"}" \
+  > "$metadata/+MANIFEST"
+(cd "$stage"; find "./usr/local" \( -type f -o -type l \) -print) > "$work/files"
+{
+  printf '@conflict %s-*\n' "$other"
+  sed 's/^\.//' "$work/files" | LC_ALL=C sort
+} > "$metadata/plist"
+
+if [ "$mode" = --out-dir ]; then
+  # Probe only the native payload we are about to hand to the OS packager.
+  spm_version=$("$spm_binary" --version) || die "standalone SPM failed to execute"
+  printf '%s\n' "$spm_version" | grep -Eq '^spm v?[0-9]' || die "standalone SPM identity probe failed"
+  if [ "$product" = sdk ]; then
+    simple_version=$("$sdk/bin/simple" --version) || die "SDK compiler failed to execute"
+    printf '%s\n' "$simple_version" | grep -qi 'simple' || die "SDK compiler identity probe failed"
+  fi
+  mkdir "$work/artifacts"
+  pkg create -f txz -r "$stage" -m "$metadata" -p "$metadata/plist" -o "$work/artifacts"
+  set -- "$work"/artifacts/*
+  [ "$#" -eq 1 ] && [ -s "$1" ] || die "pkg create did not produce a single artifact"
+  artifact="$output/$name-$version-freebsd-$os_major-amd64.pkg"
+  ln "$1" "$artifact" || die "artifact already exists or could not be activated"
+  printf '%s\n' "$artifact"
+else
+  printf 'Staged %s for %s in %s\n' "$name" "$abi" "$output"
+fi
+complete=yes
