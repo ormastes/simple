@@ -7,7 +7,11 @@ use common.ui.widget.{UITree}
 use common.ui.window.{WindowManager, ManagedWindow}
 use common.ui.window_surface_registry.{UiWindowSurfaceRegistry, UI_SURFACE_KIND_LEGACY}
 use common.ui.taskbar_model.{TaskbarModel}
-use common.ui.wm_chrome_theme.{wm_chrome_theme}
+use common.ui.wm_chrome_theme.{
+    wm_chrome_theme,
+    active_wm_theme_snapshot_present,
+    active_wm_theme_snapshot_unchecked
+}
 use common.ui.draw_ir.{
     DrawIrBatch,
     DrawIrComposition,
@@ -718,6 +722,171 @@ fn _shared_wm_scale_px(px: i32, dpi_scale_milli: i32) -> i32:
         return 1
     scaled
 
+fn _shared_wm_scale_factor(dpi_scale_milli: i32) -> i32:
+    if dpi_scale_milli >= 2000:
+        val f = dpi_scale_milli / 1000
+        return if f >= 2: f else: 2
+    1
+
+fn _shared_wm_is_carbon_studio(dpi_scale_milli: i32) -> bool:
+    if dpi_scale_milli >= 2000:
+        return true
+    if active_wm_theme_snapshot_present():
+        val snap = active_wm_theme_snapshot_unchecked()
+        return snap.family_id == "liquid" or snap.id.contains("liquid")
+    false
+
+fn _shared_wm_titlebar_height(dpi_scale_milli: i32) -> i32:
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        return 28 * _shared_wm_scale_factor(dpi_scale_milli)
+    28
+
+fn _shared_wm_csd_button_rect(win_width: i32, kind: text, dpi_scale_milli: i32) -> SharedWmRect:
+    val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val title_h = _shared_wm_titlebar_height(dpi_scale_milli)
+    val btn_w = 20 * scale
+    val btn_h = 15 * scale
+    val gap = 4 * scale
+    val pad_r = 8 * scale
+    val btn_y = (title_h - btn_h) / 2
+    val close_x = win_width - pad_r - btn_w
+    val max_x = close_x - gap - btn_w
+    val min_x = max_x - gap - btn_w
+    if kind == "close":
+        return SharedWmRect(x: close_x, y: btn_y, width: btn_w, height: btn_h)
+    if kind == "maximize":
+        return SharedWmRect(x: max_x, y: btn_y, width: btn_w, height: btn_h)
+    SharedWmRect(x: min_x, y: btn_y, width: btn_w, height: btn_h)
+
+struct SharedWmDockSlotLayout:
+    slot_index: i32
+    kind: text
+    source_index: i32
+    app_id: text
+    window_id: text
+    label: text
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    running: bool
+    minimized: bool
+    focused: bool
+
+fn _shared_wm_norm_app_key(raw: text) -> text:
+    var s = raw.trim().lower()
+    val slash = s.last_index_of("/")
+    if slash >= 0:
+        s = s.slice(slash + 1, s.len())
+    if s == "browser_demo" or s == "simple_browser" or s == "simplebrowser" or s == "browser":
+        return "browser"
+    if s == "hello_world" or s == "hello" or s == "helloworld":
+        return "hello_world"
+    if s == "shell" or s == "terminal":
+        return "terminal"
+    if s == "apps" or s == "apps_launcher" or s == "launcher":
+        return "apps"
+    s
+
+fn shared_wm_dock_slots_layout(scene: SharedWmScene, taskbar: TaskbarModel, dpi_scale_milli: i32) -> [SharedWmDockSlotLayout]:
+    val scale = _shared_wm_scale_factor(dpi_scale_milli)
+    val slot_w = 36 * scale
+    val slot_h = 36 * scale
+    val gap = 6 * scale
+    val pad_x = 10 * scale
+    val dock_h = 40 * scale
+    val dock_y = scene.height - 44 * scale
+    val slot_y = dock_y + (dock_h - slot_h) / 2
+
+    var entries_kind: [text] = []
+    var entries_idx: [i32] = []
+    var entries_app: [text] = []
+    var entries_win: [text] = []
+    var entries_label: [text] = []
+    var entries_run: [bool] = []
+    var entries_min: [bool] = []
+    var entries_focus: [bool] = []
+    var covered_keys: [text] = []
+
+    var pi = 0
+    while pi < taskbar.pinned.len():
+        val app = taskbar.pinned[pi]
+        val key = _shared_wm_norm_app_key(app.app_id)
+        var is_running = false
+        var is_min = false
+        var is_focus = false
+        var matched_wid = ""
+        for w in scene.windows:
+            if _shared_wm_norm_app_key(w.app_id) == key:
+                is_running = true
+                matched_wid = w.window_id
+                if w.focused and not w.minimized:
+                    is_focus = true
+                    is_min = false
+                elif w.minimized and not is_focus:
+                    is_min = true
+        entries_kind.push("pinned")
+        entries_idx.push(pi)
+        entries_app.push(app.app_id)
+        entries_win.push(matched_wid)
+        entries_label.push(app.display_name)
+        entries_run.push(is_running)
+        entries_min.push(is_min)
+        entries_focus.push(is_focus)
+        covered_keys.push(key)
+        pi = pi + 1
+
+    var ri = 0
+    while ri < taskbar.running.len():
+        val rw = taskbar.running[ri]
+        val rkey = _shared_wm_norm_app_key(rw.app_id)
+        var already = false
+        for ck in covered_keys:
+            if ck == rkey:
+                already = true
+        if not already:
+            var r_focused = false
+            for w in scene.windows:
+                if w.window_id == rw.window_id and w.focused and not w.minimized:
+                    r_focused = true
+            entries_kind.push("running")
+            entries_idx.push(ri)
+            entries_app.push(rw.app_id)
+            entries_win.push(rw.window_id)
+            entries_label.push(rw.title)
+            entries_run.push(true)
+            entries_min.push(rw.minimized)
+            entries_focus.push(r_focused)
+            covered_keys.push(rkey)
+        ri = ri + 1
+
+    val count = entries_kind.len() as i32
+    var out: [SharedWmDockSlotLayout] = []
+    if count <= 0:
+        return out
+    val dock_w = count * slot_w + (count - 1) * gap + pad_x * 2
+    val dock_x = (scene.width - dock_w) / 2
+    var i: i32 = 0
+    while i < count:
+        val sx = dock_x + pad_x + i * (slot_w + gap)
+        out.push(SharedWmDockSlotLayout(
+            slot_index: i,
+            kind: entries_kind[i],
+            source_index: entries_idx[i],
+            app_id: entries_app[i],
+            window_id: entries_win[i],
+            label: entries_label[i],
+            x: sx,
+            y: slot_y,
+            width: slot_w,
+            height: slot_h,
+            running: entries_run[i],
+            minimized: entries_min[i],
+            focused: entries_focus[i]
+        ))
+        i = i + 1
+    out
+
 fn shared_wm_scene_chrome(scene: SharedWmScene, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, taskbar_icon_count: i32) -> SharedWmChrome:
     val command_h = _shared_wm_scale_px(32, dpi_scale_milli)
     val taskbar_h = _shared_wm_scale_px(48, dpi_scale_milli)
@@ -1003,25 +1172,38 @@ fn _wm_taskbar_slot_command(component_id: text, slot_index: i32, taskbar_height:
 # manual `x / slot_w` arithmetic. Returns (pinned_index, running_index),
 # each -1 when not that kind; at most one is >= 0 since pinned and running
 # occupy disjoint slot columns.
-fn _wm_taskbar_hit_slot(taskbar: TaskbarModel, taskbar_rect: SharedWmRect, x: i32, y: i32) -> (i32, i32):
+fn _wm_taskbar_hit_slot(scene: SharedWmScene, taskbar: TaskbarModel, taskbar_rect: SharedWmRect, x: i32, y: i32, dpi_scale_milli: i32 = 1000) -> (i32, i32):
     var commands: [DrawIrCommand] = []
     var pinned_ids: Dict<i64, i32> = {}
     var running_ids: Dict<i64, i32> = {}
-    var slot_index = 0
-    var pi = 0
-    while pi < taskbar.pinned.len():
-        val cid = "wm-taskbar-pinned-{pi}"
-        commands.push(_wm_taskbar_slot_command(cid, slot_index, taskbar_rect.height))
-        pinned_ids[draw_ir_node_id(cid)] = pi
-        slot_index = slot_index + 1
-        pi = pi + 1
-    var ri = 0
-    while ri < taskbar.running.len():
-        val cid = "wm-taskbar-running-{ri}"
-        commands.push(_wm_taskbar_slot_command(cid, slot_index, taskbar_rect.height))
-        running_ids[draw_ir_node_id(cid)] = ri
-        slot_index = slot_index + 1
-        ri = ri + 1
+    if _shared_wm_is_carbon_studio(dpi_scale_milli):
+        val slots = shared_wm_dock_slots_layout(scene, taskbar, dpi_scale_milli)
+        for slot in slots:
+            val cid = "wm-dock-hit-{slot.slot_index}"
+            val local_y = slot.y - taskbar_rect.y
+            var cmd = draw_ir_rect(cid, slot.x, local_y, slot.width, slot.height, 0u32)
+            cmd.hit_rect = draw_ir_rect_bounds(slot.x, local_y, slot.width, slot.height)
+            commands.push(cmd)
+            if slot.kind == "pinned":
+                pinned_ids[draw_ir_node_id(cid)] = slot.source_index
+            else:
+                running_ids[draw_ir_node_id(cid)] = slot.source_index
+    else:
+        var slot_index = 0
+        var pi = 0
+        while pi < taskbar.pinned.len():
+            val cid = "wm-taskbar-pinned-{pi}"
+            commands.push(_wm_taskbar_slot_command(cid, slot_index, taskbar_rect.height))
+            pinned_ids[draw_ir_node_id(cid)] = pi
+            slot_index = slot_index + 1
+            pi = pi + 1
+        var ri = 0
+        while ri < taskbar.running.len():
+            val cid = "wm-taskbar-running-{ri}"
+            commands.push(_wm_taskbar_slot_command(cid, slot_index, taskbar_rect.height))
+            running_ids[draw_ir_node_id(cid)] = ri
+            slot_index = slot_index + 1
+            ri = ri + 1
     val embedding = draw_ir_embedding_config("wm-taskbar-hit", "wm-taskbar-hit", taskbar_rect.x, taskbar_rect.y, taskbar_rect.width, taskbar_rect.height, 0, 1000, false)
     val batch = draw_ir_batch("wm-taskbar-hit", "", embedding, commands)
     val comp = draw_ir_composition("wm-taskbar-hit", "", "", [batch])
@@ -1033,8 +1215,8 @@ fn _wm_taskbar_hit_slot(taskbar: TaskbarModel, taskbar_rect: SharedWmRect, x: i3
         return (-1, running_ids[result.primary])
     (-1, -1)
 
-fn _shared_wm_taskbar_dispatch(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, taskbar_rect: SharedWmRect, button: text) -> SharedWmDispatchResult:
-    val (pinned_slot, running_slot) = _wm_taskbar_hit_slot(taskbar, taskbar_rect, x, y)
+fn _shared_wm_taskbar_dispatch(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, taskbar_rect: SharedWmRect, button: text, dpi_scale_milli: i32 = 1000) -> SharedWmDispatchResult:
+    val (pinned_slot, running_slot) = _wm_taskbar_hit_slot(scene, taskbar, taskbar_rect, x, y, dpi_scale_milli)
     if pinned_slot >= 0:
         val app = taskbar.pinned[pinned_slot]
         if button == "right":
@@ -1106,12 +1288,18 @@ fn _wm_content_button_command(component_id: text, bx: i32, by: i32, size: i32) -
 # are only added for non-borderless windows, same guard as before. Returns
 # (window_index, kind) where kind is "close", "minimize", "maximize", or "body";
 # window_index is -1 when nothing was hit (-> desktop_background).
-fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32) -> (i32, text):
+fn _wm_content_button_rect_command(component_id: text, rect: SharedWmRect) -> DrawIrCommand:
+    var cmd = draw_ir_rect(component_id, rect.x, rect.y, rect.width, rect.height, 0u32)
+    cmd.hit_rect = draw_ir_rect_bounds(rect.x, rect.y, rect.width, rect.height)
+    cmd
+
+fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32 = 1000) -> (i32, text):
     var batches: [DrawIrBatch] = []
     var body_ids: Dict<i64, i32> = {}
     var close_ids: Dict<i64, i32> = {}
     var minimize_ids: Dict<i64, i32> = {}
     var maximize_ids: Dict<i64, i32> = {}
+    val use_carbon = _shared_wm_is_carbon_studio(dpi_scale_milli)
     var i = 0
     val window_count = scene.windows.len()
     while i < window_count:
@@ -1121,19 +1309,33 @@ fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32) -> (i32, text):
             var commands: [DrawIrCommand] = [_wm_content_body_command(body_cid, window)]
             body_ids[draw_ir_node_id(body_cid)] = i
             if window.chrome_kind != WM_CHROME_KIND_BORDERLESS:
-                val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
-                val close_btn_cid = "wm-content-{i}-close-btn"
-                val close_traffic_cid = "wm-content-{i}-close-traffic"
-                val minimize_cid = "wm-content-{i}-minimize"
-                val maximize_cid = "wm-content-{i}-maximize"
-                commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
-                commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
-                close_ids[draw_ir_node_id(close_btn_cid)] = i
-                close_ids[draw_ir_node_id(close_traffic_cid)] = i
-                minimize_ids[draw_ir_node_id(minimize_cid)] = i
-                maximize_ids[draw_ir_node_id(maximize_cid)] = i
+                if use_carbon:
+                    val min_r = _shared_wm_csd_button_rect(window.width, "minimize", dpi_scale_milli)
+                    val max_r = _shared_wm_csd_button_rect(window.width, "maximize", dpi_scale_milli)
+                    val close_r = _shared_wm_csd_button_rect(window.width, "close", dpi_scale_milli)
+                    val minimize_cid = "wm-content-{i}-minimize"
+                    val maximize_cid = "wm-content-{i}-maximize"
+                    val close_btn_cid = "wm-content-{i}-close-btn"
+                    commands.push(_wm_content_button_rect_command(minimize_cid, min_r))
+                    commands.push(_wm_content_button_rect_command(maximize_cid, max_r))
+                    commands.push(_wm_content_button_rect_command(close_btn_cid, close_r))
+                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
+                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
+                    close_ids[draw_ir_node_id(close_btn_cid)] = i
+                else:
+                    val close_x = window.width - WM_TITLEBAR_CLOSE_X_OFFSET_FROM_RIGHT
+                    val close_btn_cid = "wm-content-{i}-close-btn"
+                    val close_traffic_cid = "wm-content-{i}-close-traffic"
+                    val minimize_cid = "wm-content-{i}-minimize"
+                    val maximize_cid = "wm-content-{i}-maximize"
+                    commands.push(_wm_content_button_command(close_btn_cid, close_x, WM_TITLEBAR_CLOSE_Y, WM_TITLEBAR_CLOSE_SIZE))
+                    commands.push(_wm_content_button_command(close_traffic_cid, WM_TITLEBAR_TRAFFIC_RED_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+                    commands.push(_wm_content_button_command(minimize_cid, WM_TITLEBAR_TRAFFIC_YELLOW_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+                    commands.push(_wm_content_button_command(maximize_cid, WM_TITLEBAR_TRAFFIC_GREEN_X, WM_TITLEBAR_TRAFFIC_Y, WM_TITLEBAR_TRAFFIC_SIZE))
+                    close_ids[draw_ir_node_id(close_btn_cid)] = i
+                    close_ids[draw_ir_node_id(close_traffic_cid)] = i
+                    minimize_ids[draw_ir_node_id(minimize_cid)] = i
+                    maximize_ids[draw_ir_node_id(maximize_cid)] = i
             val embedding = draw_ir_embedding_config(body_cid, body_cid, window.x, window.y, window.width, window.height, window.z_index, 1000, true)
             batches.push(draw_ir_batch(body_cid, "", embedding, commands))
         i = i + 1
@@ -1150,8 +1352,8 @@ fn _wm_content_hit_window(scene: SharedWmScene, x: i32, y: i32) -> (i32, text):
         return (body_ids[result.primary], "body")
     (-1, "")
 
-fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32) -> SharedWmDispatchResult:
-    val (window_index, hit_kind) = _wm_content_hit_window(scene, x, y)
+fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32, dpi_scale_milli: i32 = 1000) -> SharedWmDispatchResult:
+    val (window_index, hit_kind) = _wm_content_hit_window(scene, x, y, dpi_scale_milli)
     if window_index < 0:
         return _shared_wm_dispatch_result("desktop_background", "background", "", "", scene)
     val window = scene.windows[window_index]
@@ -1163,7 +1365,7 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32) -> SharedWm
     if hit_kind == "maximize":
         return _shared_wm_dispatch_result("toggle_maximize_window", window.surface_id, window.app_id, window.window_id, focused_scene)
     if window.chrome_kind != WM_CHROME_KIND_BORDERLESS and not window.maximized:
-        val edge_threshold = 4
+        val edge_threshold = 4 * _shared_wm_scale_factor(dpi_scale_milli)
         val lx = x - window.x
         val ly = y - window.y
         val on_resize_edge = (
@@ -1174,7 +1376,7 @@ fn _shared_wm_content_dispatch(scene: SharedWmScene, x: i32, y: i32) -> SharedWm
         )
         if on_resize_edge:
             return _shared_wm_dispatch_result("begin_resize_window", window.surface_id, window.app_id, window.window_id, focused_scene)
-    if y < window.y + _shared_wm_scale_px(28, 1000):
+    if y < window.y + _shared_wm_titlebar_height(dpi_scale_milli):
         return _shared_wm_dispatch_result("begin_drag_window", window.surface_id, window.app_id, window.window_id, focused_scene)
     _shared_wm_dispatch_result("focus_window", window.window_id, window.app_id, window.window_id, focused_scene)
 
@@ -1221,14 +1423,14 @@ fn shared_wm_dispatch_pointer(scene: SharedWmScene, taskbar: TaskbarModel, x: i3
         return _shared_wm_dispatch_result("ignored", "", "", "", scene)
     if button == "right":
         if _shared_wm_rect_contains(chrome.taskbar, x, y):
-            return _shared_wm_taskbar_dispatch(scene, taskbar, x, y, chrome.taskbar, button)
+            return _shared_wm_taskbar_dispatch(scene, taskbar, x, y, chrome.taskbar, button, dpi_scale_milli)
         return _shared_wm_dispatch_result("ignored", "", "", "", scene)
     if _shared_wm_rect_contains(chrome.command_lane, x, y):
         return _shared_wm_command_lane_dispatch(scene, chrome, x)
     if _shared_wm_rect_contains(chrome.taskbar, x, y):
-        return _shared_wm_taskbar_dispatch(scene, taskbar, x, y, chrome.taskbar, button)
+        return _shared_wm_taskbar_dispatch(scene, taskbar, x, y, chrome.taskbar, button, dpi_scale_milli)
     if _shared_wm_rect_contains(chrome.content_area, x, y):
-        return _shared_wm_content_dispatch(scene, x, y)
+        return _shared_wm_content_dispatch(scene, x, y, dpi_scale_milli)
     _shared_wm_dispatch_result("outside", "", "", "", scene)
 
 fn shared_wm_translate_pointer_event(scene: SharedWmScene, taskbar: TaskbarModel, x: i32, y: i32, button: text, kind: text, dpi_scale_milli: i32, clock_label: text, right_icon_count: i32, backend_target: text) -> SharedWmEventTargetTranslationResult:
