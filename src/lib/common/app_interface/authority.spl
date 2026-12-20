@@ -508,6 +508,149 @@ pub fn authority_parse_regions_sdn(sdn_source: text) -> Result<[RegionPolicy], t
         out.push(RegionPolicy(id: rname, parent: parent_name, ceiling: ceiling))
     Ok(out)
 
+fn _parse_ops_array(arr: [SdnValue], label: text) -> Result<[AppOpKind], text>:
+    var ops: [AppOpKind] = []
+    var ai = 0
+    while ai < arr.len():
+        match arr[ai]:
+            case SdnValue.String(op_s):
+                ops.push(app_op_from_name(op_s)?)
+            case _:
+                return Err("invalid_op_entry:" + label)
+        ai = ai + 1
+    Ok(ops)
+
+fn _parse_text_array(arr: [SdnValue], label: text) -> Result<[text], text>:
+    var out: [text] = []
+    var ai = 0
+    while ai < arr.len():
+        match arr[ai]:
+            case SdnValue.String(s):
+                out.push(s)
+            case _:
+                return Err("invalid_text_entry:" + label)
+        ai = ai + 1
+    Ok(out)
+
+pub fn authority_parse_policy_sdn(sdn_source: text) -> Result<AuthorityPolicy, text>:
+    val limits = sdn_strict_limits_v1()
+    val doc = match sdn_parse_strict_v1(sdn_source, limits):
+        case Ok(d): d
+        case Err(e): return Err("authority_sdn_parse_error:" + e.code)
+    val root = match doc.value:
+        case SdnValue.Dict(m): m
+        case _: return Err("authority_sdn_must_be_mapping")
+    if not root.contains_key("policy") or not root.contains_key("regions"):
+        return Err("authority_sdn_missing_policy_or_regions")
+    val policy_map = match root["policy"]:
+        case SdnValue.Dict(pm): pm
+        case _: return Err("authority_policy_must_be_mapping")
+    if policy_map.contains_key("default"):
+        match policy_map["default"]:
+            case SdnValue.String(s):
+                if s != "deny":
+                    return Err("authority_policy_must_default_deny")
+            case _:
+                return Err("authority_default_must_be_deny")
+    var revision: i64 = 1
+    if policy_map.contains_key("revision"):
+        match policy_map["revision"]:
+            case SdnValue.Int(rev):
+                revision = rev
+            case _:
+                return Err("authority_policy_revision_must_be_int")
+    val regions = authority_parse_regions_sdn(sdn_source)?
+    var resource_rules: [ResourcePolicyRule] = []
+    if root.contains_key("resource_rules"):
+        val res_arr = match root["resource_rules"]:
+            case SdnValue.Array(items): items
+            case _: return Err("authority_resource_rules_must_be_array")
+        var ri = 0
+        while ri < res_arr.len():
+            val entry = match res_arr[ri]:
+                case SdnValue.Dict(ed): ed
+                case _: return Err("invalid_resource_rule_entry")
+            val resource_id = match entry["resource_id"]:
+                case SdnValue.String(s): s
+                case _: return Err("invalid_resource_rule_id")
+            val ops_raw = match entry["operations"]:
+                case SdnValue.Array(a): a
+                case _: return Err("invalid_resource_rule_ops:" + resource_id)
+            val ops = _parse_ops_array(ops_raw, resource_id)?
+            val regs_raw = match entry["regions"]:
+                case SdnValue.Array(a): a
+                case _: return Err("invalid_resource_rule_regions:" + resource_id)
+            val regs = _parse_text_array(regs_raw, resource_id)?
+            val release = if entry.contains_key("payload_release"):
+                match entry["payload_release"]:
+                    case SdnValue.String("agent"): ReleaseAudience.AgentSurface
+                    case SdnValue.String("public"): ReleaseAudience.PublicExport
+                    case _: ReleaseAudience.HumanSurface
+            else:
+                ReleaseAudience.HumanSurface
+            resource_rules.push(ResourcePolicyRule(
+                resource_id: resource_id,
+                operations: ops,
+                regions: regs,
+                payload_release: release
+            ))
+            ri = ri + 1
+    var operation_rules: [OperationPolicyRule] = []
+    if root.contains_key("operation_rules"):
+        val op_arr = match root["operation_rules"]:
+            case SdnValue.Array(items): items
+            case _: return Err("authority_operation_rules_must_be_array")
+        var oi = 0
+        while oi < op_arr.len():
+            val entry = match op_arr[oi]:
+                case SdnValue.Dict(ed): ed
+                case _: return Err("invalid_operation_rule_entry")
+            val operation_id = match entry["operation_id"]:
+                case SdnValue.String(s): s
+                case _: return Err("invalid_operation_rule_id")
+            val ops_raw = match entry["operations"]:
+                case SdnValue.Array(a): a
+                case _: return Err("invalid_operation_rule_ops:" + operation_id)
+            val ops = _parse_ops_array(ops_raw, operation_id)?
+            val regs_raw = match entry["regions"]:
+                case SdnValue.Array(a): a
+                case _: return Err("invalid_operation_rule_regions:" + operation_id)
+            val regs = _parse_text_array(regs_raw, operation_id)?
+            var req_act = false
+            if entry.contains_key("requires_activation"):
+                match entry["requires_activation"]:
+                    case SdnValue.Bool(b): req_act = b
+                    case _: return Err("invalid_requires_activation:" + operation_id)
+            var input_mode = ""
+            if entry.contains_key("input_mode"):
+                match entry["input_mode"]:
+                    case SdnValue.String(s): input_mode = s
+                    case _: return Err("invalid_input_mode:" + operation_id)
+            val release = if entry.contains_key("payload_release"):
+                match entry["payload_release"]:
+                    case SdnValue.String("agent"): ReleaseAudience.AgentSurface
+                    case SdnValue.String("public"): ReleaseAudience.PublicExport
+                    case _: ReleaseAudience.HumanSurface
+            else:
+                ReleaseAudience.HumanSurface
+            operation_rules.push(OperationPolicyRule(
+                operation_id: operation_id,
+                operations: ops,
+                regions: regs,
+                requires_activation: req_act,
+                input_mode: input_mode,
+                payload_release: release
+            ))
+            oi = oi + 1
+    Ok(AuthorityPolicy(
+        revision: revision,
+        default_deny: true,
+        regions: regions,
+        resource_rules: resource_rules,
+        operation_rules: operation_rules
+    ))
+
 export RegionPolicy, ResourcePolicyRule, OperationPolicyRule, AuthorityPolicy
 export authority_find_region, authority_validate_region_hierarchy, authority_check_region_mount
 export AuthenticatedGrant, AuthorityGate, authority_result_cache_key, authority_parse_regions_sdn
+export authority_parse_policy_sdn

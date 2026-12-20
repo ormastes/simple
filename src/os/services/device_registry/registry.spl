@@ -1,9 +1,9 @@
-# Device Registry — maps logical device classes to active driver endpoints
+# Device Registry — maps logical device classes and instances to active driver endpoints
 #
 # Services discover drivers through the registry instead of hardcoded names.
 # The PCI manager and driver supervisor register drivers here.
 #
-# IPC Methods:
+# IPC Methods (preserved):
 #   REGISTRY_REGISTER (1): register a driver for a device class
 #   REGISTRY_LOOKUP (2): look up a driver by device class
 #   REGISTRY_UNREGISTER (3): remove a driver registration
@@ -11,7 +11,6 @@
 
 use os.userlib.syscall_raw.{syscall}
 use os.kernel.boot.mmio.{mmio_read32, mmio_read64}
-
 use os.kernel.log.klog_api.{log_raw_println}
 
 # ============================================================================
@@ -43,129 +42,348 @@ val SYS_IPC_RECV: u64 = 21
 val SYS_IPC_CREATE_PORT: u64 = 22
 
 # ============================================================================
+# Instance-Aware Types (F03)
+# ============================================================================
+
+struct DeviceRef:
+    boot_id: u64
+    class_id: u8
+    instance_id: u64
+    attachment_generation: u64
+
+struct DeviceRegistryEntry:
+    dev_ref: DeviceRef
+    driver_name: text
+    ipc_port: i64
+    task_id: u64
+    is_default: bool
+
+enum DeviceWatchKind:
+    Attached
+    Updated
+    Removed
+
+struct DeviceWatchEvent:
+    revision: u64
+    kind: DeviceWatchKind
+    dev_ref: DeviceRef
+    driver_name: text
+
+enum DeviceWatchResult:
+    Changes(events: [DeviceWatchEvent], current_revision: u64)
+    ResyncRequired(current_revision: u64)
+
+# ============================================================================
 # Registration Table (flat arrays for baremetal safety)
 # ============================================================================
 
 val MAX_REGISTRATIONS: u64 = 64
+val WATCH_RING_CAPACITY: u64 = 64
 
 var reg_class: [u8; 64]
+var reg_boot_id: [u64; 64]
+var reg_instance_id: [u64; 64]
+var reg_generation: [u64; 64]
 var reg_driver_name: [text; 64]
 var reg_ipc_port: [i64; 64]
 var reg_task_id: [u64; 64]
+var reg_is_default: [bool; 64]
 var reg_active: [bool; 64]
-var reg_count: u64 = 0
+var reg_next_generation: u64 = 1
+var reg_revision: u64 = 0
+
+var watch_events: [DeviceWatchEvent] = []
 
 # ============================================================================
 # Initialization
 # ============================================================================
 
 fn registry_init():
-    """Initialize the device registry, clearing all slots."""
+    """Initialize the device registry, clearing all slots and watch ring."""
     var i: u64 = 0
     while i < MAX_REGISTRATIONS:
         reg_class[i] = 0
+        reg_boot_id[i] = 0
+        reg_instance_id[i] = 0
+        reg_generation[i] = 0
         reg_driver_name[i] = ""
         reg_ipc_port[i] = -1
         reg_task_id[i] = 0
+        reg_is_default[i] = false
         reg_active[i] = false
         i = i + 1
-    reg_count = 0
+    reg_next_generation = 1
+    reg_revision = 0
+    watch_events = []
     log_raw_println("[registry] Device registry initialized")
 
-# ============================================================================
-# Register / Update
-# ============================================================================
+fn _record_watch(kind: DeviceWatchKind, dev_ref: DeviceRef, name: text):
+    reg_revision = reg_revision + 1
+    if (watch_events.len() as u64) >= WATCH_RING_CAPACITY:
+        var trimmed: [DeviceWatchEvent] = []
+        var i: u64 = 1
+        while i < (watch_events.len() as u64):
+            trimmed.push(watch_events[i])
+            i = i + 1
+        watch_events = trimmed
+    watch_events.push(DeviceWatchEvent(
+        revision: reg_revision,
+        kind: kind,
+        dev_ref: dev_ref,
+        driver_name: name
+    ))
 
-fn registry_register(class: u8, name: text, port: i64, task: u64) -> bool:
-    """Register a driver for a device class.
-
-    If a driver is already registered for the given class, updates the
-    existing entry. Otherwise allocates a new slot.
-
-    Args:
-      class: device class constant (CLASS_BLOCK, CLASS_NET, etc.)
-      name:  human-readable driver name (e.g. "virtio-blk")
-      port:  IPC port handle the driver listens on
-      task:  task ID of the driver process
-
-    Returns true on success, false if the table is full.
-    """
-    # Check for existing registration — update in place
+fn _class_has_default(class_id: u8) -> bool:
     var i: u64 = 0
-    while i < reg_count:
-        if reg_class[i] == class and reg_active[i]:
-            reg_driver_name[i] = name
-            reg_ipc_port[i] = port
-            reg_task_id[i] = task
-            log_raw_println("[registry] Updated {name} for class {_class_name(class)}")
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class_id and reg_is_default[i]:
             return true
         i = i + 1
+    false
 
-    # New registration
-    if reg_count >= MAX_REGISTRATIONS:
+fn _entry_at(i: u64) -> DeviceRegistryEntry:
+    DeviceRegistryEntry(
+        dev_ref: DeviceRef(
+            boot_id: reg_boot_id[i],
+            class_id: reg_class[i],
+            instance_id: reg_instance_id[i],
+            attachment_generation: reg_generation[i]
+        ),
+        driver_name: reg_driver_name[i],
+        ipc_port: reg_ipc_port[i],
+        task_id: reg_task_id[i],
+        is_default: reg_is_default[i]
+    )
+
+# ============================================================================
+# Instance-Aware Register / Select / Unregister / Watch (F03)
+# ============================================================================
+
+fn registry_register_instance(
+    boot_id: u64,
+    class_id: u8,
+    instance_id: u64,
+    name: text,
+    port: i64,
+    task: u64
+) -> Result<DeviceRef, text>:
+    """Register or update a specific (class_id, instance_id) without overwriting siblings."""
+    if class_id == 0:
+        return Err("invalid-device-class")
+    if task == 0:
+        return Err("invalid-owner-task")
+    if reg_next_generation == 0:
+        return Err("attachment-generation-exhausted")
+
+    # Update existing active slot with the exact same (class_id, instance_id).
+    var i: u64 = 0
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class_id and reg_instance_id[i] == instance_id:
+            if reg_task_id[i] != task:
+                return Err("instance-owned-by-other-task")
+            val gen = reg_next_generation
+            reg_next_generation = reg_next_generation + 1
+            reg_boot_id[i] = boot_id
+            reg_generation[i] = gen
+            reg_driver_name[i] = name
+            reg_ipc_port[i] = port
+            val dev_ref = DeviceRef(
+                boot_id: boot_id,
+                class_id: class_id,
+                instance_id: instance_id,
+                attachment_generation: gen
+            )
+            _record_watch(DeviceWatchKind.Updated, dev_ref, name)
+            return Ok(dev_ref)
+        i = i + 1
+
+    # Allocate the first inactive slot (reuses slots after unregister).
+    var free_idx: u64 = MAX_REGISTRATIONS
+    i = 0
+    while i < MAX_REGISTRATIONS:
+        if not reg_active[i]:
+            free_idx = i
+            break
+        i = i + 1
+    if free_idx >= MAX_REGISTRATIONS:
         log_raw_println("[registry] Registry full ({MAX_REGISTRATIONS} slots)")
-        return false
+        return Err("registry-full")
 
-    val idx = reg_count
-    reg_class[idx] = class
-    reg_driver_name[idx] = name
-    reg_ipc_port[idx] = port
-    reg_task_id[idx] = task
-    reg_active[idx] = true
-    reg_count = reg_count + 1
-    log_raw_println("[registry] Registered {name} for class {_class_name(class)} (port={port}, task={task})")
+    val gen = reg_next_generation
+    reg_next_generation = reg_next_generation + 1
+    val make_default = not _class_has_default(class_id)
+    reg_class[free_idx] = class_id
+    reg_boot_id[free_idx] = boot_id
+    reg_instance_id[free_idx] = instance_id
+    reg_generation[free_idx] = gen
+    reg_driver_name[free_idx] = name
+    reg_ipc_port[free_idx] = port
+    reg_task_id[free_idx] = task
+    reg_is_default[free_idx] = make_default
+    reg_active[free_idx] = true
+    val dev_ref = DeviceRef(
+        boot_id: boot_id,
+        class_id: class_id,
+        instance_id: instance_id,
+        attachment_generation: gen
+    )
+    _record_watch(DeviceWatchKind.Attached, dev_ref, name)
+    log_raw_println("[registry] Registered {name} class={_class_name(class_id)} inst={instance_id} gen={gen} (port={port}, task={task})")
+    Ok(dev_ref)
+
+fn registry_unregister_instance(class_id: u8, instance_id: u64, task: u64) -> bool:
+    """Unregister a specific (class_id, instance_id). Only owning task may unregister."""
+    var i: u64 = 0
+    while i < MAX_REGISTRATIONS:
+        if (reg_active[i] and reg_class[i] == class_id and
+                reg_instance_id[i] == instance_id and reg_task_id[i] == task):
+            val was_default = reg_is_default[i]
+            val removed_name = reg_driver_name[i]
+            val dev_ref = DeviceRef(
+                boot_id: reg_boot_id[i],
+                class_id: reg_class[i],
+                instance_id: reg_instance_id[i],
+                attachment_generation: reg_generation[i]
+            )
+            reg_active[i] = false
+            reg_is_default[i] = false
+            reg_driver_name[i] = ""
+            reg_ipc_port[i] = -1
+            reg_task_id[i] = 0
+            if was_default:
+                # Promote deterministic lowest instance_id remaining for this class.
+                var best_idx: u64 = MAX_REGISTRATIONS
+                var best_inst: u64 = 0
+                var j: u64 = 0
+                while j < MAX_REGISTRATIONS:
+                    if reg_active[j] and reg_class[j] == class_id:
+                        if best_idx >= MAX_REGISTRATIONS or reg_instance_id[j] < best_inst:
+                            best_idx = j
+                            best_inst = reg_instance_id[j]
+                    j = j + 1
+                if best_idx < MAX_REGISTRATIONS:
+                    reg_is_default[best_idx] = true
+            _record_watch(DeviceWatchKind.Removed, dev_ref, removed_name)
+            log_raw_println("[registry] Unregistered {removed_name} class={_class_name(class_id)} inst={instance_id}")
+            return true
+        i = i + 1
+    false
+
+fn registry_select(class_id: u8, instance_id: u64) -> Result<DeviceRegistryEntry, text>:
+    var i: u64 = 0
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class_id and reg_instance_id[i] == instance_id:
+            return Ok(_entry_at(i))
+        i = i + 1
+    Err("device-not-found")
+
+fn registry_set_default(class_id: u8, instance_id: u64) -> bool:
+    var target_idx: u64 = MAX_REGISTRATIONS
+    var i: u64 = 0
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class_id and reg_instance_id[i] == instance_id:
+            target_idx = i
+            break
+        i = i + 1
+    if target_idx >= MAX_REGISTRATIONS:
+        return false
+    i = 0
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class_id:
+            reg_is_default[i] = (i == target_idx)
+        i = i + 1
     true
 
+fn registry_list_paged(class_filter: u8, offset: u64, limit: u64) -> [DeviceRegistryEntry]:
+    """Return active registrations filtered by class (0 = all) with paging."""
+    var result: [DeviceRegistryEntry] = []
+    if limit == 0:
+        return result
+    var matched: u64 = 0
+    var i: u64 = 0
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and (class_filter == 0 or reg_class[i] == class_filter):
+            if matched >= offset and (result.len() as u64) < limit:
+                result.push(_entry_at(i))
+            matched = matched + 1
+        i = i + 1
+    result
+
+fn registry_watch(class_filter: u8, since_revision: u64) -> DeviceWatchResult:
+    """Return watch events newer than since_revision, or ResyncRequired if ring wrapped."""
+    if since_revision > reg_revision:
+        return DeviceWatchResult.ResyncRequired(current_revision: reg_revision)
+    if watch_events.len() > 0:
+        val oldest_rev = watch_events[0].revision
+        if since_revision + 1 < oldest_rev:
+            return DeviceWatchResult.ResyncRequired(current_revision: reg_revision)
+    elif since_revision < reg_revision:
+        return DeviceWatchResult.ResyncRequired(current_revision: reg_revision)
+    var events: [DeviceWatchEvent] = []
+    var i: u64 = 0
+    while i < (watch_events.len() as u64):
+        val ev = watch_events[i]
+        if ev.revision > since_revision and (class_filter == 0 or ev.dev_ref.class_id == class_filter):
+            events.push(ev)
+        i = i + 1
+    DeviceWatchResult.Changes(events: events, current_revision: reg_revision)
+
+fn registry_current_revision() -> u64:
+    reg_revision
+
 # ============================================================================
-# Lookup
+# Legacy Single-Class API (Preserved for Existing Callers)
 # ============================================================================
 
-fn registry_lookup(class: u8) -> i64:
-    """Look up the IPC port for a device class. Returns -1 if not found."""
+fn _find_legacy_slot(class: u8) -> u64:
+    var fallback_idx: u64 = MAX_REGISTRATIONS
+    var fallback_inst: u64 = 0
     var i: u64 = 0
-    while i < reg_count:
-        if reg_class[i] == class and reg_active[i]:
-            return reg_ipc_port[i]
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class:
+            if reg_is_default[i]:
+                return i
+            if fallback_idx >= MAX_REGISTRATIONS or reg_instance_id[i] < fallback_inst:
+                fallback_idx = i
+                fallback_inst = reg_instance_id[i]
         i = i + 1
+    fallback_idx
+
+fn registry_register(class: u8, name: text, port: i64, task: u64) -> bool:
+    """Legacy registration mapped onto instance_id 0."""
+    match registry_register_instance(0, class, 0, name, port, task):
+        case Ok(_): true
+        case Err(_): false
+
+fn registry_lookup(class: u8) -> i64:
+    """Look up default (or deterministic lowest-instance) IPC port for a class."""
+    val idx = _find_legacy_slot(class)
+    if idx < MAX_REGISTRATIONS:
+        return reg_ipc_port[idx]
     -1
 
 fn registry_lookup_name(class: u8) -> text:
-    """Look up the driver name for a device class. Returns "" if not found."""
-    var i: u64 = 0
-    while i < reg_count:
-        if reg_class[i] == class and reg_active[i]:
-            return reg_driver_name[i]
-        i = i + 1
+    """Look up default (or deterministic lowest-instance) driver name for a class."""
+    val idx = _find_legacy_slot(class)
+    if idx < MAX_REGISTRATIONS:
+        return reg_driver_name[idx]
     ""
 
 fn registry_lookup_task(class: u8) -> u64:
-    """Look up the task ID for a device class. Returns 0 if not found."""
-    var i: u64 = 0
-    while i < reg_count:
-        if reg_class[i] == class and reg_active[i]:
-            return reg_task_id[i]
-        i = i + 1
+    """Look up default (or deterministic lowest-instance) task ID for a class."""
+    val idx = _find_legacy_slot(class)
+    if idx < MAX_REGISTRATIONS:
+        return reg_task_id[idx]
     0
 
-# ============================================================================
-# Unregister
-# ============================================================================
-
 fn registry_unregister(class: u8, task: u64) -> bool:
-    """Unregister a driver. Only the owning task can unregister.
-
-    Args:
-      class: device class to unregister
-      task:  task ID that must match the registration owner
-
-    Returns true if a matching registration was deactivated.
-    """
+    """Unregister a driver owned by task (instance 0 first, else first owned slot)."""
+    if registry_unregister_instance(class, 0, task):
+        return true
     var i: u64 = 0
-    while i < reg_count:
-        if reg_class[i] == class and reg_task_id[i] == task and reg_active[i]:
-            reg_active[i] = false
-            log_raw_println("[registry] Unregistered {reg_driver_name[i]} for class {_class_name(class)}")
-            return true
+    while i < MAX_REGISTRATIONS:
+        if reg_active[i] and reg_class[i] == class and reg_task_id[i] == task:
+            return registry_unregister_instance(class, reg_instance_id[i], task)
         i = i + 1
     false
 
@@ -178,10 +396,10 @@ fn registry_list():
     log_raw_println("[registry] Active registrations:")
     var i: u64 = 0
     var active_count: u64 = 0
-    while i < reg_count:
+    while i < MAX_REGISTRATIONS:
         if reg_active[i]:
             val cn = _class_name(reg_class[i])
-            log_raw_println("  [{cn}] {reg_driver_name[i]} port={reg_ipc_port[i]} task={reg_task_id[i]}")
+            log_raw_println("  [{cn}#{reg_instance_id[i]}] {reg_driver_name[i]} port={reg_ipc_port[i]} task={reg_task_id[i]} gen={reg_generation[i]} default={reg_is_default[i]}")
             active_count = active_count + 1
         i = i + 1
     log_raw_println("[registry] Total: {active_count} active")
@@ -190,7 +408,7 @@ fn registry_active_count() -> u64:
     """Return the number of active registrations."""
     var count: u64 = 0
     var i: u64 = 0
-    while i < reg_count:
+    while i < MAX_REGISTRATIONS:
         if reg_active[i]:
             count = count + 1
         i = i + 1
@@ -201,63 +419,32 @@ fn registry_active_count() -> u64:
 # ============================================================================
 
 fn registry_start():
-    """Start the device registry IPC service.
-
-    Creates an IPC port, then enters a blocking receive loop to handle
-    registration, lookup, unregistration, and list requests from other
-    services and drivers.
-    """
+    """Start the device registry IPC service."""
     registry_init()
-
     val port_result = syscall(SYS_IPC_CREATE_PORT, 0, 0, 0, 0, 0)
     if port_result < 0:
         log_raw_println("[registry] FATAL: Failed to create IPC port (error {port_result})")
         return
-
     val port_handle = port_result as u64
     log_raw_println("[registry] Service ready on IPC port (handle={port_handle})")
-
     registry_service_loop(port_handle)
 
 fn registry_service_loop(port_handle: u64):
-    """Main service loop — receive IPC messages and dispatch.
-
-    IPC message layout (expected):
-      word 0: method ID (REGISTRY_REGISTER, etc.)
-      word 1: sender task ID
-      word 2..N: method-specific arguments
-
-    Dispatch will be wired when IPC message framing is finalized
-    in the kernel IPC layer.
-    """
+    """Main service loop — receive IPC messages and dispatch."""
     log_raw_println("[registry] Entering service loop...")
-
     while true:
         val msg_result = syscall(SYS_IPC_RECV, port_handle, 0, 0, 0, 0)
         if msg_result < 0:
             log_raw_println("[registry] IPC recv error: {msg_result}")
             continue
-
-        log_raw_println("[registry] Received IPC request (raw={msg_result})")
-
-        # IpcMessage layout (@repr("C")):
-        #   offset  0: src_port: u64  (sender task / port)
-        #   offset  8: dst_port: u64
-        #   offset 16: method: u32
-        #   offset 20: flags: u32
-        #   offset 24: payload_len: u32
-        #   offset 28: cap_count: u32
-        #   offset 32: payload words (u64 each)
         val msg_ptr = msg_result as u64
         val sender_task = mmio_read64(msg_ptr)
         val method_id = mmio_read32(msg_ptr + 16) as u32
-
         match method_id:
             REGISTRY_REGISTER:
                 val class    = mmio_read64(msg_ptr + 32) as u8
                 val port     = mmio_read64(msg_ptr + 40) as i64
                 val task     = mmio_read64(msg_ptr + 48)
-                # Name is derived from the class code — no text-pointer IPC ABI available
                 val name     = _class_name(class)
                 val ok       = registry_register(class, name, port, task)
                 val ret: u64 = if ok: 0 else: 1
@@ -284,7 +471,6 @@ fn registry_service_loop(port_handle: u64):
 # ============================================================================
 
 fn _class_name(class: u8) -> text:
-    """Convert a device class constant to a human-readable name."""
     match class:
         1: "block"
         2: "net"

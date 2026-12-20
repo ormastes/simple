@@ -1,0 +1,63 @@
+# @cover src/os/services/storage/block_health_service.spl
+use std.spec.{describe, it, expect}
+use std.common.plugin.negotiation.{NegotiateVerdict}
+use os.services.storage.block_health_service.{
+    BlockHealthProviderKind,
+    BlockHealthService
+}
+
+fn _build_smart_log(temp_k: u16, spare: u8, pct_used: u8, media_errs: u8) -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < 512:
+        buf.push(0u8)
+        i = i + 1
+    buf[1] = (temp_k & 0xFF) as u8
+    buf[2] = ((temp_k >> 8) & 0xFF) as u8
+    buf[3] = spare
+    buf[4] = 10u8
+    buf[5] = pct_used
+    buf[160] = media_errs
+    buf
+
+describe "os.block.health reference service":
+    it "serves fixture, hosted, live NVMe, and absent providers concurrently":
+        var svc = BlockHealthService.create(BlockHealthProviderKind.Fixture)
+        svc.register_disk_fixture("disk-fix", 34, 98, 2, 0)
+        svc.register_disk_hosted("disk-host", 38, 92, 5, 0)
+        expect(svc.register_disk_nvme_raw_log("nvme0n1", _build_smart_log(313, 90, 8, 0)).is_ok()).to_equal(true)
+        svc.register_disk_absent("disk-missing", "no-smart-log-support")
+
+        val r_fix = svc.read_health(svc.open_handle("disk-fix").unwrap(), 1000).unwrap()
+        val r_host = svc.read_health(svc.open_handle("disk-host").unwrap(), 1001).unwrap()
+        val r_nvme = svc.read_health(svc.open_handle("nvme0n1").unwrap(), 1002).unwrap()
+        expect(r_fix.healthy).to_equal(true)
+        expect(r_fix.temp_unit).to_equal("C")
+        expect(r_fix.wear_unit).to_equal("%")
+        expect(r_host.temperature_celsius).to_equal(38)
+        expect(r_nvme.temperature_celsius).to_equal(40)
+        expect(r_nvme.freshness_ns).to_equal(1002)
+        expect(svc.read_health(svc.open_handle("disk-missing").unwrap(), 1003).is_err()).to_equal(true)
+
+    it "rejects OkAbiDeferred upgrades and isolates generations across upgrade and rollback":
+        var svc = BlockHealthService.create(BlockHealthProviderKind.Fixture)
+        svc.register_disk_fixture("disk-a", 30, 99, 1, 0)
+        val h1 = svc.open_handle("disk-a").unwrap()
+        expect(svc.read_health(h1, 100).is_ok()).to_equal(true)
+        expect(svc.cached_count()).to_equal(1)
+
+        expect(svc.stage_and_upgrade_provider(NegotiateVerdict.OkAbiDeferred, BlockHealthProviderKind.LiveNvme).is_err()).to_equal(true)
+        expect(svc.provider_generation).to_equal(1)
+
+        val g2 = svc.stage_and_upgrade_provider(NegotiateVerdict.Ok, BlockHealthProviderKind.LiveNvme).unwrap()
+        expect(g2).to_equal(2)
+        expect(svc.cached_count()).to_equal(0)
+        expect(svc.read_health(h1, 200).is_err()).to_equal(true)
+
+        val h2 = svc.open_handle("disk-a").unwrap()
+        expect(svc.read_health(h2, 201).is_ok()).to_equal(true)
+        val g3 = svc.rollback_provider().unwrap()
+        expect(g3).to_equal(3)
+        expect(svc.cached_count()).to_equal(0)
+        expect(svc.read_health(h2, 300).is_err()).to_equal(true)
+        expect(svc.read_health(svc.open_handle("disk-a").unwrap(), 301).is_ok()).to_equal(true)

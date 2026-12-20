@@ -1,0 +1,66 @@
+# @cover src/os/services/driver_supervisor/device_grant_policy.spl
+# @cover src/os/services/driver_supervisor/supervisor.spl
+use std.spec.{describe, it, expect}
+use os.services.driver_supervisor.device_grant_policy.{
+    ManagedDeviceGrantBroker,
+    managed_device_grant_request
+}
+use os.services.driver_supervisor.supervisor.{
+    DRIVER_STATE_QUARANTINED,
+    supervisor_reset,
+    supervisor_register_managed,
+    supervisor_revoke_and_quarantine,
+    supervisor_grant_available_slots,
+    supervisor_grant_active_for_owner,
+    supervisor_count
+}
+
+describe "reconciled supervisor grant pool":
+    it "supports profile-sized 64-slot pool while keeping 4-slot default":
+        val small = ManagedDeviceGrantBroker.create()
+        val full = ManagedDeviceGrantBroker.for_default_profile()
+        expect(small.available_slots()).to_equal(4)
+        expect(full.available_slots()).to_equal(64)
+
+    it "reserves slots atomically and auto-releases on invalid commit":
+        var broker = ManagedDeviceGrantBroker.with_capacity(2)
+        val t1 = broker.reserve_slot().unwrap()
+        expect(broker.available_slots()).to_equal(1)
+        val bad_req = managed_device_grant_request(10, 0, 1, 0, 0, 0, 1)
+        expect(broker.commit_reserved_issue(t1, bad_req).is_err()).to_equal(true)
+        expect(broker.available_slots()).to_equal(2)
+
+        val t2 = broker.reserve_slot().unwrap()
+        val t3 = broker.reserve_slot().unwrap()
+        expect(broker.available_slots()).to_equal(0)
+        expect(broker.reserve_slot().is_err()).to_equal(true)
+        expect(broker.release_reservation(t3)).to_equal(true)
+        expect(broker.available_slots()).to_equal(1)
+        val ok_req = managed_device_grant_request(10, 0, 1, 0, 0, 4096, 3)
+        val grant = broker.commit_reserved_issue(t2, ok_req).unwrap()
+        expect(grant.active).to_equal(true)
+        expect(broker.active_count()).to_equal(1)
+
+    it "issues managed grants and revokes/quarantines cleanly through supervisor":
+        supervisor_reset()
+        expect(supervisor_grant_available_slots()).to_equal(64)
+        val req = managed_device_grant_request(42, 0, 4, 0, 0, 65536, 7)
+        val g = supervisor_register_managed("nvme0", 42, 0, 0x1000, req)
+        expect(g.is_ok()).to_equal(true)
+        expect(supervisor_count()).to_equal(1)
+        expect(supervisor_grant_available_slots()).to_equal(63)
+        expect(supervisor_grant_active_for_owner(42).len()).to_equal(1)
+
+        val revoked = supervisor_revoke_and_quarantine(42)
+        expect(revoked).to_equal(1)
+        expect(supervisor_count()).to_equal(0)
+        expect(supervisor_grant_available_slots()).to_equal(64)
+        expect(supervisor_grant_active_for_owner(42).len()).to_equal(0)
+
+    it "rejects mismatched owner_task without consuming grant capacity":
+        supervisor_reset()
+        val req = managed_device_grant_request(99, 0, 5, 0, 0, 65536, 8)
+        expect(supervisor_register_managed("bad", 42, 1, 0x2000, req).is_err()).to_equal(true)
+        expect(supervisor_count()).to_equal(0)
+        expect(supervisor_grant_available_slots()).to_equal(64)
+        expect(DRIVER_STATE_QUARANTINED).to_equal(4)
