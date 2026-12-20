@@ -93,6 +93,18 @@ directory aside if present so a final artifact hit cannot skip unit receipts.
    the marker again. The coordinator may invalidate the entire scope on
    an edit. This gate claims reuse only for the unchanged build.
 
+Add `--case imported-api` to the managed command for a separate run.
+The worker splits this fixture into `queue_api.spl` and a fixed
+`typed_queue.spl` client that uses explicit constructors. The cold and warm
+logs must identify both units in the same snapshot, with each cache key
+unchanged. Only the provider's first parameter changes from `QueueId` to
+`QueueDepth`. The client must fail at the first argument with
+`expected QueueDepth, found QueueId`, exit 1, and leave no executable or
+entry marker. Restoring the provider must restore the successful run.
+The archive retains the client bytes for all four phases. This case allows
+whole-scope invalidation and tests the imported signature. The separate
+`--api` matrix checks suffix visibility.
+
 Retain the printed `build/queue-incremental.*` directory with its manifest,
 manager receipt, `identity.sdn` source and tool hashes, and verified
 `published/queue-evidence.zip`. The separate command
