@@ -1,0 +1,330 @@
+#![allow(primitive_api)] # Bounded UI event routing lanes, coalescing, mailbox backpressure & reentrancy guard
+# UI Event Backpressure Router (PH-06, PH-07)
+#
+# Separates ordered interactive edges (FIFO + explicit refusal), continuous
+# coalesced pointer/resize deltas, topic-indexed slow-consumer mailboxes with
+# gap/resync flags, and surface-generation-gated semantic actions.
+
+enum UiEventLane:
+    OrderedEdge
+    ContinuousCoalesced
+    BackgroundFeed
+    SemanticAction
+
+struct CompactEventEnvelope:
+    event_id: u64
+    lane: UiEventLane
+    owner_id: text
+    focus_id: text
+    surface_gen: u64
+    origin_id: text
+    topic: text
+    seq: u64
+    delta_x: i32
+    delta_y: i32
+    action_depth: i32
+    payload_tag: text
+
+struct EventAdmissionReceipt:
+    accepted: bool
+    coalesced: bool
+    receipt_id: u64
+    reason: text
+    needs_resync: bool
+
+struct TopicMailbox:
+    subscriber_id: text
+    topic: text
+    capacity: i32
+    items: [CompactEventEnvelope]
+    dropped_count: u64
+    needs_resync: bool
+    last_seq: u64
+
+struct _SurfaceGenEntry:
+    owner_id: text
+    generation: u64
+
+class UiEventBackpressureRouter:
+    """Lane-aware UI event admission router with coalescing and mailbox backpressure."""
+    ordered_cap: i32
+    max_action_depth: i32
+    ordered_queue: [CompactEventEnvelope]
+    continuous_queue: [CompactEventEnvelope]
+    followup_queue: [CompactEventEnvelope]
+    mailboxes: [TopicMailbox]
+    surface_gens: [_SurfaceGenEntry]
+    next_receipt_id: u64
+
+impl UiEventBackpressureRouter:
+
+    static fn new(ordered_cap: i32, max_action_depth: i32) -> UiEventBackpressureRouter:
+        var cap = ordered_cap
+        if cap < 1:
+            cap = 32
+        var depth = max_action_depth
+        if depth < 1:
+            depth = 8
+        UiEventBackpressureRouter(
+            ordered_cap: cap,
+            max_action_depth: depth,
+            ordered_queue: [],
+            continuous_queue: [],
+            followup_queue: [],
+            mailboxes: [],
+            surface_gens: [],
+            next_receipt_id: 1u64
+        )
+
+    me _alloc_receipt() -> u64:
+        val rid = self.next_receipt_id
+        self.next_receipt_id = self.next_receipt_id + 1u64
+        rid
+
+    me set_active_surface_gen(owner_id: text, generation: u64):
+        var updated: [_SurfaceGenEntry] = []
+        var replaced = false
+        for s in self.surface_gens:
+            if s.owner_id == owner_id:
+                updated = updated.push(_SurfaceGenEntry(owner_id: owner_id, generation: generation))
+                replaced = true
+            else:
+                updated = updated.push(s)
+        if not replaced:
+            updated = updated.push(_SurfaceGenEntry(owner_id: owner_id, generation: generation))
+        self.surface_gens = updated
+
+    fn _active_surface_gen(owner_id: text) -> u64:
+        for s in self.surface_gens:
+            if s.owner_id == owner_id:
+                return s.generation
+        0u64
+
+    me subscribe_topic(subscriber_id: text, topic: text, capacity: i32):
+        var cap = capacity
+        if cap < 1:
+            cap = 8
+        self.mailboxes = self.mailboxes.push(TopicMailbox(
+            subscriber_id: subscriber_id,
+            topic: topic,
+            capacity: cap,
+            items: [],
+            dropped_count: 0u64,
+            needs_resync: false,
+            last_seq: 0u64
+        ))
+
+    me admit(env: CompactEventEnvelope) -> EventAdmissionReceipt:
+        if env.action_depth > self.max_action_depth:
+            return EventAdmissionReceipt(
+                accepted: false,
+                coalesced: false,
+                receipt_id: 0u64,
+                reason: "cycle_depth_exceeded",
+                needs_resync: false
+            )
+
+        match env.lane:
+            case UiEventLane.OrderedEdge:
+                if self.ordered_queue.len() >= self.ordered_cap:
+                    return EventAdmissionReceipt(
+                        accepted: false,
+                        coalesced: false,
+                        receipt_id: 0u64,
+                        reason: "ordered_lane_full",
+                        needs_resync: true
+                    )
+                self.ordered_queue = self.ordered_queue.push(env)
+                return EventAdmissionReceipt(
+                    accepted: true,
+                    coalesced: false,
+                    receipt_id: self._alloc_receipt(),
+                    reason: "queued",
+                    needs_resync: false
+                )
+
+            case UiEventLane.ContinuousCoalesced:
+                val n = self.continuous_queue.len().to_i64()
+                if n > 0:
+                    val last = self.continuous_queue[n - 1]
+                    val compatible = (last.owner_id == env.owner_id and
+                                      last.focus_id == env.focus_id and
+                                      last.surface_gen == env.surface_gen and
+                                      last.topic == env.topic)
+                    if compatible:
+                        var updated: [CompactEventEnvelope] = []
+                        var i: i64 = 0
+                        while i < n - 1:
+                            updated = updated.push(self.continuous_queue[i])
+                            i = i + 1
+                        updated = updated.push(CompactEventEnvelope(
+                            event_id: env.event_id,
+                            lane: env.lane,
+                            owner_id: env.owner_id,
+                            focus_id: env.focus_id,
+                            surface_gen: env.surface_gen,
+                            origin_id: env.origin_id,
+                            topic: env.topic,
+                            seq: env.seq,
+                            delta_x: last.delta_x + env.delta_x,
+                            delta_y: last.delta_y + env.delta_y,
+                            action_depth: env.action_depth,
+                            payload_tag: env.payload_tag
+                        ))
+                        self.continuous_queue = updated
+                        return EventAdmissionReceipt(
+                            accepted: true,
+                            coalesced: true,
+                            receipt_id: self._alloc_receipt(),
+                            reason: "coalesced",
+                            needs_resync: false
+                        )
+                self.continuous_queue = self.continuous_queue.push(env)
+                return EventAdmissionReceipt(
+                    accepted: true,
+                    coalesced: false,
+                    receipt_id: self._alloc_receipt(),
+                    reason: "queued",
+                    needs_resync: false
+                )
+
+            case UiEventLane.BackgroundFeed:
+                var any_resync = false
+                var next_boxes: [TopicMailbox] = []
+                for mb in self.mailboxes:
+                    if mb.topic == env.topic or mb.topic == "*":
+                        if mb.items.len() >= mb.capacity:
+                            any_resync = true
+                            next_boxes = next_boxes.push(TopicMailbox(
+                                subscriber_id: mb.subscriber_id,
+                                topic: mb.topic,
+                                capacity: mb.capacity,
+                                items: mb.items,
+                                dropped_count: mb.dropped_count + 1u64,
+                                needs_resync: true,
+                                last_seq: env.seq
+                            ))
+                        else:
+                            var next_items = mb.items
+                            next_items = next_items.push(env)
+                            next_boxes = next_boxes.push(TopicMailbox(
+                                subscriber_id: mb.subscriber_id,
+                                topic: mb.topic,
+                                capacity: mb.capacity,
+                                items: next_items,
+                                dropped_count: mb.dropped_count,
+                                needs_resync: mb.needs_resync,
+                                last_seq: env.seq
+                            ))
+                    else:
+                        next_boxes = next_boxes.push(mb)
+                self.mailboxes = next_boxes
+                return EventAdmissionReceipt(
+                    accepted: true,
+                    coalesced: false,
+                    receipt_id: self._alloc_receipt(),
+                    reason: if any_resync: "fanout_backpressure" else: "delivered",
+                    needs_resync: any_resync
+                )
+
+            case UiEventLane.SemanticAction:
+                val active_gen = self._active_surface_gen(env.owner_id)
+                if active_gen > 0u64 and env.surface_gen != active_gen:
+                    return EventAdmissionReceipt(
+                        accepted: false,
+                        coalesced: false,
+                        receipt_id: 0u64,
+                        reason: "stale_surface_generation",
+                        needs_resync: true
+                    )
+                if self.ordered_queue.len() >= self.ordered_cap:
+                    return EventAdmissionReceipt(
+                        accepted: false,
+                        coalesced: false,
+                        receipt_id: 0u64,
+                        reason: "ordered_lane_full",
+                        needs_resync: true
+                    )
+                self.ordered_queue = self.ordered_queue.push(env)
+                return EventAdmissionReceipt(
+                    accepted: true,
+                    coalesced: false,
+                    receipt_id: self._alloc_receipt(),
+                    reason: "accepted",
+                    needs_resync: false
+                )
+
+    me enqueue_followup(env: CompactEventEnvelope) -> EventAdmissionReceipt:
+        if env.action_depth > self.max_action_depth:
+            return EventAdmissionReceipt(
+                accepted: false,
+                coalesced: false,
+                receipt_id: 0u64,
+                reason: "cycle_depth_exceeded",
+                needs_resync: false
+            )
+        self.followup_queue = self.followup_queue.push(env)
+        EventAdmissionReceipt(
+            accepted: true,
+            coalesced: false,
+            receipt_id: self._alloc_receipt(),
+            reason: "deferred_followup",
+            needs_resync: false
+        )
+
+    me drain_ordered(max_items: i32) -> [CompactEventEnvelope]:
+        var out: [CompactEventEnvelope] = []
+        var rem: [CompactEventEnvelope] = []
+        var taken: i32 = 0
+        for e in self.ordered_queue:
+            if taken < max_items:
+                out = out.push(e)
+                taken = taken + 1
+            else:
+                rem = rem.push(e)
+        self.ordered_queue = rem
+        out
+
+    me drain_mailbox(subscriber_id: text) -> ([CompactEventEnvelope], bool):
+        var out: [CompactEventEnvelope] = []
+        var resync = false
+        var next_boxes: [TopicMailbox] = []
+        for mb in self.mailboxes:
+            if mb.subscriber_id == subscriber_id:
+                out = mb.items
+                resync = mb.needs_resync
+                next_boxes = next_boxes.push(TopicMailbox(
+                    subscriber_id: mb.subscriber_id,
+                    topic: mb.topic,
+                    capacity: mb.capacity,
+                    items: [],
+                    dropped_count: mb.dropped_count,
+                    needs_resync: mb.needs_resync,
+                    last_seq: mb.last_seq
+                ))
+            else:
+                next_boxes = next_boxes.push(mb)
+        self.mailboxes = next_boxes
+        (out, resync)
+
+    me resync_mailbox(subscriber_id: text) -> bool:
+        var found = false
+        var next_boxes: [TopicMailbox] = []
+        for mb in self.mailboxes:
+            if mb.subscriber_id == subscriber_id:
+                found = true
+                next_boxes = next_boxes.push(TopicMailbox(
+                    subscriber_id: mb.subscriber_id,
+                    topic: mb.topic,
+                    capacity: mb.capacity,
+                    items: [],
+                    dropped_count: 0u64,
+                    needs_resync: false,
+                    last_seq: mb.last_seq
+                ))
+            else:
+                next_boxes = next_boxes.push(mb)
+        self.mailboxes = next_boxes
+        found
+
+export UiEventLane, CompactEventEnvelope, EventAdmissionReceipt, TopicMailbox, UiEventBackpressureRouter
