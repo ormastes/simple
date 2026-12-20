@@ -196,14 +196,16 @@ static int rt_lg_parse_mountinfo(const char *data, size_t length,
     size_t offset = 0; int mounts = 0, lines = 0;
     char root[4096] = "", point[4096] = "";
     while (offset < length) {
-        const char *newline = memchr(data + offset, '\n', length - offset);
+        const char *record = data + offset;
+        const char *newline = memchr(record, '\n', length - offset);
         if (!newline || ++lines > 4096) { errno = EPROTO; return 0; }
-        size_t line_len = (size_t)(newline - (data + offset));
-        if (!line_len || line_len >= 16384 || memchr(data + offset, '\\', line_len) ||
-            memchr(data + offset, 0, line_len) || memchr(data + offset, '\r', line_len)) {
+        size_t line_len = (size_t)(newline - record);
+        if (!line_len || line_len >= 16384 || memchr(record, 0, line_len) ||
+            memchr(record, '\r', line_len)) {
             errno = ENOTSUP; return 0;
         }
-        char line[16384]; memcpy(line, data + offset, line_len); line[line_len] = 0;
+        const char *escape = memchr(record, '\\', line_len);
+        char line[16384]; memcpy(line, record, line_len); line[line_len] = 0;
         offset += line_len + 1;
         char *save = NULL, *token = strtok_r(line, " \t", &save);
         char *fields[6] = {0};
@@ -229,17 +231,31 @@ static int rt_lg_parse_mountinfo(const char *data, size_t length,
                 char *fstype = strtok_r(NULL, " \t", &save);
                 char *source = strtok_r(NULL, " \t", &save);
                 char *super_options = strtok_r(NULL, " \t", &save);
-                if (!fstype || !source || !super_options) { errno = EPROTO; return 0; }
+                if (!fstype || !source || !super_options || strchr(fstype, '\\')) {
+                    errno = EPROTO; return 0;
+                }
                 separator = 1; cgroup2 = strcmp(fstype, "cgroup2") == 0; break;
             }
             token = strtok_r(NULL, " \t", &save);
         }
         if (!separator) { errno = EPROTO; return 0; }
         if (cgroup2) {
-            if (++mounts > 1 || strlen(fields[3]) >= sizeof(root) ||
+            if (escape || ++mounts > 1 || strlen(fields[3]) >= sizeof(root) ||
                 strlen(fields[4]) >= sizeof(point) || !rt_lg_canonical_path(fields[3]) ||
                 !rt_lg_canonical_path(fields[4])) { errno = ENOTSUP; return 0; }
             strcpy(root, fields[3]); strcpy(point, fields[4]);
+        } else {
+            /* Other filesystems can contain kernel-escaped names. Validate
+             * their syntax and leave the names opaque. */
+            while (escape) {
+                if (newline - escape < 4 ||
+                        (memcmp(escape + 1, "011", 3) && memcmp(escape + 1, "012", 3) &&
+                         memcmp(escape + 1, "040", 3) && memcmp(escape + 1, "134", 3))) {
+                    errno = ENOTSUP; return 0;
+                }
+                escape += 4;
+                escape = memchr(escape, '\\', (size_t)(newline - escape));
+            }
         }
     }
     if (mounts != 1 || strlen(root) >= root_cap || strlen(point) >= point_cap) {
@@ -283,8 +299,8 @@ static int rt_lg_parse_membership(const char *data, size_t length,
 }
 
 /* Resolve the one unambiguous cgroup2 mount visible to this process and map
- * its unified membership back into that mount. Escaped/ambiguous mountinfo is
- * rejected rather than guessed. */
+ * its unified membership back into that mount. Escaped cgroup2 records and
+ * ambiguous mappings are rejected rather than guessed. */
 static int rt_lg_current_mapping(char *mount_path, size_t mount_cap,
         char *membership_path, size_t membership_cap) {
     char *mountinfo = NULL, *cgroups = NULL; size_t mountinfo_len = 0, cgroups_len = 0;

@@ -280,6 +280,21 @@ static int v2_service_probe(const char *expected_service) {
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:1 / /mnt/cgroup rw - cgroup2 cgroup rw\n";
     const char *escaped_mount = "1 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
+    const char *escaping_after =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\134\n";
+    const char *escaping_before =
+        "2 0 0:2 / /mnt/c\\040disk rw - 9p C:\\134 rw\n"
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
+    const char *escaping_before_bad_cgroup =
+        "2 0 0:2 / /mnt/c\\040disk rw - 9p C:\\134 rw\n"
+        "1 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
+    const char *malformed_other_escape =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\13 rw\n";
+    const char *escaped_fstype =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /other rw - cgroup\\0402 cgroup rw\n";
     const char *valid_then_escaped =
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
@@ -291,6 +306,18 @@ static int v2_service_probe(const char *expected_service) {
     assert(!rt_lg_parse_mountinfo(duplicate_mount, strlen(duplicate_mount), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(escaped_mount, strlen(escaped_mount), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(rt_lg_parse_mountinfo(escaping_after, strlen(escaping_after), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(strcmp(parsed_root, "/") == 0 && strcmp(parsed_mount, "/sys/fs/cgroup") == 0);
+    assert(rt_lg_parse_mountinfo(escaping_before, strlen(escaping_before), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(strcmp(parsed_root, "/") == 0 && strcmp(parsed_mount, "/sys/fs/cgroup") == 0);
+    assert(!rt_lg_parse_mountinfo(escaping_before_bad_cgroup, strlen(escaping_before_bad_cgroup), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(malformed_other_escape, strlen(malformed_other_escape), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(escaped_fstype, strlen(escaped_fstype), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(valid_then_escaped, strlen(valid_then_escaped), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
