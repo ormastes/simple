@@ -1,0 +1,41 @@
+use std.spec.{describe, it, expect}
+use os.services.server.fleet_admin_service.{UnattendedInstallProfile, FleetAdminService}
+
+describe "FleetAdminService (C13)":
+    it "enrolls unattended nodes, applies idempotently, rejects stale revisions, and reconciles offline queues":
+        var fleet = FleetAdminService.new()
+        fleet.register_install_profile(UnattendedInstallProfile(
+            profile_name: "server-std",
+            os_version: "1.0.0",
+            system_profile: "headless-server",
+            packages: ["simple-web", "simple-db"],
+            network_cidr: "10.10.0.0/24",
+            ssh_key_ref: "cred:ops-ssh"
+        ))
+        val node = fleet.enroll_first_boot("srv-01", "server-std", 100u64).unwrap()
+        expect(node.config_revision).to_equal(1u64)
+
+        val cfg = "role = \"web\"\nport = 8080\n"
+        val r1 = fleet.apply_declarative_config("srv-01", 1u64, cfg, 200u64).unwrap()
+        expect(r1.mutations_applied).to_equal(1u64)
+        expect(r1.new_revision).to_equal(2u64)
+
+        # Reapplying identical config produces 0 extra mutations!
+        val r2 = fleet.apply_declarative_config("srv-01", 2u64, cfg, 300u64).unwrap()
+        expect(r2.idempotent_noop).to_equal(true)
+        expect(r2.mutations_applied).to_equal(0u64)
+
+        # Stale revision is rejected.
+        expect(fleet.apply_declarative_config("srv-01", 1u64, "role = \"db\"\n", 400u64).is_err()).to_equal(true)
+
+        # Dropped connection queues config and reconciles on reconnect.
+        expect(fleet.mark_disconnected("srv-01")).to_equal(true)
+        val q = fleet.apply_declarative_config("srv-01", 2u64, "role = \"web\"\nport = 8443\n", 500u64).unwrap()
+        expect(q.deferred_offline).to_equal(true)
+        val rec = fleet.reconnect_and_reconcile("srv-01", 600u64).unwrap()
+        expect(rec.mutations_applied).to_equal(1u64)
+        expect(rec.new_revision).to_equal(3u64)
+
+        # Web and TUI admin views project the same authoritative node state.
+        expect(fleet.render_web_admin_html().contains("srv-01")).to_equal(true)
+        expect(fleet.render_tui_admin_text().contains("rev=3")).to_equal(true)
