@@ -4877,7 +4877,8 @@ RuntimeValue rt_arm_virtio_blk_prepare_read(RuntimeValue lba_val)
     return NIL_VALUE;
 }
 
-RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
+static RuntimeValue arm_virtio_blk_transfer_sector(RuntimeValue lba_val,
+                                                    const uint8_t *write_data)
 {
     uint64_t lba = (uint64_t)lba_val;
     uint64_t dma_addr = (uint64_t)(uintptr_t)g_arm_virtio_blk_dma_storage;
@@ -4890,7 +4891,7 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
     uint16_t idx;
     uint8_t status;
 
-    if (g_arm_virtio_blk_debug_reads < 4U) {
+    if (!write_data && g_arm_virtio_blk_debug_reads < 4U) {
         serial_puts("[virtio-read] lba=");
         serial_put_dec((int64_t)lba);
         serial_puts(" q=");
@@ -4901,7 +4902,10 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
     }
 
     for (uint64_t i = 0; i < 1024ULL; i++) dma[i] = 0;
-    *(volatile uint32_t *)(uintptr_t)(dma_addr + 0ULL) = 0U;
+    *(volatile uint32_t *)(uintptr_t)(dma_addr + 0ULL) = write_data ? 1U : 0U;
+    if (write_data) {
+        for (uint32_t i = 0; i < 512U; i++) dma[16U + i] = write_data[i];
+    }
     *(volatile uint32_t *)(uintptr_t)(dma_addr + 4ULL) = 0U;
     *(volatile uint32_t *)(uintptr_t)(dma_addr + 8ULL) = (uint32_t)(lba & 0xffffffffULL);
     *(volatile uint32_t *)(uintptr_t)(dma_addr + 12ULL) = (uint32_t)(lba >> 32);
@@ -4915,7 +4919,7 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
     write_le32_volatile(desc0 + 16, (uint32_t)((dma_addr + 16ULL) & 0xffffffffULL));
     write_le32_volatile(desc0 + 20, (uint32_t)((dma_addr + 16ULL) >> 32));
     write_le32_volatile(desc0 + 24, 512U);
-    write_le16_volatile(desc0 + 28, 3U);
+    write_le16_volatile(desc0 + 28, write_data ? 1U : 3U);
     write_le16_volatile(desc0 + 30, 2U);
     write_le32_volatile(desc0 + 32, (uint32_t)((dma_addr + 528ULL) & 0xffffffffULL));
     write_le32_volatile(desc0 + 36, (uint32_t)((dma_addr + 528ULL) >> 32));
@@ -4943,7 +4947,7 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
             g_arm_virtq_last_used_idx = used_idx;
             arm64_invalidate_dcache_range(dma_addr, 1024ULL);
             status = *(volatile uint8_t *)(uintptr_t)(dma_addr + 528ULL);
-            if (g_arm_virtio_blk_debug_reads < 4U) {
+            if (!write_data && g_arm_virtio_blk_debug_reads < 4U) {
                 serial_puts("[virtio-read] done status=");
                 serial_put_dec((int64_t)status);
                 serial_puts(" b0=");
@@ -4961,6 +4965,11 @@ RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
         }
     }
     return (RuntimeValue)0xffffffffULL;
+}
+
+RuntimeValue rt_arm_virtio_blk_read_sector_direct(RuntimeValue lba_val)
+{
+    return arm_virtio_blk_transfer_sector(lba_val, NULL);
 }
 
 RuntimeValue rt_arm_virtio_blk_read_prefix(RuntimeValue first_lba_val, RuntimeValue size_val)
@@ -5270,17 +5279,15 @@ int64_t simpleos_nvme_read_sector(uint64_t device_idx, uint64_t lba, uint64_t bu
     return 0;
 }
 
-/* LOW-CONFIDENCE / STUBBED: write is not required for read-only fs-exec.
- * virtio-blk write would need a TYPE_OUT descriptor path that does not exist in
- * the current arm64 primitives; returns failure so any accidental write attempt
- * is caught loudly rather than silently corrupting the disk image. FLAGGED. */
 int64_t simpleos_nvme_write_sector(uint64_t device_idx, uint64_t lba, uint64_t buf_addr)
 {
     (void)device_idx;
-    (void)lba;
-    (void)buf_addr;
-    serial_puts("[nvme-c] write_sector unsupported on arm64 virtio bridge\r\n");
-    return -38; /* ENOSYS */
+    if (buf_addr == 0ULL) return -14; /* EFAULT */
+    if (!_simpleos_blk_bringup()) return -19; /* ENODEV */
+    const uint8_t *src = (const uint8_t *)(uintptr_t)buf_addr;
+    if (arm_virtio_blk_transfer_sector((RuntimeValue)lba, src) != 0)
+        return -5; /* EIO */
+    return 0;
 }
 
 /* ---- FAT32 read path (over virtio-blk) ---- */
