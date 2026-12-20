@@ -1,0 +1,247 @@
+# Coverage-closure unit for bug
+# simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 (U4.4,
+# simple_web_html_layout_renderer_core.spl).
+#
+# Targets uncovered post-split function clusters in core.spl with exact
+# arithmetic and structural oracles:
+#   - form_control_ua_box_decls (standards vs quirks, enabled vs disabled controls)
+#   - presentational_attr_decls (<br clear>, hidden, bgcolor, width/height, align, valign, dir)
+#   - _margin_value_authored and _decls_block_margin_authored
+#   - simple_web_layout_debug_overflow_triple_equivalence and overflow_triple_memo_*
+#   - _sparse_style_affects_layout, _sparse_style_paint_equal, _sparse_text_font_inputs_equal
+#   - recompute_sparse_node_styles (dirty element/text patch and closed <details> fallback)
+#   - simple_web_layout_debug_selector_parse_equivalence and simple_web_layout_debug_style_by_id
+#   - simple_web_prune_unmatched_rule_css_vars (unmatched custom-property masking)
+#   - _apply_structural_layout_fixes (flex-item float clear, inline->block promotion, .lsbb/.ds)
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_core.spl 50%
+# @tag: unit, browser_engine, css, cascade, coverage_closure
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    HNode, mk_node, parse_html, build_child_index, build_selector_context
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    Style, renderer_default_style
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_core.{
+    extract_css, build_rule_buckets, compute_styles,
+    form_control_ua_box_decls,
+    presentational_attr_decls,
+    _margin_value_authored,
+    _decls_block_margin_authored,
+    overflow_triple_memo_reset,
+    overflow_triple_memo_hits,
+    overflow_triple_memo_misses,
+    simple_web_layout_debug_overflow_triple_equivalence,
+    _sparse_style_affects_layout,
+    _sparse_style_paint_equal,
+    _sparse_text_font_inputs_equal,
+    recompute_sparse_node_styles,
+    simple_web_layout_debug_selector_parse_equivalence,
+    simple_web_layout_debug_style_by_id,
+    simple_web_prune_unmatched_rule_css_vars,
+    _apply_structural_layout_fixes,
+    simple_web_enforce_details_visibility
+}
+
+fn _node_with_attrs(tag: text, parent: i64, attrs: text) -> HNode:
+    var n = mk_node(tag, parent)
+    n.attrs_raw = attrs
+    n
+
+describe "core.spl: form_control_ua_box_decls":
+    it "emits distinct UA box declarations for checkbox, radio, hidden, image, button, and text inputs":
+        val chk = _node_with_attrs("input", 0, "type=\"checkbox\"")
+        expect(form_control_ua_box_decls(chk, true)).to_equal("margin:3px 3px 3px 4px;box-sizing:border-box")
+
+        val rad = _node_with_attrs("input", 0, "type=\"radio\"")
+        expect(form_control_ua_box_decls(rad, true)).to_equal("margin:3px 3px 0 5px;box-sizing:border-box")
+
+        val hid = _node_with_attrs("input", 0, "type=\"hidden\"")
+        expect(form_control_ua_box_decls(hid, true)).to_equal("display:none")
+
+        val img = _node_with_attrs("input", 0, "type=\"image\"")
+        expect(form_control_ua_box_decls(img, true)).to_equal("")
+
+        val btn = _node_with_attrs("input", 0, "type=\"submit\"")
+        expect(form_control_ua_box_decls(btn, true).contains("background-color:#efefef")).to_equal(true)
+
+        val btn_dis = _node_with_attrs("input", 0, "type=\"button\" disabled")
+        expect(form_control_ua_box_decls(btn_dis, true).contains("rgba(16,16,16,0.3)")).to_equal(true)
+
+        val txt_std = _node_with_attrs("input", 0, "type=\"text\"")
+        expect(form_control_ua_box_decls(txt_std, true).contains("box-sizing:border-box")).to_equal(false)
+        expect(form_control_ua_box_decls(txt_std, false).contains("box-sizing:border-box")).to_equal(true)
+
+        val txt_dis = _node_with_attrs("input", 0, "type=\"text\" disabled")
+        expect(form_control_ua_box_decls(txt_dis, true).contains("color:#545454")).to_equal(true)
+
+    it "emits UA box declarations for button, select, and textarea controls":
+        val button_en = _node_with_attrs("button", 0, "")
+        val button_dis = _node_with_attrs("button", 0, "disabled")
+        expect(form_control_ua_box_decls(button_en, true)).to_equal("border:2px solid #767676;color:#000;background-color:#efefef")
+        expect(form_control_ua_box_decls(button_dis, true).contains("rgba(239,239,239,0.3)")).to_equal(true)
+
+        val sel = _node_with_attrs("select", 0, "")
+        val sel_multi = _node_with_attrs("select", 0, "multiple")
+        expect(form_control_ua_box_decls(sel, true).contains("box-sizing:border-box")).to_equal(true)
+        expect(form_control_ua_box_decls(sel_multi, true).contains("background-color:#fff")).to_equal(true)
+
+        val ta = _node_with_attrs("textarea", 0, "")
+        expect(form_control_ua_box_decls(ta, true).contains("padding:2px")).to_equal(true)
+        expect(form_control_ua_box_decls(ta, false).contains("box-sizing:border-box")).to_equal(true)
+
+describe "core.spl: presentational_attr_decls":
+    it "maps legacy HTML presentational attributes to CSS declarations":
+        val br_left = _node_with_attrs("br", 0, "clear=\"left\"")
+        val br_all = _node_with_attrs("br", 0, "clear=\"all\"")
+        expect(presentational_attr_decls(br_left)).to_equal("clear:left;")
+        expect(presentational_attr_decls(br_all)).to_equal("clear:both;")
+
+        val td = _node_with_attrs("td", 0, "bgcolor=\"112233\" width=\"50%\" height=\"40\" align=\"center\" valign=\"bottom\" dir=\"rtl\"")
+        val decls = presentational_attr_decls(td)
+        expect(decls.contains("background-color:#112233;")).to_equal(true)
+        expect(decls.contains("width:50%;")).to_equal(true)
+        expect(decls.contains("height:40px;")).to_equal(true)
+        expect(decls.contains("text-align:center;")).to_equal(true)
+        expect(decls.contains("vertical-align:bottom;")).to_equal(true)
+        expect(decls.contains("direction:rtl;")).to_equal(true)
+
+        val hid = _node_with_attrs("div", 0, "hidden")
+        val until_found = _node_with_attrs("div", 0, "hidden=\"until-found\"")
+        expect(presentational_attr_decls(hid)).to_equal("display:none;")
+        expect(presentational_attr_decls(until_found)).to_equal("")
+
+describe "core.spl: _margin_value_authored and overflow triple memo":
+    it "accepts valid CSS margin tokens and rejects malformed or revert tokens":
+        expect(_margin_value_authored("10px 0 -0.5em auto")).to_equal(true)
+        expect(_margin_value_authored("1e1px")).to_equal(true)
+        expect(_margin_value_authored("initial")).to_equal(true)
+        expect(_margin_value_authored("calc(10px + 4px)")).to_equal(true)
+        expect(_margin_value_authored("revert")).to_equal(false)
+        expect(_margin_value_authored("5pxx")).to_equal(false)
+        expect(_margin_value_authored("5.px")).to_equal(false)
+        expect(_margin_value_authored("calc(1px +)")).to_equal(false)
+
+        val authored_pair = _decls_block_margin_authored("margin-top:8px;margin-bottom:revert")
+        expect(authored_pair[0]).to_equal(true)
+        expect(authored_pair[1]).to_equal(false)
+
+    it "memoizes overflow/scrollbar triples and matches the scanning oracle":
+        overflow_triple_memo_reset()
+        expect(overflow_triple_memo_hits()).to_equal(0)
+        expect(overflow_triple_memo_misses()).to_equal(0)
+
+        val d1 = "overflow:hidden scroll;overflow-x:auto;scrollbar-width:none"
+        expect(simple_web_layout_debug_overflow_triple_equivalence(d1)).to_equal("OK")
+        expect(overflow_triple_memo_misses()).to_equal(1)
+        expect(simple_web_layout_debug_overflow_triple_equivalence(d1)).to_equal("OK")
+        expect(overflow_triple_memo_hits()).to_equal(1)
+
+describe "core.spl: sparse style equality, recompute, and selector/style debug oracles":
+    it "distinguishes layout-dirty from paint-only style diffs":
+        val base = renderer_default_style()
+        var paint_only = renderer_default_style()
+        paint_only.bg = 0xFF112233u32
+        var layout_changed = renderer_default_style()
+        layout_changed.width_px = 120
+
+        expect(_sparse_style_affects_layout(base, paint_only)).to_equal(false)
+        expect(_sparse_style_paint_equal(base, paint_only)).to_equal(false)
+        expect(_sparse_style_affects_layout(base, layout_changed)).to_equal(true)
+        expect(_sparse_style_paint_equal(base, layout_changed)).to_equal(false)
+        expect(_sparse_text_font_inputs_equal(base, paint_only)).to_equal(true)
+
+    it "recomputes sparse dirty element styles and falls back on closed <details>":
+        val html = r"<!doctype html><html><head><style>.card { width: 120px; background-color: #123456; } .active { width: 180px; }</style></head><body><div id='box' class='card'>hi</div><details><summary>s</summary><p id='inside'>hidden</p></details></body></html>"
+        var nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        val selector_ctx = build_selector_context(nodes, child_index)
+        val buckets = build_rule_buckets(rules)
+        var styles = compute_styles(nodes, rules, child_index)
+        styles = simple_web_enforce_details_visibility(nodes, styles)
+
+        var box_idx: i32 = -1
+        var inside_idx: i32 = -1
+        var i: i32 = 0
+        while i < nodes.len() as i32:
+            if nodes[i].id_attr == "box":
+                box_idx = i
+            elif nodes[i].id_attr == "inside":
+                inside_idx = i
+            i = i + 1
+
+        expect(box_idx > 0).to_equal(true)
+        expect(inside_idx > 0).to_equal(true)
+        expect(styles[inside_idx].display).to_equal("none")
+
+        # Mutate #box inline width and patch via recompute_sparse_node_styles
+        nodes[box_idx].style_attr = "width:200px"
+        val patch = recompute_sparse_node_styles(
+            nodes, selector_ctx, rules, buckets, child_index, styles,
+            [box_idx], [false], false, 400, 300
+        )
+        expect(patch.fallback_full).to_equal(false)
+        expect(patch.layout_dirty.len()).to_equal(1)
+        expect(styles[box_idx].width_px).to_equal(200)
+
+        # Dirty node inside closed <details> triggers safe fallback_full
+        val closed_patch = recompute_sparse_node_styles(
+            nodes, selector_ctx, rules, buckets, child_index, styles,
+            [inside_idx], [false], false, 400, 300
+        )
+        expect(closed_patch.fallback_full).to_equal(true)
+
+    it "verifies selector parse equivalence and style_by_id field inspection":
+        val html = r"<!doctype html><html><head><style>#hero.banner { display: flex; flex-direction: row; flex-wrap: wrap; flex-grow: 2; width: 240px; height: 60px; padding-left: 12px; border-left: 3px solid #000; position: relative; font-size: 18px; text-decoration: underline; }</style></head><body><div id='hero' class='banner' style='width:240px;margin:8px;height:60px'>ok</div></body></html>"
+        val eq = simple_web_layout_debug_selector_parse_equivalence(html, -1)
+        expect(eq.starts_with("ok checked=")).to_equal(true)
+
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "display")).to_equal("flex")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "position")).to_equal("relative")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "width")).to_equal("240")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "height")).to_equal("60")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "pad_l")).to_equal("12")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "border_l")).to_equal("3")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "flex_grow")).to_equal("2")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "flex_wrap")).to_equal("wrap")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "font_size")).to_equal("18")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "underline")).to_equal("true")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "parse_width")).to_equal("240")
+        expect(simple_web_layout_debug_style_by_id(html, "hero", "parse_margin")).to_equal("8")
+        expect(simple_web_layout_debug_style_by_id(html, "missing", "width")).to_equal("")
+
+describe "core.spl: simple_web_prune_unmatched_rule_css_vars and structural layout fixes":
+    it "masks custom properties inside unmatched class/id rules while preserving matched rules":
+        val html = r"<html><head><style>/* theme */ .live { --accent: #00ff00; color: var(--accent); } .dead-theme { --accent: #ff0000; } #dead-id { --bg: #111111; }</style></head><body><div class='live'>x</div></body></html>"
+        val nodes = parse_html(html)
+        val pruned = simple_web_prune_unmatched_rule_css_vars(html, nodes)
+        expect(pruned.contains(".live { --accent: #00ff00;")).to_equal(true)
+        expect(pruned.contains(".dead-theme { _-accent: #ff0000; }")).to_equal(true)
+        expect(pruned.contains("#dead-id { _-bg: #111111; }")).to_equal(true)
+
+    it "clears float on flex items and promotes inline wrappers around block children":
+        val html = r"<html><body><div id='flexp' style='display:flex'><div id='floated' style='float:left'>a</div></div><span id='wrap'><div id='blk'>b</div></span><span class='ds'><span class='lsbb'>btn</span></span></body></html>"
+        val nodes = parse_html(html)
+        val rules = extract_css(html)
+        val child_index = build_child_index(nodes)
+        var styles = compute_styles(nodes, rules, child_index)
+        _apply_structural_layout_fixes(nodes, child_index, styles)
+
+        var floated_idx: i32 = -1
+        var wrap_idx: i32 = -1
+        var lsbb_idx: i32 = -1
+        var k: i32 = 0
+        while k < nodes.len() as i32:
+            if nodes[k].id_attr == "floated":
+                floated_idx = k
+            elif nodes[k].id_attr == "wrap":
+                wrap_idx = k
+            elif nodes[k].class_attr == "lsbb":
+                lsbb_idx = k
+            k = k + 1
+        expect(styles[floated_idx].float_mode).to_equal(0)
+        expect(styles[wrap_idx].display).to_equal("block")
+        expect(styles[lsbb_idx].height_px).to_equal(32)

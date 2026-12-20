@@ -4,7 +4,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 rel100-bug-lane-3: all four layout lanes unified onto canonical `common.layout.box_model.BoxModel`
 **Severity:** low (no live defect), medium as a defect-hiding surface
 
 ## Symptom
@@ -132,3 +132,23 @@ lanes and were not touched.
 ## Lane disposition 2026-11-13 (p3-misc-b)
 
 partially resolved (name collision removed); spacing-record duplication remainder is design-lane work.
+
+---
+
+## 2026-12-20 rel100-bug-lane-3 — all four lanes unified onto `BoxModel` (`verification_pending`)
+
+- **Added** `BoxModel.all(margin, padding, border)` in `src/lib/common/layout/box_model.spl`.
+- **Unified** `src/lib/common/render_scene/box_types.spl` onto canonical `common.layout.box_model.{BoxKind, BoxModel}` (`RenderSceneBoxGeometry.spacing: BoxModel`, renamed `LayoutBox -> RenderSceneBox`, kept `EdgeSizes` view/conversion helpers).
+- **Unified** `src/lib/gc_async_mut/gpu/browser_engine/layout_box.spl` (`BeLayoutBox`) onto `box_model: BoxModel` with backward-compatible spacing accessors/mutators (`margin_top()`..`border_left()`, `spacing()`, `set_box_model`, `set_horizontal_margins`, `set_padding_left`); updated `layout.spl` and `layout_core.spl`.
+- **Verified** (Linux aarch64, `bin/local/simple` sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, `--mode=interpreter`, `MemoryMax=4G`):
+  - `test/01_unit/lib/common/render_scene/box_types_spec.spl`: 4/4
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_box_spec.spl`: 4/4
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_core_spec.spl`: 2/2
+  - `test/01_unit/lib/blink/layoutbox_spacing_guard_spec.spl`: 7/7
+  - `test/01_unit/browser_engine/layout_box_coverage_closure_spec.spl`: 5/5
+  - `test/01_unit/lib/gc_async_mut/gpu/browser_engine/layout_box_stored_geometry_spec.spl`: 6/6
+  - `test/03_system/browser_engine/layout_box_content_contract_spec.spl`: 7/7
+  - `test/01_unit/lib/common/layout/box_model_spec.spl`: 9/9
+  - `test/01_unit/lib/blink/block_flow_spec.spl`: 7/7
+  - `test/01_unit/app/ui.chromium/text_metrics_spec.spl`: 5/5 `BeLayoutBox`/`layout_text`/`paint_layout_box` examples passed (7 unrelated SFFI TTF/serif font-path failures on Linux aarch64).
+- **Status:** `verification_pending` pending PR merge/Neon review and downstream consumer sweep (`ui.chromium`, `simple_browser_page`, `os/compositor/browser_backend.spl`). Linked TODO `#1423` remains open in `todo_db.sdn`.
