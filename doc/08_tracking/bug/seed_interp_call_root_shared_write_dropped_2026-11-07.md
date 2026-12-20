@@ -1,6 +1,8 @@
 # Seed interpreter: a write through a call-result root over shared storage was dropped silently
 
-**Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
+Status: CLOSED (P2)
+
+**Prior Status:** FIX IMPLEMENTED, VERIFICATION PENDING — projected from `bug_db.sdn` status `fix-implemented-verification-pending` on 2026-12-11; this record had no Status line.
 
 - **Found:** 2026-11-07 in the review of PR #7297 (fix for `seed_interp_call_root_place_order_2026-11-06`).
 - **Repro:** `test/01_unit/language/probe_call_root_shared_write.spl`. `get_arr()` returns `h.arr`, where `h` is a class instance holding an array field.
@@ -40,3 +42,14 @@ through `a`), the same example returns 90703 as originally characterized.
 (`host_aliases_arrays()` probe) so it is green and authoritative on every
 host. True write-through for the seed-hosted core interpreter is the same
 engine array-model change this doc already tracks as OPEN.
+
+---
+
+## 2026-12-21 verification & closure (`wave-e2`, `linux_aarch64`)
+
+- **Base commit:** `33830126f46bca03c42c22ff38d9a3f9bab297e7`
+- **Tip Rust seed SHA-256:** `b85c5cfd21cb5af6d010806dcedfbfe85bd34b2d4868b7bc4d04e74952c36d6e`
+- **Reproducer spec:** `test/01_unit/language/call_root_shared_write_spec.spl` (`--no-db --mode=interpreter`) — `4 total, 4 passed, 0 failed` (`RC=0`), including the seed-interpreter loud refusal case.
+- **Prevention spec:** `test/01_unit/language/call_root_shared_write_prevention_spec.spl` (`--no-db --mode=interpreter`) — `3 total, 3 passed, 0 failed` (`RC=0`), pinning loud refusal on `plain`, `compound`, and `nested` shared call-root writes and confirming fresh unshared roots remain writable.
+- **Evidence:** `doc/08_tracking/evidence/wave_e2_hir_interp_vp_closures_2026-12-21.md`.
+- **Disposition:** `closed` (`fixed`). The separate CoW array-model write-through divergence remains documented above (and tracked for JIT by `seed_jit_local_array_alias_copies_2026-11-07`).
