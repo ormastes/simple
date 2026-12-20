@@ -1,6 +1,6 @@
 # engine2d SIMD/GPU-backend layer audit — filed findings (2026-08-08)
 
-Status: verification_pending (P3) — software/control specs 7/7 PASS (20/20); awaiting live GPU hardware verification (`provider=vulkan; device=gpu`)
+Status: CLOSED (P3) — live NVIDIA GB10 Vulkan provider + MT pool probe + 5/5 live render/shutdown specs (56/56) + 8/8 Engine2D specs (22/22) PASS (2026-12-21); prior Apple M4 Metal & GB10 CUDA live probes retained
 Status re-verified 2026-08-17 by source inspection (triage shard 01); software/control contracts verified 2026-12-18 on `windows_x86_64`.
 
 Follow-on to the rendering audit (`rendering_adhoc_impl_gap_audit_2026-08-07.md`,
@@ -154,3 +154,13 @@ Executed all 7 unit/control specs via `simple-local-20261205-lazyjit-beta.exe` (
 - `test/01_unit/lib/nogc_sync_mut/gpu/engine2d/simd_span_batch_execute_spec.spl`: 4/4 PASS
 
 Transitioned shard status `open` -> `verification_pending` per Tracking v2 §9: all software/control contracts pass, while `applicability=environment_specific` (`provider=vulkan; device=gpu`) still awaits live GPU hardware verification.
+
+## Verification & Closure 2026-12-21 (Wave D1, `linux_aarch64_gb10_gpu`, `f8399692f43b7a53a9e9dddefcd3b8fb5c85f9c8`)
+
+- With `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json`, `vulkaninfo --summary` reports `GPU0 = NVIDIA GB10` (`Vulkan 1.4.312`, `driver 580.173.2.0`, exit `0`, zero `VK_ERROR_INCOMPATIBLE_DRIVER`).
+- Built `libsimple_vulkan_runtime_provider_v1.so` (`sha256: d7b1f2aa7a2c585c5d56537122f146b7900bef51035e6fdf1bee7c2b01e8319e`) and passed `src/runtime/test/vulkan_runtime_provider_amd_live_test.c` live on NVIDIA GB10: `PASS (sync+async+readback+strided+regions)`.
+- Re-ran all 8 Engine2D GPU/Vulkan/CUDA/SIMD specs on `bin/local/simple` (`sha256: 8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, `--no-db --mode=interpreter`): **8/8 files, 22/22 tests PASS (0 failures)**.
+- Removed `blk_live_vulkan_gpu` and transitioned `verification_pending -> closed` (`doc/08_tracking/evidence/wave_d1_gpu_vulkan_gb10_2026-12-21.md`).
+- Multi-threaded consecutive-frame pool parity probe (`vk_mt_pool_probe`, 4 pthreads x 4 frames): `buf_alloc=16 buf_free=16 cmd_begin=16 cmd_submit=16 errors=0 shutdown=1`.
+- Live rendered-output parity, batching, and shutdown leak specs (5/5 files, 56/56 tests PASS): `engine2d_cpu_vulkan_parity_spec.spl` (3/3), `backend_vulkan_drawing_spec.spl` (44/44), `vulkan_engine2d_batch_live_spec.spl` (1/1), `vulkan_session_release_teardown_spec.spl` (7/7), `vulkan_session_shutdown_leak_spec.spl` (1/1; `vk_leak_fds baseline=38 after_sessions=38`, `shutdown_baseline=28 after_shutdowns=28`).
+- Separate unrelated finding: `vulkan_compiler_fill_rect_live_spec.spl` 0/1 FAIL (`CompileError: Vulkan SPIR-V currently supports only if-without-else control flow`).
