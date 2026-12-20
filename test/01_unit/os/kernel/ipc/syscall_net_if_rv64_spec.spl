@@ -1,0 +1,199 @@
+# @cover src/os/kernel/ipc/syscall_net.spl 85%
+# @cover src/os/kernel/arch/riscv64/syscall.spl 80%
+use os.kernel.ipc.syscall_net.{
+    NetIfConfigRecord,
+    net_if_register,
+    net_if_get,
+    net_if_set_config,
+    net_if_count,
+    net_if_reset_for_test,
+    _handle_net_if_config,
+    _handle_net_if_config_checked
+}
+use os.kernel.arch.riscv64.syscall.{rv64_syscall_handler_state}
+use os.kernel.scheduler.scheduler.{Scheduler}
+use os.kernel.scheduler.scheduler_security_types.{task_security_binding_managed_child}
+use os.kernel.ipc.ipc.{IpcManager}
+use os.kernel.log.klog.{KernelLog}
+use os.kernel.types.task_types.{TaskId, TaskPriority}
+use os.kernel.types.capability_types.{CapabilityKind, CapabilitySet}
+use os.kernel.types.syscall_types.{SyscallArgs}
+
+fn _args(id: u64, a0: u64, a1: u64, a2: u64) -> SyscallArgs:
+    SyscallArgs(id: id, arg0: a0, arg1: a1, arg2: a2, arg3: 0u64, arg4: 0u64, arg5: 0u64)
+
+fn _make_plain_task() -> (Scheduler, TaskId):
+    var sched = Scheduler.new()
+    val task = sched.create_task(0x1000u64, TaskPriority.Normal, CapabilitySet.empty())
+    sched.schedule()
+    (sched, task)
+
+fn _make_nonet_task() -> (Scheduler, TaskId):
+    var sched = Scheduler.new()
+    val parent = sched.create_task(0x1000u64, TaskPriority.High, CapabilitySet.empty())
+    val child = sched.create_task(0x2000u64, TaskPriority.Normal, CapabilitySet.empty())
+    val sec_ok = sched.bind_managed_child_security(
+        child,
+        task_security_binding_managed_child(parent.id, parent.id, child)
+    )
+    expect(sec_ok).to_be(true)
+    val _restricted = sched.restrict_isolation(child, false, 16u64, 0u32)
+    sched.current = child
+    (sched, child)
+
+describe "syscall 77 net_if_config bounded interface table":
+    it "registers, queries, updates, and bumps generation":
+        net_if_reset_for_test()
+        expect(net_if_count()).to_equal(0u64)
+
+        val reg = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, true)
+        expect(reg.is_ok()).to_be(true)
+        val idx = reg.unwrap()
+        expect(net_if_count()).to_equal(1u64)
+
+        val rec_opt = net_if_get(idx)
+        expect(rec_opt.is_some()).to_be(true)
+        val rec = rec_opt.unwrap()
+        expect(rec.name).to_equal("eth0")
+        expect(rec.ipv4_addr).to_equal(0x0A00020Fu32)
+        expect(rec.mtu).to_equal(1500u32)
+        expect(rec.link_up).to_be(true)
+        expect(rec.generation).to_equal(1u64)
+
+        val upd = net_if_set_config(idx, 0xC0A8010Au32, 0xFFFFFF00u32, 0xC0A80101u32, 1400u32, false)
+        expect(upd.is_ok()).to_be(true)
+        expect(upd.unwrap()).to_equal(2u64)
+
+        val after = net_if_get(idx).unwrap()
+        expect(after.ipv4_addr).to_equal(0xC0A8010Au32)
+        expect(after.mtu).to_equal(1400u32)
+        expect(after.link_up).to_be(false)
+        expect(after.generation).to_equal(2u64)
+
+    it "rejects unknown interfaces, invalid MTU, and table overflow":
+        net_if_reset_for_test()
+        expect(net_if_get(99u64).is_none()).to_be(true)
+        val missing = net_if_set_config(99u64, 0u32, 0u32, 0u32, 1500u32, true)
+        expect(missing.is_err()).to_be(true)
+        expect(missing.unwrap_err()).to_equal(-2)
+
+        val bad_low = net_if_register("lo", 0x7F000001u32, 0xFF000000u32, 0u32, 67u32, true)
+        expect(bad_low.is_err()).to_be(true)
+        expect(bad_low.unwrap_err()).to_equal(-22)
+
+        val bad_high = net_if_register("lo", 0x7F000001u32, 0xFF000000u32, 0u32, 65536u32, true)
+        expect(bad_high.is_err()).to_be(true)
+        expect(bad_high.unwrap_err()).to_equal(-22)
+
+        var i: u64 = 0u64
+        while i < 16u64:
+            val r = net_if_register("if{i}", 0x0A000001u32, 0xFFFFFF00u32, 0u32, 1500u32, true)
+            expect(r.is_ok()).to_be(true)
+            i = i + 1u64
+        expect(net_if_count()).to_equal(16u64)
+
+        val overflow = net_if_register("if16", 0x0A000002u32, 0xFFFFFF00u32, 0u32, 1500u32, true)
+        expect(overflow.is_err()).to_be(true)
+        expect(overflow.unwrap_err()).to_equal(-28)
+
+        val bad_upd = net_if_set_config(1u64, 0x0A000001u32, 0xFFFFFF00u32, 0u32, 40u32, true)
+        expect(bad_upd.is_err()).to_be(true)
+        expect(bad_upd.unwrap_err()).to_equal(-22)
+
+    it "handles syscall 77 operations and enforces validation and isolation":
+        net_if_reset_for_test()
+        val idx = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, false).unwrap()
+
+        expect(_handle_net_if_config(_args(77u64, 0u64, 4u64, 0u64)).value).to_equal(1)
+        expect(_handle_net_if_config(_args(77u64, idx, 0u64, 0u64)).value).to_equal(1)
+        expect(_handle_net_if_config(_args(77u64, 99u64, 0u64, 0u64)).value).to_equal(-2)
+        expect(_handle_net_if_config(_args(77u64, idx, 9u64, 0u64)).value).to_equal(-22)
+
+        expect(_handle_net_if_config(_args(77u64, idx, 1u64, 0x0A000304u64)).value).to_equal(2)
+        expect(net_if_get(idx).unwrap().ipv4_addr).to_equal(0x0A000304u32)
+
+        expect(_handle_net_if_config(_args(77u64, idx, 2u64, 67u64)).value).to_equal(-22)
+        expect(_handle_net_if_config(_args(77u64, idx, 2u64, 0x1000005DCu64)).value).to_equal(-22)
+        expect(_handle_net_if_config(_args(77u64, idx, 2u64, 1450u64)).value).to_equal(3)
+        expect(net_if_get(idx).unwrap().mtu).to_equal(1450u32)
+
+        expect(_handle_net_if_config(_args(77u64, idx, 3u64, 2u64)).value).to_equal(-22)
+        expect(_handle_net_if_config(_args(77u64, idx, 3u64, 1u64)).value).to_equal(4)
+        expect(net_if_get(idx).unwrap().link_up).to_be(true)
+
+        val (iso_sched, _child) = _make_nonet_task()
+        expect(_handle_net_if_config_checked(_args(77u64, idx, 0u64, 0u64), iso_sched).value).to_equal(-13)
+        expect(_handle_net_if_config_checked(_args(77u64, 0u64, 4u64, 0u64), iso_sched).value).to_equal(-13)
+
+describe "RV64 syscall handler routes 70-77":
+    it "denies syscalls 70-77 with -EACCES (-13) when allow_network is false":
+        net_if_reset_for_test()
+        val idx = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, true).unwrap()
+        val (sched, child) = _make_nonet_task()
+        var ipc = IpcManager.new()
+        val minted = ipc.mint_task_capability_set(child, [
+            CapabilityKind.NetSocketCreate,
+            CapabilityKind.NetConnect(port: 0u16)
+        ])
+        expect(minted.is_some()).to_be(true)
+        val klog = KernelLog.new(8)
+
+        var sid: u64 = 70u64
+        while sid <= 76u64:
+            val res = rv64_syscall_handler_state(_args(sid, 0u64, 0u64, 0u64), sched, ipc, klog).result
+            expect(res.value).to_equal(-13)
+            sid = sid + 1u64
+        val cfg_res = rv64_syscall_handler_state(_args(77u64, idx, 0u64, 0u64), sched, ipc, klog).result
+        expect(cfg_res.value).to_equal(-13)
+
+    it "dispatches socket 70-76 through the checked portable owner and 77 to net_if_config":
+        net_if_reset_for_test()
+        val idx = net_if_register("eth0", 0x0A00020Fu32, 0xFFFFFF00u32, 0x0A000202u32, 1500u32, true).unwrap()
+        val (sched, caller) = _make_plain_task()
+        val klog = KernelLog.new(8)
+
+        # Without NetSocketCreate capability, syscall 70 returns -EPERM (-1)
+        val empty_ipc = IpcManager.new()
+        val denied_sock = rv64_syscall_handler_state(_args(70u64, 2u64, 1u64, 0u64), sched, empty_ipc, klog).result
+        expect(denied_sock.value).to_equal(-1)
+
+        # With NetSocketCreate capability, syscall 70 reaches portable_net_dispatch_v1
+        var ipc = IpcManager.new()
+        val granted = ipc.mint_task_capability_set(caller, [
+            CapabilityKind.NetSocketCreate,
+            CapabilityKind.NetBindIpv4(address: 0u32, port: 8080u16),
+            CapabilityKind.NetListen(port: 8080u16),
+            CapabilityKind.NetConnect(port: 0u16)
+        ])
+        expect(granted.is_some()).to_be(true)
+        val sock_res = rv64_syscall_handler_state(_args(70u64, 2u64, 1u64, 0u64), sched, ipc, klog).result
+        expect(sock_res.value != -38).to_be(true)
+        expect(sock_res.value != -13).to_be(true)
+        expect(sock_res.value != -1).to_be(true)
+
+        # Syscall 71 rejects a short sockaddr with -EFAULT (-14)
+        val bind_short = rv64_syscall_handler_state(_args(71u64, 3u64, 0u64, 4u64), sched, ipc, klog).result
+        expect(bind_short.value).to_equal(-14)
+
+        # Syscall 72 denies listen on an unbound descriptor (-1)
+        val listen_unbound = rv64_syscall_handler_state(_args(72u64, 9999u64, 4u64, 0u64), sched, ipc, klog).result
+        expect(listen_unbound.value).to_equal(-1)
+
+        # Syscall 73 rejects a short connect sockaddr with -EFAULT (-14)
+        val conn_short = rv64_syscall_handler_state(_args(73u64, 3u64, 0u64, 4u64), sched, ipc, klog).result
+        expect(conn_short.value).to_equal(-14)
+
+        # Syscall 74 rejects unsupported non-zero peer args with -EOPNOTSUPP (-95)
+        val accept_bad = rv64_syscall_handler_state(_args(74u64, 3u64, 1u64, 16u64), sched, ipc, klog).result
+        expect(accept_bad.value).to_equal(-95)
+
+        # Syscalls 75/76 reject oversized I/O length with -EINVAL (-22)
+        val send_big = rv64_syscall_handler_state(_args(75u64, 3u64, 0x10000u64, 2097152u64), sched, ipc, klog).result
+        expect(send_big.value).to_equal(-22)
+        val recv_big = rv64_syscall_handler_state(_args(76u64, 3u64, 0x10000u64, 2097152u64), sched, ipc, klog).result
+        expect(recv_big.value).to_equal(-22)
+
+        # Syscall 77 dispatches to net_if_config_checked
+        expect(rv64_syscall_handler_state(_args(77u64, 0u64, 4u64, 0u64), sched, ipc, klog).result.value).to_equal(1)
+        expect(rv64_syscall_handler_state(_args(77u64, idx, 2u64, 1280u64), sched, ipc, klog).result.value).to_equal(2)
+        expect(net_if_get(idx).unwrap().mtu).to_equal(1280u32)
