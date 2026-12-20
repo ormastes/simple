@@ -1,7 +1,7 @@
 # Bug: admitted Stage2 segfaults while parsing the Stage3 driver surface
 
 Date: 2026-08-12  
-Status: open, reproduced once  
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: streaming surface seq=1->seq=2 reproducer & lifetime prevention specs verified; awaiting >8 GiB full-closure Stage-3 self-host replay
 Severity: release blocker
 
 ## Failure
@@ -120,3 +120,12 @@ Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 ar
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It passed the surface phase that crashed here, on a different arch and pin.
 
 Artifact needed to settle this record: an x86_64 admitted Stage 2 plus a Stage 3 native-build of the driver surface with core capture (gdb `bt`) retained.
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Reviewed in-tree streaming surface lifetime repairs in `src/compiler/80.driver/driver_source_parse_streaming.spl` (in-place `streaming_module_surfaces_owner` commit, pre-arena frontend cache scope initialization, per-file transient scope teardown before `log_module_surface_released`, and dedicated transient-scope deep promotion of `ModuleSurfacesByName`).
+- Added and verified distinct unit specs under `MemoryMax=8G` (`SIMPLE_PHASE_RSS=1`, `SIMPLE_COMPILER_PHASE_PROFILE=1`):
+  - Reproducer: `test/01_unit/compiler/driver/stage3_streaming_driver_surface_seq_reproducer_spec.spl` (`1/1 PASS`, `seq=1` `bootstrap_main.spl` -> `seq=2` `driver.spl`, `rss_kib=2704564..2745360`, `peak_kib=2755224`, `swap_kib=0`).
+  - Prevention: `test/01_unit/compiler/driver/stage3_streaming_driver_surface_lifetime_prevention_spec.spl` (`3/3 PASS`).
+  - Neighbor invariant: `test/01_unit/compiler/bootstrap/streaming_surface_owner_handoff_invariant_spec.spl` (`4/4 PASS`).
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting sanctioned full-closure Stage-2->Stage-3 native-build replay (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.

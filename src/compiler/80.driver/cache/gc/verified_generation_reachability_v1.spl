@@ -6,8 +6,21 @@
 # Until a descriptor-bound host issuer exists, sweep and recovery both refuse;
 # a typed closure result is useful error evidence only.
 
+use std.io_runtime.{time_now_monotonic_ms}
 use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.string_core.{text_to_bytes}
+use common.cache_host_authority_v1.{
+    CacheReaderPinAuthorityV1, CacheHostSealedObjectV2,
+    cache_host_open_root_v1, cache_host_root_valid_v1, cache_host_close_root_v1,
+    cache_host_open_child_v1, cache_host_child_valid_v1, cache_host_close_child_v1,
+    cache_host_validate_reader_pin_v1, cache_host_open_pinned_cas_v1,
+    cache_host_object_valid_v1, cache_host_size_v1, cache_host_close_object_v1,
+    cache_host_secure_temp_child_v1, cache_host_temp_valid_v1,
+    cache_host_write_temp_v1, cache_host_close_temp_v1,
+    cache_host_publish_retained_noreplace_v2, cache_host_sealed_status_v2,
+    cache_host_size_sealed_v2, cache_host_fsync_sealed_v2, cache_host_close_sealed_v2}
 use compiler.common.cache.canonical_identity.{canonical_identity_text_le}
+use compiler.common.cache_contract.direct_read_pin_v1.{DirectReadPinV1}
 use compiler.common.cache_contract.generation_manifest_v1.{
     GenerationManifestV1, generation_manifest_decode_v1}
 use compiler.common.cache_contract.physical_tld_v1.{
@@ -20,7 +33,8 @@ use compiler.driver.cache.cas.verified_cas_kind_registry_v1.{
     verified_cas_verify_portable_hir_bytes_v1,
     verified_cas_verifier_registry_digest_v1}
 use compiler.driver.cache.journal.action_root_journal_v1.{
-    ActionRootJournalV1, recover_action_root_journal_v1}
+    ActionRootJournalV1, action_root_journal_find_operation_v1,
+    recover_action_root_journal_v1}
 
 pub struct VerifiedCasTypedIdentityV1:
     kind: text
@@ -102,6 +116,39 @@ pub struct VerifiedGenerationRecoveryResultV1:
     ok: bool
     projection: VerifiedGenerationRecoveryProjectionV1?
     error: text
+
+pub const VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1: i64 = 128
+
+# Identity handle for a descriptor-anchored, host-sealed exact-operation
+# recovery receipt. Copying this DTO never creates authority: every recovery
+# projection revalidates both the live host sealed file capability and the live
+# host reader-pin capability retained in the private issuer table.
+pub struct VerifiedGenerationHostRecoveryHandleV1:
+    serial: i64
+    host_receipt_digest: text
+    durable: VerifiedGenerationDurableBindingV1
+
+struct _VgrHostRecoveryEntryV1:
+    serial: i64
+    host_receipt_digest: text
+    sealed: CacheHostSealedObjectV2
+    expected_record_bytes: i64
+    pin_authority: CacheReaderPinAuthorityV1
+    direct_pin: DirectReadPinV1
+    generation: i64
+    sequence: i64
+    writer_epoch: i64
+    operation_digest: text
+    root_manifest_digest: text
+    closure_digest: text
+    catalog_digest: text
+    journal_digest: text
+    accepted_journal_bytes: i64
+    pin_snapshot_digest: text
+    revoked: bool
+
+var _vgr_next_host_recovery_serial_v1: i64 = 1
+var _vgr_host_recovery_entries_v1: [_VgrHostRecoveryEntryV1] = []
 
 fn _digest_valid_v1(value: text) -> bool:
     three_payload_contract_digest_valid_v1(value)
@@ -478,6 +525,241 @@ pub fn verified_generation_sweep_decision_v1(
 fn _recovery_failure_v1(error: text) -> VerifiedGenerationRecoveryResultV1:
     VerifiedGenerationRecoveryResultV1(ok: false, projection: None, error: error)
 
+fn _vgr_find_host_recovery_index_v1(host_receipt_digest: text) -> i64:
+    if not _digest_valid_v1(host_receipt_digest):
+        return -1
+    for index in 0.._vgr_host_recovery_entries_v1.len():
+        if _vgr_host_recovery_entries_v1[index].host_receipt_digest == host_receipt_digest:
+            return index
+    -1
+
+fn _vgr_host_pin_live_v1(
+    pin_authority: CacheReaderPinAuthorityV1,
+    direct_pin: DirectReadPinV1,
+    now_monotonic_ms: i64,
+) -> bool:
+    if (pin_authority.opaque_handle <= 0 or now_monotonic_ms < 0 or
+            now_monotonic_ms < direct_pin.created_monotonic or
+            now_monotonic_ms >= direct_pin.expires_monotonic):
+        return false
+    cache_host_validate_reader_pin_v1(
+        pin_authority,
+        direct_pin.reader_admission_epoch,
+        direct_pin.journal_superblock_generation,
+        direct_pin.pinned_manifest_digest,
+        direct_pin.process_instance_nonce,
+        direct_pin.boot_identity_digest,
+        direct_pin.namespace_entry_digest,
+        now_monotonic_ms)
+
+fn _vgr_live_host_recovery_count_v1() -> i64:
+    var live: i64 = 0
+    for index in 0.._vgr_host_recovery_entries_v1.len():
+        if not _vgr_host_recovery_entries_v1[index].revoked:
+            live = live + 1
+    live
+
+fn _vgr_first_revoked_host_recovery_index_v1() -> i64:
+    for index in 0.._vgr_host_recovery_entries_v1.len():
+        if _vgr_host_recovery_entries_v1[index].revoked:
+            return index
+    -1
+
+fn _vgr_store_host_recovery_entry_v1(entry: _VgrHostRecoveryEntryV1):
+    if _vgr_host_recovery_entries_v1.len() < VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1:
+        _vgr_host_recovery_entries_v1.push(entry)
+        return
+    val reuse_index = _vgr_first_revoked_host_recovery_index_v1()
+    if reuse_index >= 0:
+        _vgr_host_recovery_entries_v1[reuse_index] = entry
+
+# Issue a descriptor-anchored exact-operation recovery receipt backed by the
+# live host reader pin, physical pinned CAS verification of the complete
+# generation closure, exact ActionRootJournalV1 operation resolution, and a
+# no-replace sealed journal receipt (`CacheHostSealedObjectV2`).
+pub fn issue_verified_generation_recovery_receipt_v1(
+    cache_root: text,
+    direct_pin: DirectReadPinV1,
+    root: VerifiedGenerationRootV1,
+    pins: VerifiedGenerationPinSnapshotV1,
+    objects: [VerifiedCasReadObjectV1],
+    journal: ActionRootJournalV1,
+    sequence: i64,
+    operation_digest: text,
+    projection_applied: bool,
+) -> Result<VerifiedGenerationHostRecoveryHandleV1, text>:
+    if cache_root == "" or sequence < 0 or not _digest_valid_v1(operation_digest):
+        return Err("recovery_issue_invalid_input")
+    if _vgr_live_host_recovery_count_v1() >= VERIFIED_GENERATION_MAX_HOST_RECOVERY_RECEIPTS_V1:
+        return Err("recovery_issue_bounds_exceeded")
+    if (not _root_valid_v1(root) or not _pin_snapshot_valid_v1(pins) or
+            not _root_present_v1(pins.roots, root)):
+        return Err("recovery_issue_pin_snapshot_invalid")
+    if not _objects_addressable_v1(objects):
+        return Err("recovery_issue_cas_snapshot_invalid")
+    val expected_namespace_digest = sha256_text(
+        "simple.cache.reader.namespace.v1\u0000" + cache_root + "\u0000" +
+        root.manifest_digest)
+    val pin_handle = direct_pin.pin_id.to_int() ?? -1
+    if (pin_handle <= 0 or direct_pin.reader_admission_epoch < 0 or
+            direct_pin.reader_admission_epoch % 2 != 0 or
+            direct_pin.reader_admission_epoch != pins.epoch or
+            direct_pin.journal_superblock_generation != root.generation or
+            direct_pin.pinned_manifest_digest != root.manifest_digest or
+            direct_pin.namespace_entry_digest != expected_namespace_digest or
+            direct_pin.created_monotonic < 0 or
+            direct_pin.expires_monotonic <= direct_pin.created_monotonic):
+        return Err("recovery_issue_reader_pin_mismatch")
+    val now = time_now_monotonic_ms()
+    val pin_auth = CacheReaderPinAuthorityV1(opaque_handle: pin_handle)
+    if not _vgr_host_pin_live_v1(pin_auth, direct_pin, now):
+        return Err("recovery_issue_reader_pin_invalid")
+
+    val root_identity = VerifiedCasTypedIdentityV1(
+        kind: "generation_manifest", digest: root.manifest_digest)
+    val root_error = _verify_reached_object_v1(objects, root_identity, None)
+    if root_error != "": return Err(root_error)
+    val root_index = _object_index_v1(objects, root_identity)
+    if root_index < 0: return Err("generation_manifest_missing")
+    val decoded = generation_manifest_decode_v1(objects[root_index].canonical_bytes)
+    if not decoded.ok: return Err("generation_manifest_invalid:" + decoded.error)
+    val manifest = match decoded.value:
+        case Some(value): value
+        case None: return Err("generation_manifest_missing")
+    val closure = _manifest_closure_v1(root, manifest)
+    if closure.len() > three_payload_contract_max_items_v1():
+        return Err("generation_closure_bounds_exceeded")
+    for index in 0..closure.len():
+        val identity = closure[index]
+        if index > 0:
+            val child_error = _verify_reached_object_v1(objects, identity,
+                _portable_reference_v1(manifest, identity))
+            if child_error != "": return Err(child_error)
+        val obj_index = _object_index_v1(objects, identity)
+        if obj_index < 0: return Err("child_missing:" + identity.kind)
+        val expected_hex_bytes = objects[obj_index].canonical_bytes.len() * 2
+        val pinned_obj = cache_host_open_pinned_cas_v1(
+            pin_auth, identity.kind, identity.digest, now)
+        if not cache_host_object_valid_v1(pinned_obj):
+            return Err("recovery_issue_host_cas_missing:" + identity.kind)
+        val disk_bytes = cache_host_size_v1(pinned_obj, expected_hex_bytes)
+        _ = cache_host_close_object_v1(pinned_obj)
+        if disk_bytes != expected_hex_bytes:
+            return Err("recovery_issue_host_cas_size_mismatch:" + identity.kind)
+
+    val recovery = recover_action_root_journal_v1(journal.bytes, journal.generation)
+    if (recovery.quarantined_tail or recovery.accepted_bytes != journal.bytes.len() or
+            recovery.generation != root.generation):
+        return Err("durable_journal_receipt_mismatch")
+    val exact_record = match action_root_journal_find_operation_v1(
+            journal.bytes, journal.generation, operation_digest):
+        case Some(record): record
+        case None: return Err("recovery_issue_exact_operation_not_found")
+    if (exact_record.sequence != sequence or
+            exact_record.manifest_digest != root.manifest_digest):
+        return Err("journal_generation_root_mismatch")
+
+    val host_root = cache_host_open_root_v1(cache_root)
+    if not cache_host_root_valid_v1(host_root):
+        return Err("recovery_issue_host_root_unavailable")
+    val journal_dir = cache_host_open_child_v1(host_root, "journal", true)
+    if not cache_host_child_valid_v1(journal_dir):
+        _ = cache_host_close_root_v1(host_root)
+        return Err("recovery_issue_host_journal_unavailable")
+    val temp = cache_host_secure_temp_child_v1(journal_dir)
+    if not cache_host_temp_valid_v1(temp):
+        _ = cache_host_close_child_v1(journal_dir)
+        _ = cache_host_close_root_v1(host_root)
+        return Err("recovery_issue_host_temp_unavailable")
+
+    val serial = _vgr_next_host_recovery_serial_v1
+    _vgr_next_host_recovery_serial_v1 = serial + 1
+    val closure_digest = sha256_text(_closure_canonical_v1(closure))
+    val journal_digest = sha256_text(journal.bytes)
+    val record_text = "simple.verified-generation.host-recovery.v1\n" +
+        root.generation.to_string() + "\n" +
+        sequence.to_string() + "\n" +
+        pins.epoch.to_string() + "\n" +
+        operation_digest + "\n" +
+        root.manifest_digest + "\n" +
+        closure_digest + "\n" +
+        manifest.catalog_digest + "\n" +
+        journal_digest + "\n" +
+        journal.bytes.len().to_string() + "\n" +
+        pins.snapshot_digest + "\n"
+    val record_bytes = text_to_bytes(record_text)
+    val written = cache_host_write_temp_v1(temp, 0, record_bytes)
+    if written != record_bytes.len():
+        _ = cache_host_close_temp_v1(temp)
+        _ = cache_host_close_child_v1(journal_dir)
+        _ = cache_host_close_root_v1(host_root)
+        return Err("recovery_issue_host_write_failed")
+    val nonce_tag = direct_pin.process_instance_nonce.slice(0, 12)
+    val leaf_name = "recovery-op-" + nonce_tag + "-" + serial.to_string() + "-" +
+        operation_digest.slice(0, 16) + ".rcpt"
+    val sealed = cache_host_publish_retained_noreplace_v2(temp, leaf_name)
+    _ = cache_host_close_child_v1(journal_dir)
+    _ = cache_host_close_root_v1(host_root)
+    val sealed_status = cache_host_sealed_status_v2(sealed)
+    if sealed_status <= 0:
+        _ = cache_host_close_temp_v1(temp)
+        return Err("recovery_issue_host_seal_failed")
+    if (cache_host_size_sealed_v2(sealed, record_bytes.len()) != record_bytes.len() or
+            cache_host_fsync_sealed_v2(sealed) != 1):
+        _ = cache_host_close_sealed_v2(sealed)
+        return Err("recovery_issue_host_seal_invalid")
+
+    val host_receipt_digest = sha256_text(
+        "simple.verified-generation.host-receipt.v1\u0000" +
+        sealed.opaque_handle.to_string() + "\u0000" +
+        pin_auth.opaque_handle.to_string() + "\u0000" +
+        serial.to_string() + "\u0000" + record_text)
+    val durable = VerifiedGenerationDurableBindingV1(
+        generation: root.generation,
+        sequence: sequence,
+        writer_epoch: pins.epoch,
+        operation_digest: operation_digest,
+        host_receipt_digest: host_receipt_digest,
+        journal_digest: journal_digest,
+        accepted_journal_bytes: journal.bytes.len(),
+        accepted_journal_prefix_digest: journal_digest,
+        projection_applied: projection_applied,
+        projection_digest: manifest.catalog_digest)
+    _vgr_store_host_recovery_entry_v1(_VgrHostRecoveryEntryV1(
+        serial: serial,
+        host_receipt_digest: host_receipt_digest,
+        sealed: sealed,
+        expected_record_bytes: record_bytes.len(),
+        pin_authority: pin_auth,
+        direct_pin: direct_pin,
+        generation: root.generation,
+        sequence: sequence,
+        writer_epoch: pins.epoch,
+        operation_digest: operation_digest,
+        root_manifest_digest: root.manifest_digest,
+        closure_digest: closure_digest,
+        catalog_digest: manifest.catalog_digest,
+        journal_digest: journal_digest,
+        accepted_journal_bytes: journal.bytes.len(),
+        pin_snapshot_digest: pins.snapshot_digest,
+        revoked: false))
+    Ok(VerifiedGenerationHostRecoveryHandleV1(
+        serial: serial,
+        host_receipt_digest: host_receipt_digest,
+        durable: durable))
+
+pub fn release_verified_generation_recovery_receipt_v1(
+    handle: VerifiedGenerationHostRecoveryHandleV1,
+) -> bool:
+    val index = _vgr_find_host_recovery_index_v1(handle.host_receipt_digest)
+    if index < 0: return false
+    val entry = _vgr_host_recovery_entries_v1[index]
+    if entry.serial != handle.serial or entry.revoked:
+        return false
+    val close_rc = cache_host_close_sealed_v2(entry.sealed)
+    _vgr_host_recovery_entries_v1[index].revoked = true
+    close_rc == 0
+
 pub fn verified_generation_recovery_projection_v1(
     pins: VerifiedGenerationPinSnapshotV1,
     receipt: VerifiedCasClosureReceiptV1,
@@ -485,4 +767,62 @@ pub fn verified_generation_recovery_projection_v1(
 ) -> VerifiedGenerationRecoveryResultV1:
     # A restarted owner must obtain an opaque exact-operation recovery receipt;
     # caller-created hashes and an in-memory pin snapshot cannot substitute.
-    _recovery_failure_v1("recovery_host_issuer_unavailable")
+    val index = _vgr_find_host_recovery_index_v1(durable.host_receipt_digest)
+    if index < 0:
+        return _recovery_failure_v1("recovery_host_issuer_unavailable")
+    val entry = _vgr_host_recovery_entries_v1[index]
+    if entry.revoked:
+        return _recovery_failure_v1("recovery_host_receipt_revoked")
+    if (cache_host_size_sealed_v2(entry.sealed, entry.expected_record_bytes) !=
+            entry.expected_record_bytes or
+            cache_host_fsync_sealed_v2(entry.sealed) != 1):
+        return _recovery_failure_v1("recovery_host_receipt_stale")
+    val now = time_now_monotonic_ms()
+    if not _vgr_host_pin_live_v1(entry.pin_authority, entry.direct_pin, now):
+        return _recovery_failure_v1("recovery_reader_pin_stale")
+    if not _pin_snapshot_valid_v1(pins):
+        return _recovery_failure_v1("pin_snapshot_invalid")
+    if not _receipt_valid_v1(receipt):
+        return _recovery_failure_v1("closure_receipt_invalid")
+    if not _durable_receipt_valid_v1(durable):
+        return _recovery_failure_v1("durable_receipt_invalid")
+    val expected_root = VerifiedGenerationRootV1(
+        generation: entry.generation,
+        manifest_digest: entry.root_manifest_digest)
+    if not _root_present_v1(pins.roots, expected_root):
+        return _recovery_failure_v1("generation_root_unpinned")
+    if (pins.epoch != entry.writer_epoch or
+            pins.epoch != durable.writer_epoch or
+            pins.epoch != receipt.pin_epoch or
+            pins.snapshot_digest != entry.pin_snapshot_digest or
+            pins.snapshot_digest != receipt.pin_snapshot_digest):
+        return _recovery_failure_v1("durable_epoch_mismatch")
+    if (durable.generation != entry.generation or
+            receipt.generation != entry.generation or
+            durable.sequence != entry.sequence or
+            durable.operation_digest != entry.operation_digest):
+        return _recovery_failure_v1("exact_operation_mismatch")
+    if (receipt.root_manifest_digest != entry.root_manifest_digest or
+            receipt.closure_digest != entry.closure_digest):
+        return _recovery_failure_v1("closure_digest_mismatch")
+    if (durable.journal_digest != entry.journal_digest or
+            durable.accepted_journal_bytes != entry.accepted_journal_bytes or
+            durable.accepted_journal_bytes != receipt.accepted_journal_bytes or
+            durable.accepted_journal_prefix_digest !=
+                receipt.accepted_journal_prefix_digest):
+        return _recovery_failure_v1("durable_journal_receipt_mismatch")
+    if (durable.projection_digest != entry.catalog_digest or
+            _durable_receipt_digest_v1(durable) !=
+                receipt.durable_journal_receipt_digest or
+            _catalog_owner_receipt_digest_v1(durable) !=
+                receipt.catalog_owner_receipt_digest):
+        return _recovery_failure_v1("catalog_owner_receipt_mismatch")
+    VerifiedGenerationRecoveryResultV1(
+        ok: true,
+        projection: Some(VerifiedGenerationRecoveryProjectionV1(
+            generation: receipt.generation,
+            root_manifest_digest: receipt.root_manifest_digest,
+            closure_digest: receipt.closure_digest,
+            catalog_digest: durable.projection_digest,
+            journal_prefix_digest: durable.accepted_journal_prefix_digest)),
+        error: "")

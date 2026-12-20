@@ -1,0 +1,109 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 post-HIR-loop crash-window receipts and diagnostic retention prevention
+
+Covers the normal completed post-HIR window and diagnostic-preservation
+invariants for
+doc/08_tracking/bug/stage3_worker_reaped_silently_in_hir_typecheck_2026-09-05.md:
+1. Streaming HIR lowering records the complete ordered post-loop marker chain in
+   `SIMPLE_COMPILER_PHASE_PROFILE_FILE`: `phase3:hir:file:done` ->
+   `phase3:hir:loop:done` -> `phase3:hir:ctx_publish:done` ->
+   `phase3:hir:validate:start` -> `phase3:hir:validate:value_struct_layouts:start` ->
+   `phase3:hir:validate:dict_census:start` -> `phase3:hir:validate:dict_census:done` ->
+   `phase3:hir:validate:done` -> `phase3:hir:ast_reset:done` ->
+   `phase3:hir:lexer_release:done`.
+2. Zero-drop and all-rejected census reports never turn a healthy build red, and
+   `native_build_main.spl` retains `dumped core`, `core dumped`, and
+   `[post-hir-validation-fatal]` lines across bounded stderr filtering.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+use compiler.driver.cache.driver_hir_post_validation_gate_facts_v1.{
+    driver_hir_gate_census_report_v1
+}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 post-HIR-loop crash-window receipts and diagnostic prevention":
+    it "emits the full ordered post-HIR-loop validation and reclaim marker chain on a completed streaming run":
+        val scratch_dir = "build/c3b_bug102_prev_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val profile_path = scratch_dir + "/hir_post_loop_profile.log"
+
+        val _e1 = env_set("SIMPLE_COMPILER_PHASE_PROFILE", "1")
+        val _e2 = env_set("SIMPLE_PHASE_RSS", "1")
+        val _e3 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", profile_path)
+
+        val mod1 = "pub fn stage_a() -> i64:\n    return 3\n"
+        val mod2 = "use c3b_post.a.*\n\npub fn pipeline_fn() -> i64:\n    return stage_a() + 4\n"
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = true
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_post/a.spl", mod1, "c3b_post.a"),
+            _src("build/c3b_post/pipeline_fn.spl", mod2, "c3b_post.pipeline_fn")
+        ]
+        driver.ctx.source_paths_owner = [
+            "build/c3b_post/a.spl",
+            "build/c3b_post/pipeline_fn.spl"
+        ]
+        driver.ctx.source_authored_paths_owner = ["", ""]
+        driver.ctx.source_contents_owner = [mod1, mod2]
+        driver.ctx.source_module_names_owner = ["c3b_post.a", "c3b_post.pipeline_fn"]
+
+        expect(driver.parse_all_streaming_surfaces_in_place_impl()).to_equal(true)
+        expect(driver.lower_and_check_streaming_surfaces_impl()).to_equal(true)
+        expect(driver.ctx.error_count_value).to_equal(0)
+
+        val log = file_read(profile_path) ?? ""
+        val p_file = log.index_of("phase=phase3:hir:file:done")
+        val p_loop = log.index_of("phase=phase3:hir:loop:done")
+        val p_pub = log.index_of("phase=phase3:hir:ctx_publish:done")
+        val p_val_s = log.index_of("phase=phase3:hir:validate:start")
+        val p_lay_s = log.index_of("phase=phase3:hir:validate:value_struct_layouts:start")
+        val p_cen_s = log.index_of("phase=phase3:hir:validate:dict_census:start")
+        val p_cen_d = log.index_of("phase=phase3:hir:validate:dict_census:done%20dropped%3D0")
+        val p_val_d = log.index_of("phase=phase3:hir:validate:done")
+        val p_ast = log.index_of("phase=phase3:hir:ast_reset:done")
+        val p_lex = log.index_of("phase=phase3:hir:lexer_release:done")
+
+        expect(p_file).to_be_greater_than(-1)
+        expect(p_loop).to_be_greater_than(p_file)
+        expect(p_pub).to_be_greater_than(p_loop)
+        expect(p_val_s).to_be_greater_than(p_pub)
+        expect(p_lay_s).to_be_greater_than(p_val_s)
+        expect(p_cen_s).to_be_greater_than(p_lay_s)
+        expect(p_cen_d).to_be_greater_than(p_cen_s)
+        expect(p_val_d).to_be_greater_than(p_cen_d)
+        expect(p_ast).to_be_greater_than(p_val_d)
+        expect(p_lex).to_be_greater_than(p_ast)
+
+        val _e4 = env_set("SIMPLE_COMPILER_PHASE_PROFILE_FILE", "")
+        val _rm1 = dir_remove_all(scratch_dir)
+
+    it "keeps healthy and representation-fallback census reports non-fatal and preserves core-dump stderr lines":
+        val clean = driver_hir_gate_census_report_v1([], 12)
+        expect(clean.gates_skipped).to_equal(false)
+        expect(clean.errors).to_equal([])
+        expect(clean.messages).to_equal([])
+
+        val all_rejected = driver_hir_gate_census_report_v1(["m.a", "m.b"], 2)
+        expect(all_rejected.gates_skipped).to_equal(false)
+        expect(all_rejected.errors).to_equal([])
+        expect(all_rejected.messages.len()).to_equal(1)
+        expect(all_rejected.messages[0]).to_contain("unreliable for this value representation")
+
+        val nb_main = file_read("src/app/cli/native_build_main.spl") ?? ""
+        expect(nb_main).to_contain("native_build_range_contains(output, \"dumped core\"")
+        expect(nb_main).to_contain("native_build_range_contains(output, \"core dumped\"")
+        expect(nb_main).to_contain("native_build_normalize_exit_code")

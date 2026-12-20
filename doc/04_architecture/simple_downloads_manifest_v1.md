@@ -39,6 +39,24 @@ Producer manifests (`phase-ladder-release.sdn` and `platform-wide-tools-rc-manif
 
 None of these fields may be `none`, `missing`, or empty on a `state: qualified` row with `profile: sdk`.
 
+### SDK capability inventory
+
+**REQ-SPM-SDK-002.** The SDK download manifest supplies one inventory owner
+per capability, platform, ABI and variant. Unqualified entries have no download target.
+
+`sh scripts/release/validate-downloads-manifest.shs <manifest.sdn> --sdk-capabilities`
+validates the manifest and emits `simple-sdk-capability-inventory/1` SDN on standard output.
+Each entry binds a required capability to its `simple-sdk` owner and manifest row,
+preserving the release, platform, ABI, variant and qualification state. Qualified
+entries carry the provider, exact asset URL, digest and byte length from that row.
+Missing, unqualified and withdrawn entries expose their state, with a reason on
+withdrawal. A manifest without SDK rows yields an empty SDK capability inventory.
+Invalid inputs fail before the command emits any inventory.
+
+The inventory covers the SDK capability rows declared in the input. It can
+feed a package catalog alongside separately sourced export owners and installer
+records. Consumers should use the authenticated manifest for artifact acquisition.
+
 ---
 
 ## 3. Clean-Install Qualification Gates (6 Mandatory Criteria)

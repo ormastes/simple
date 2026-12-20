@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+
+producer=scripts/release/build-macos-spm-pkg.shs
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+trap 'exit 1' HUP INT TERM
+sdk="$temp/sdk inputs"
+mkdir -p "$sdk/bin"
+for name in simple simple-runtime spm simple_build_runner simple_test_runner; do
+  printf '#!/bin/sh\nprintf "fixture %s\\n"\n' "$name" > "$sdk/bin/$name"
+  chmod +x "$sdk/bin/$name"
+done
+cat > "$sdk/SDK_INVENTORY.sdn" <<'EOF'
+platform: darwin-arm64
+version: 1.0.0-rc.77
+variant: release
+cap_spm: bin/spm
+EOF
+run_sdk() {
+  sh "$producer" --product sdk --input "$sdk" --arch "$1" --version 1.0.0-rc.77 --stage-root "$2"
+}
+run_sdk arm64 "$temp/sdk-root"
+sh "$producer" --product spm --input "$sdk/bin/spm" --arch arm64 --version 1.0.0-rc.77 \
+  --stage-root "$temp/spm-root"
+for name in simple simple-runtime spm simple_build_runner simple_test_runner; do
+  cmp "$sdk/bin/$name" "$temp/sdk-root/usr/local/lib/simple-sdk/bin/$name"
+done
+cmp "$sdk/bin/spm" "$temp/spm-root/usr/local/lib/simple-spm/bin/spm"
+grep -Fx '/usr/local/lib/simple-spm/bin' "$temp/spm-root/private/etc/paths.d/40-simple-spm"
+grep -Fx '/usr/local/lib/simple-sdk/bin' "$temp/sdk-root/private/etc/paths.d/41-simple-sdk"
+test ! -e "$temp/spm-root/usr/local/lib/simple-sdk"
+test ! -e "$temp/sdk-root/usr/local/lib/simple-spm"
+echo 'PASS separate SDK and SPM ownership with unchanged payloads'
+
+if run_sdk x86_64 "$temp/foreign-root" > "$temp/foreign.log" 2>&1; then exit 1; fi
+grep -F 'SDK platform differs from installer target' "$temp/foreign.log"
+test ! -e "$temp/foreign-root"
+if run_sdk arm64 "$temp/sdk-root" > "$temp/existing.log" 2>&1; then exit 1; fi
+grep -F 'stage root must be a new directory' "$temp/existing.log"
+echo 'PASS foreign platform and existing destination refused'
+
+mv "$sdk/bin/spm" "$temp/spm-fixture"
+if run_sdk arm64 "$temp/missing-root" > "$temp/missing.log" 2>&1; then exit 1; fi
+grep -F "missing executable: $sdk/bin/spm" "$temp/missing.log"
+test ! -e "$temp/missing-root"
+echo 'PASS SDK without bundled standalone SPM refused'

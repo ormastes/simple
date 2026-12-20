@@ -3,6 +3,7 @@
 #
 # Usage:
 #   sh scripts/release/validate-downloads-manifest.shs <manifest.sdn> [--json <projection.json>]
+#   sh scripts/release/validate-downloads-manifest.shs <manifest.sdn> --sdk-capabilities
 #   sh scripts/release/validate-downloads-manifest.shs --index <index.sdn> --manifest <manifest.sdn>
 #   sh scripts/release/validate-downloads-manifest.shs --selftest
 set -eu
@@ -15,6 +16,7 @@ usage() {
   cat >&2 <<'EOF'
 usage:
   validate-downloads-manifest.shs <manifest.sdn> [--json <projection.json>]
+  validate-downloads-manifest.shs <manifest.sdn> --sdk-capabilities
   validate-downloads-manifest.shs --index <index.sdn> --manifest <manifest.sdn>
   validate-downloads-manifest.shs --selftest
 EOF
@@ -28,7 +30,7 @@ validate_manifest() {
     echo "validate-downloads-manifest: missing file: $_vm_file" >&2
     return 1
   }
-  awk -v JSON_OUT="$_vm_json" '
+  awk -v JSON_OUT="$_vm_json" -v SDK_CAPABILITIES="${3:-0}" '
   function trim(s) {
     sub(/^[ \t\r]+/, "", s)
     sub(/[ \t\r]+$/, "", s)
@@ -41,8 +43,9 @@ validate_manifest() {
     return length(s) == 40 && s ~ /^[0-9a-f]+$/
   }
   function jesc(s) {
-    gsub(/\\/, "\\\\", s)
+    gsub(/\\/, "\\\\\\\\", s)
     gsub(/"/, "\\\"", s)
+    gsub(/\t/, "\\t", s)
     return "\"" s "\""
   }
   BEGIN {
@@ -50,7 +53,7 @@ validate_manifest() {
     nr = 0
     nq = 0
     req_caps = "cap_compiler cap_interpreter cap_loader cap_runtime_stdlib cap_build_runner cap_test_runner cap_spm cap_scv_local cap_check_fmt_lint_doc cap_doctor"
-    split(req_caps, cap_list, " ")
+    cap_count = split(req_caps, cap_list, " ")
     req_gates = "identity_cli spm_install scv_build_runner native_interp_loader test_runner_sspec artifact_compat"
     split(req_gates, gate_list, " ")
   }
@@ -170,7 +173,7 @@ validate_manifest() {
           print "validate-downloads-manifest: invalid qualified sha256 on " tuple_key ": " sha > "/dev/stderr"
           exit 1
         }
-        if (blen <= 0) {
+        if (row[r, "byte_length"] !~ /^[1-9][0-9]*$/ || blen <= 0) {
           print "validate-downloads-manifest: byte_length must be > 0 on " tuple_key > "/dev/stderr"
           exit 1
         }
@@ -223,6 +226,39 @@ validate_manifest() {
           }
         }
       }
+    }
+
+    if (SDK_CAPABILITIES == 1) {
+      print "schema: simple-sdk-capability-inventory/1"
+      print "release_tag: " jesc(hdr["release_tag"])
+      print "version: " jesc(hdr["version"])
+      print "channel: " jesc(hdr["channel"])
+      print "source_revision: " jesc(hdr["source_revision"])
+      sdk_rows = 0
+      for (r = 1; r <= nr; r++) {
+        if (row[r, "profile"] != "sdk" || row[r, "product_id"] != "simple-sdk") continue
+        if (++sdk_rows == 1) print "components:"
+        qualified = row[r, "state"] == "qualified"
+        for (ci = 1; ci <= cap_count; ci++) {
+          cf = cap_list[ci]
+          print "  - capability: " jesc(cf)
+          print "    owner: " jesc(row[r, "product_id"])
+          print "    row_id: " jesc(row[r, "id"])
+          print "    platform: " jesc(row[r, "platform"])
+          print "    abi: " jesc(row[r, "abi"])
+          print "    variant: " jesc(row[r, "variant"])
+          print "    state: " jesc(row[r, "state"])
+          if (qualified) {
+            print "    provider: " jesc(row[r, cf])
+            print "    asset_url: " jesc(row[r, "asset_url"])
+            print "    sha256: " jesc(row[r, "sha256"])
+            print "    byte_length: " row[r, "byte_length"]
+          }
+          if (row[r, "state"] == "withdrawn")
+            print "    withdrawn_reason: " jesc(row[r, "withdrawn_reason"])
+        }
+      }
+      if (sdk_rows == 0) print "components: []"
     }
 
     if (JSON_OUT != "") {
@@ -345,6 +381,40 @@ run_selftest() {
     exit 1
   }
 
+  validate_manifest "$_st_fix/missing_windows_sdk.sdn" "" 1 > "$_st_tmp/capabilities.sdn"
+  awk '
+    function check_row() {
+      if (state == "qualified" && provider && asset_url && sha256 && byte_length) qualified++
+      else if (state == "missing" && !provider && !asset_url && !sha256 && !byte_length) missing++
+      else if (state == "unqualified" && !provider && !asset_url && !sha256 && !byte_length) unqualified++
+      else if (state != "") invalid++
+    }
+    /^  - capability:/ { check_row(); state = ""; provider = asset_url = sha256 = byte_length = 0 }
+    /^    state:/ { state = $2; gsub(/"/, "", state) }
+    /^    provider: / { provider = 1 }
+    /^    asset_url: / { asset_url = 1 }
+    /^    sha256: / { sha256 = 1 }
+    /^    byte_length: / { byte_length = 1 }
+    END { check_row(); exit !(qualified == 10 && missing == 10 && unqualified == 10 && !invalid) }
+  ' "$_st_tmp/capabilities.sdn" || {
+    echo "SELFTEST FAIL: capability inventory exposes missing or unqualified SDK assets" >&2
+    exit 1
+  }
+  awk '
+    /^  - id: / { skip = $0 ~ /simple-sdk-/ }
+    /^receipts:/ { skip = 0 }
+    !skip { print }
+  ' "$_st_fix/bootstrap_only.sdn" > "$_st_tmp/no-sdk-rows.sdn"
+  validate_manifest "$_st_tmp/no-sdk-rows.sdn" "" 1 > "$_st_tmp/no-sdk-capabilities.sdn"
+  grep -Fxq 'components: []' "$_st_tmp/no-sdk-capabilities.sdn"
+  validate_manifest "$_st_fix/withdrawn_row.sdn" "" 1 | grep -Fxq '    withdrawn_reason: "scv-snapshot-regression-in-rc77"'
+  if validate_manifest "$_st_fix/bad_digest.sdn" "" 1 > "$_st_tmp/rejected-inventory.sdn" 2>/dev/null ||
+     [ -s "$_st_tmp/rejected-inventory.sdn" ]; then
+    echo "SELFTEST FAIL: invalid manifest emitted a capability inventory" >&2
+    exit 1
+  fi
+  echo "PASS — SDK capability inventory projects validated SDK rows and hides unavailable assets"
+
   if validate_manifest "$_st_fix/bad_digest.sdn" >/dev/null 2>&1; then
     echo "SELFTEST FAIL: bad_digest.sdn unexpectedly passed" >&2
     exit 1
@@ -392,6 +462,7 @@ fi
 INDEX_FILE=""
 MANIFEST_FILE=""
 JSON_FILE=""
+SDK_CAPABILITIES=0
 
 if [ "$#" -lt 1 ]; then
   usage
@@ -414,6 +485,10 @@ while [ "$#" -gt 0 ]; do
       JSON_FILE=$2
       shift 2
       ;;
+    --sdk-capabilities)
+      SDK_CAPABILITIES=1
+      shift
+      ;;
     -h|--help)
       usage
       ;;
@@ -429,9 +504,10 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$MANIFEST_FILE" ] || usage
+[ "$SDK_CAPABILITIES" -eq 0 ] || { [ -z "$INDEX_FILE$JSON_FILE" ] || usage; }
 
 if [ -n "$INDEX_FILE" ]; then
   validate_index "$INDEX_FILE" "$MANIFEST_FILE"
 else
-  validate_manifest "$MANIFEST_FILE" "$JSON_FILE"
+  validate_manifest "$MANIFEST_FILE" "$JSON_FILE" "$SDK_CAPABILITIES"
 fi
