@@ -47,6 +47,7 @@ use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
 use compiler.hir.hir_types.{HirModule}
 use compiler.types.type_infer.{HmInferContext}
 use compiler.types.type_infer.format_error.{format_type_infer_error_v1}
+use compiler.tools.lint.check_diagnostic.{check_inference_diagnostic}
 
 fn argtypes_lower_single(source: text) -> HirModule:
     val parsed = parse_full_frontend(source, "src/argtypes.spl", "argtypes", Logger(level: 0))
@@ -60,7 +61,7 @@ fn argtypes_infer_errors(m: HirModule) -> [text]:
     var out: [text] = []
     var i = 0
     while i < ctx.errors.len():
-        out.push(format_type_infer_error_v1(ctx.errors[i]))
+        out.push(format_type_infer_error_v1(ctx.errors[i], ctx.symbol_names))
         i = i + 1
     out
 
@@ -98,8 +99,7 @@ describe "function argument types are checked":
         val m = argtypes_lower_single("fn takes_i(x: i64) -> i64:\n    x + 1\n\nfn main():\n    val b = takes_i(\"hello\")\n    print(b.to_text())\n")
         val errs = argtypes_infer_errors(m)
         step("The argument check must diagnose a nominal mismatch, not run a raw pointer + 1")
-        expect(argtypes_joined(errs)).to_contain("type mismatch")
-        expect(argtypes_joined(errs)).to_contain("Str")
+        expect(argtypes_joined(errs)).to_contain("type mismatch: expected i64, found text")
 
     it "rejects a text variable argument at an i64 parameter":
         # @req REQ-SSPEC-COMPILER
@@ -108,8 +108,31 @@ describe "function argument types are checked":
         val m = argtypes_lower_single("fn takes_i(x: i64) -> i64:\n    x + 1\n\nfn main():\n    val s = \"hello\"\n    val b = takes_i(s)\n    print(b.to_text())\n")
         val errs = argtypes_infer_errors(m)
         step("A wrong-typed variable argument is the same nominal mismatch")
-        expect(argtypes_joined(errs)).to_contain("type mismatch")
-        expect(argtypes_joined(errs)).to_contain("Str")
+        expect(argtypes_joined(errs)).to_contain("type mismatch: expected i64, found text")
+
+    it "reports the optional payload as expected when a bare argument fails to box":
+        step("Pass text to a parameter that accepts an optional integer")
+        val source = "fn store(x: i64?) -> i64:\n    1\nfn caller() -> i64:\n    store(\"hello\")\n"
+        val errors = argtypes_infer_errors(argtypes_lower_single(source))
+        expect(errors.len()).to_equal(1)
+        expect(errors[0]).to_start_with("4:11: type mismatch: expected i64, found text")
+
+    it "reports both declared names at the argument use in check and native output":
+        step("Pass a parameter of a different nominal type to send")
+        val source = "struct ParcelId:\n    value: i64\nstruct ParcelSize:\n    value: i64\nfn send(target: ParcelId) -> i64:\n    1\nfn route(size: ParcelSize) -> i64:\n    send(size)\n"
+        var ctx = HmInferContext.with_builtins()
+        ctx.infer_module(argtypes_lower_single(source))
+        expect(ctx.errors.len()).to_equal(1)
+        val error = ctx.errors[0]
+        step("Both renderers point to size in send(size) and preserve the operand order")
+        val diagnostic = check_inference_diagnostic("src/argtypes.spl", error, ctx.symbol_names)
+        expect(diagnostic.code).to_equal("E1003")
+        expect(diagnostic.line).to_equal(8)
+        expect(diagnostic.column).to_equal(10)
+        expect(diagnostic.expected).to_equal("ParcelId")
+        expect(diagnostic.found).to_equal("ParcelSize")
+        expect(diagnostic.message).to_equal("type mismatch: expected ParcelId, found ParcelSize")
+        expect(format_type_infer_error_v1(error, ctx.symbol_names)).to_start_with("8:10: {diagnostic.message}")
 
     it "rejects a wrong-typed argument in a cross-module call":
         # @req REQ-SSPEC-COMPILER
