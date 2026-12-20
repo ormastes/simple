@@ -24,6 +24,12 @@ fn _counting_hook(name: text) -> Result<text, text>:
     _hook_calls = _hook_calls + 1
     Ok("counted:" + name)
 
+var _activation_order: [text] = []
+
+fn _record_activation(name: text) -> Result<text, text>:
+    _activation_order = _activation_order.push(name)
+    Ok(name)
+
 fn _failing_hook(name: text) -> Result<text, text>:
     Err("boom:" + name)
 
@@ -80,6 +86,36 @@ describe "extension activation hooks (L6b)":
         expect(host.deactivate("hook-demo")).to_equal(true)
         expect(host.activate("hook-demo")).to_equal(true)
         expect(_hook_calls).to_equal(2)
+
+    it "orders indexed exact and wildcard activations and replaces old selectors":
+        step("index exact, wildcard and duplicate selectors")
+        var host = ExtensionHost.new()
+        _activation_order = []
+        var first = hook_demo_manifest()
+        first.name = "hook-first"
+        first.activation_events = ["*"]
+        host.register_manifest(first, "<first>")
+        host.register_activation_hook(first.name, _record_activation)
+        var second = hook_demo_manifest()
+        second.name = "hook-second"
+        second.activation_events = ["old-event"]
+        host.register_manifest(second, "<second>")
+        host.register_activation_hook(second.name, _record_activation)
+        var third = hook_demo_manifest()
+        third.name = "hook-third"
+        third.activation_events = ["target-event", "target-event", "*"]
+        host.register_manifest(third, "<third>")
+        host.register_activation_hook(third.name, _record_activation)
+
+        step("replace the second selector without changing owner order")
+        second.activation_events = ["target-event"]
+        host.register_manifest(second, "<replacement>")
+        expect(host.activate_event("target-event")).to_equal(3)
+        expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third"])
+        expect(host.deactivate(second.name)).to_equal(true)
+        expect(host.activate_event("old-event")).to_equal(0)
+        expect(host.activate_event("target-event")).to_equal(1)
+        expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third", "hook-second"])
 
     it "keeps failed activation unpublished and permits retry after hook replacement":
         step("Register a lazy command whose activation hook refuses preparation")

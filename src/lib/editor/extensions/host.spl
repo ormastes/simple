@@ -68,6 +68,8 @@ val EXTENSION_INVOCATION_ID_LIMIT: i64 = 1152921504606846975
 
 class ExtensionHost:
     extensions: [ExtensionEntry]
+    extension_slots: Dict<text, i64>
+    activation_slots: Dict<text, [i64]>
     command_registry: [ExtensionCommandEntry]
     language_index: LanguageIndex
     debug_adapter_registry: [ExtensionDebugAdapterEntry]
@@ -215,6 +217,8 @@ impl ExtensionHost:
     static fn new() -> ExtensionHost:
         ExtensionHost(
             extensions: [],
+            extension_slots: {},
+            activation_slots: {},
             command_registry: [],
             language_index: LanguageIndex.new(),
             debug_adapter_registry: [],
@@ -263,58 +267,94 @@ impl ExtensionHost:
         indexed
 
     me register_manifest(manifest: ExtensionManifest, path: text):
-        if manifest.name == "":
+        val name = manifest.name
+        if name == "":
             return
-        var i = 0
-        while i < me.extensions.len():
-            if me.extensions[i].manifest.name == manifest.name:
-                val was_active = me.extensions[i].active
-                me._cancel_pending_invocations(manifest.name, "manifest replaced")
-                me._unregister_contributions(manifest.name)
-                me.extensions[i] = ExtensionEntry(
-                    manifest: manifest,
-                    path: path,
-                    active: was_active
-                )
-                if was_active:
-                    me._register_context(manifest, path)
-                    me._register_contributions(manifest)
-                return
-            i = i + 1
-        me.extensions.push(ExtensionEntry(
-            manifest: manifest,
-            path: path,
-            active: false
-        ))
+        if me.extension_slots.contains_key(name):
+            val slot = me.extension_slots[name]
+            val previous = me.extensions[slot]
+            me._cancel_pending_invocations(name, "manifest replaced")
+            me._unregister_contributions(name)
+            me._remove_activation_slots(previous.manifest.activation_events, slot)
+            me.extensions[slot] = ExtensionEntry(manifest: manifest, path: path, active: previous.active)
+            me._index_activation_slots(manifest.activation_events, slot)
+            if previous.active:
+                me._register_context(manifest, path)
+                me._register_contributions(manifest)
+            return
+        val slot = me.extensions.len().to_i64()
+        me.extensions.push(ExtensionEntry(manifest: manifest, path: path, active: false))
+        me.extension_slots[name] = slot
+        me._index_activation_slots(manifest.activation_events, slot)
+
+    me _index_activation_slots(events: [text], slot: i64):
+        for event in events:
+            var slots: [i64] = if me.activation_slots.contains_key(event): me.activation_slots[event] else: []
+            if slots.len() == 0 or slots[slots.len() - 1] < slot:
+                slots = slots.push(slot)
+                me.activation_slots[event] = slots
+            elif not slots.contains(slot):
+                # Replacement keeps the original owner slot and ordering.
+                var updated: [i64] = []
+                var inserted = false
+                for existing in slots:
+                    if not inserted and slot < existing:
+                        updated.push(slot)
+                        inserted = true
+                    updated.push(existing)
+                me.activation_slots[event] = updated
+
+    me _remove_activation_slots(events: [text], slot: i64):
+        for event in events:
+            if me.activation_slots.contains_key(event):
+                var kept: [i64] = []
+                for existing in me.activation_slots[event]:
+                    if existing != slot:
+                        kept.push(existing)
+                if kept.len() == 0:
+                    me.activation_slots = me.activation_slots.remove(event)
+                else:
+                    me.activation_slots[event] = kept
 
     me activate(name: text) -> bool:
-        var i = 0
-        while i < me.extensions.len():
-            if me.extensions[i].manifest.name == name and not me.extensions[i].active:
-                # Worker preparation belongs to its runner. The local host
-                # can publish the manifest's routes but cannot run its hook.
-                if me.extensions[i].manifest.host != "worker":
-                    if not me._run_activation_hook(name):
-                        return false
-                var entry = me.extensions[i]
-                entry.active = true
-                me.extensions[i] = entry
-                me._register_context(entry.manifest, entry.path)
-                me._register_contributions(entry.manifest)
-                return true
-            i = i + 1
-        false
+        if not me.extension_slots.contains_key(name):
+            return false
+        val slot = me.extension_slots[name]
+        me._activate_slot(slot)
+
+    me _activate_slot(slot: i64) -> bool:
+        if me.extensions[slot].active:
+            return false
+        # Worker preparation belongs to its runner. The local host
+        # can publish the manifest's routes but cannot run its hook.
+        if me.extensions[slot].manifest.host != "worker":
+            val name = me.extensions[slot].manifest.name
+            if not me._run_activation_hook(name):
+                return false
+        var entry = me.extensions[slot]
+        entry.active = true
+        me.extensions[slot] = entry
+        me._register_context(entry.manifest, entry.path)
+        me._register_contributions(entry.manifest)
+        true
 
     me activate_event(event: text) -> i64:
+        val exact: [i64] = if me.activation_slots.contains_key(event): me.activation_slots[event] else: []
+        val wildcard: [i64] = if event != "*" and me.activation_slots.contains_key("*"): me.activation_slots["*"] else: []
         var activated = 0
-        var i = 0
-        while i < me.extensions.len():
-            val entry = me.extensions[i]
-            if not extension_entry_is_active(entry):
-                if extension_entry_matches_activation(entry, event):
-                    if me.activate(extension_entry_manifest_name(entry)):
-                        activated = activated + 1
-            i = i + 1
+        var ei = 0
+        var wi = 0
+        while ei < exact.len() or wi < wildcard.len():
+            val slot = if wi >= wildcard.len() or (ei < exact.len() and exact[ei] <= wildcard[wi]):
+                exact[ei]
+            else:
+                wildcard[wi]
+            if ei < exact.len() and exact[ei] == slot:
+                ei = ei + 1
+            if wi < wildcard.len() and wildcard[wi] == slot:
+                wi = wi + 1
+            if me._activate_slot(slot):
+                activated = activated + 1
         activated
 
     me activate_language(language_id: text) -> i64:
@@ -807,9 +847,8 @@ impl ExtensionHost:
         me.listeners.dispose_owner(name)
 
     fn find_extension(name: text) -> ExtensionEntry:
-        for entry in me.extensions:
-            if entry.manifest.name == name:
-                return entry
+        if me.extension_slots.contains_key(name):
+            return me.extensions[me.extension_slots[name]]
         ExtensionEntry(
             manifest: extension_manifest_empty(),
             path: "",

@@ -105,6 +105,48 @@ expect(_hook_calls).to_equal(2)  # oracle: 2 — named expected value from the r
 
 </details>
 
+#### orders indexed exact and wildcard activations and replaces old selectors
+
+Index exact and wildcard selectors and replace one dormant manifest. Verify
+activation retains registration order, ignores duplicates, and no longer
+routes the replaced selector.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("index exact, wildcard and duplicate selectors")
+var host = ExtensionHost.new()
+_activation_order = []
+var first = hook_demo_manifest()
+first.name = "hook-first"
+first.activation_events = ["*"]
+host.register_manifest(first, "<first>")
+host.register_activation_hook(first.name, _record_activation)
+var second = hook_demo_manifest()
+second.name = "hook-second"
+second.activation_events = ["old-event"]
+host.register_manifest(second, "<second>")
+host.register_activation_hook(second.name, _record_activation)
+var third = hook_demo_manifest()
+third.name = "hook-third"
+third.activation_events = ["target-event", "target-event", "*"]
+host.register_manifest(third, "<third>")
+host.register_activation_hook(third.name, _record_activation)
+
+step("replace the second selector without changing owner order")
+second.activation_events = ["target-event"]
+host.register_manifest(second, "<replacement>")
+expect(host.activate_event("target-event")).to_equal(3)
+expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third"])
+expect(host.deactivate(second.name)).to_equal(true)
+expect(host.activate_event("old-event")).to_equal(0)
+expect(host.activate_event("target-event")).to_equal(1)
+expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third", "hook-second"])
+```
+
+</details>
+
 #### keeps failed activation unpublished and permits retry after hook replacement
 
 - Register a command handler and a hook that refuses preparation. Invoke the command through lazy activation.
