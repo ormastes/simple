@@ -6,32 +6,61 @@
 #
 # `state` is capability TRUTH, not aspiration. The static `ide_capabilities()`
 # list stays cheap (`state: "declared"` for every row, no kernel calls). Call
-# `ide_capabilities_live()` (or `ide_capability_live_state()` for one entry) to
-# recompute `state` against the real extension kernel:
+# `ide_capabilities_live_on(host, exercised)` (or
+# `ide_capability_live_state_on(cap, host, exercised)`) to probe a live
+# ExtensionHost without activating anything, or the legacy
+# `ide_capabilities_live()` / `ide_capability_live_state()` wrappers to run a
+# census against a fresh throwaway host:
 #   declared    -> static entry only (this list), no builtin backs it yet.
 #   indexed     -> a builtin manifest (builtin_manifest_providers()) declares
-#                  a matching language/command for one of `compatible_with`.
-#   activatable -> extension_host_with_builtin_handlers() has that extension
-#                  active.
+#                  an exact id/language/extension or explicit alias match for
+#                  one of `compatible_with`.
+#   admitted    -> indexed and admitted by host policy (default-deny authority
+#                  policy, required worker permissions, runtime enabled).
+#   active      -> the owning extension is active on the probed host.
 #   bound       -> a real CommandRegistry handler (contributed by the
 #                  extension itself, not by this probe) is registered for AT
 #                  LEAST ONE of the extension's contributed commands, and is
 #                  reachable via host.dispatch_command. `feature_check` names
-#                  the command that satisfied it, not a fixed index. Nothing
-#                  here writes a handler -- see
-#                  doc/08_tracking/bug/builtin_extensions_activate_eagerly_2026-07-30.md
-#                  "CRITICAL" for why the old self-registering probe made
-#                  "bound" unfalsifiable, and why it was removed 2026-07-31.
+#                  the command that satisfied it, not a fixed index.
+#   exercised   -> at least one contributed command is bound and appears in the
+#                  caller's observed `exercised_commands` receipts.
 #
-# The census builds its host via extension_host_with_builtin_handlers() so it
-# inspects the same dispatchable host the editor runs on. Before 2026-07-31 it
-# built a bare extension_host_with_builtins(), while EditorController.new()
-# registered the builtin handlers on a host it kept to itself -- so the census
-# was reporting on a host nobody used.
+# Per-operation truth is reported in `IdeCapability.operations`
+# (`[IdeOperationTruth]`) so one bound command never masks unbound siblings.
 
 use std.editor.extensions.manifest.{ExtensionManifest}
 use std.editor.extensions.builtin.index.{builtin_manifest_providers}
 use std.editor.extensions.host.{ExtensionHost, extension_host_with_builtin_handlers}
+use std.editor.extensions.runtime.{runtime_check_permission}
+
+enum IdeOperationTruthState:
+    Declared
+    Indexed
+    Admitted
+    Active
+    Bound
+    Exercised
+
+pub fn ide_operation_truth_state_name(state: IdeOperationTruthState) -> text:
+    match state:
+        case Declared: "declared"
+        case Indexed: "indexed"
+        case Admitted: "admitted"
+        case Active: "active"
+        case Bound: "bound"
+        case Exercised: "exercised"
+
+@allow(primitive_api)  # Per-operation capability truth flags
+pub struct IdeOperationTruth:
+    command_id: text
+    indexed: bool
+    admitted: bool
+    active: bool
+    bound: bool
+    exercised: bool
+    state: text
+    reason: text
 
 struct IdeCapability:
     id: text
@@ -41,6 +70,7 @@ struct IdeCapability:
     compatible_with: [text]
     feature_check: text
     state: text
+    operations: [IdeOperationTruth]
 
 pub fn ide_capability_new(id: text, label: text, plugin_kind: text, owner_module: text, compatible_with: [text], feature_check: text) -> IdeCapability:
     IdeCapability(
@@ -50,7 +80,8 @@ pub fn ide_capability_new(id: text, label: text, plugin_kind: text, owner_module
         owner_module: owner_module,
         compatible_with: compatible_with,
         feature_check: feature_check,
-        state: "declared"
+        state: "declared",
+        operations: []
     )
 
 fn ide_capabilities() -> [IdeCapability]:
@@ -180,19 +211,46 @@ fn ide_capability_valid_count() -> i64:
 
 # ---- live capability truth (kernel-backed) --------------------------------
 
-# True when `tag` identifies `manifest` via a contributed language id/file
-# extension, or the manifest's own name. Substring match on language id lets
-# related tags (e.g. "sdn" / "sdn-graph") line up without a hardcoded table.
+fn _ide_strip_leading_dot(s: text) -> text:
+    if s.starts_with("."):
+        return s.slice(1, s.byte_len())
+    s
+
+# Explicit alias map for legacy/short tags whose manifest id differs from the
+# capability's compatible_with tag. Never use substring matching.
+fn _ide_explicit_manifest_aliases(manifest_name: text) -> [text]:
+    if manifest_name == "sheets-function-registry-demo":
+        return ["sheets", "excel", "xlsx", "csv"]
+    if manifest_name == "slides-layout-registry-demo":
+        return ["slides", "ppt", "presentation"]
+    if manifest_name == "sdn-graph-language":
+        return ["sdn-graph"]
+    if manifest_name == "markdown-language":
+        return ["markdown", "md"]
+    if manifest_name == "simple-language":
+        return ["simple", "spl"]
+    []
+
+# True when `tag` identifies `manifest` via exact manifest name, explicit alias
+# map entry, exact contributed language id, or dot-normalized exact file
+# extension. Bidirectional substring matching is forbidden (PH-09).
 fn _ide_manifest_matches_tag(manifest: ExtensionManifest, tag: text) -> bool:
     if tag == "":
         return false
+    if manifest.name == tag:
+        return true
+    val aliases = _ide_explicit_manifest_aliases(manifest.name)
+    for alias in aliases:
+        if alias == tag:
+            return true
+    val norm_tag = _ide_strip_leading_dot(tag)
     for lang in manifest.contributes_languages:
-        if lang.id == tag or lang.id.contains(tag) or tag.contains(lang.id):
+        if lang.id == tag:
             return true
         for ext in lang.extensions:
-            if ext.contains(tag):
+            if ext == tag or _ide_strip_leading_dot(ext) == norm_tag:
                 return true
-    manifest.name.contains(tag)
+    false
 
 fn _ide_capability_manifest_for(compatible_with: [text], manifests: [ExtensionManifest]) -> ExtensionManifest?:
     for tag in compatible_with:
@@ -206,38 +264,104 @@ fn _ide_capability_first_command_id(manifest: ExtensionManifest) -> text:
         return ""
     manifest.contributes_commands[0].id
 
-# First contributed command that actually has a handler on this host, or "" if
-# none does. `bound` deliberately asks about ANY contributed command rather
-# than the first one: declaration order is arbitrary, and markdown is the
-# proof -- it declares `md.preview` first (no handler, it is a view command)
-# while its five real handlers sit on `markdown.toggle_bold` and friends.
-# Probing index 0 alone would report the whole extension unbound because of
-# how its manifest happens to be ordered.
-fn _ide_capability_bound_command_id(manifest: ExtensionManifest, host: ExtensionHost) -> text:
-    for cmd in manifest.contributes_commands:
-        if host.command_handler_registered(cmd.id):
-            return cmd.id
+fn _ide_text_list_contains(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
+
+fn _ide_manifest_admission_reason(manifest: ExtensionManifest, host: ExtensionHost) -> text:
+    val entry = host.find_extension(manifest.name)
+    if entry.manifest.name == "":
+        return "not_registered_on_host"
+    if manifest.authority_policy.policy_id != "" and not manifest.authority_policy.default_deny:
+        return "policy_not_default_deny:" + manifest.authority_policy.policy_id
+    if manifest.host == "worker":
+        if not host.runtime_policy.enabled:
+            return "runtime_disabled"
+        match runtime_check_permission(manifest.permissions, "process_spawn"):
+            case Err(reason):
+                return reason
+            case Ok(_):
+                ()
     ""
+
+# Per-operation truth for every contributed command on `manifest`, inspected
+# against `host` without mutating or activating `host`.
+pub fn ide_operation_truth_for_manifest(
+    manifest: ExtensionManifest,
+    host: ExtensionHost,
+    exercised_commands: [text]
+) -> [IdeOperationTruth]:
+    val admission_reason = _ide_manifest_admission_reason(manifest, host)
+    val admitted = admission_reason == ""
+    val active = host.is_active(manifest.name)
+    var out: [IdeOperationTruth] = []
+    for cmd in manifest.contributes_commands:
+        val bound = active and host.command_handler_registered(cmd.id)
+        val exercised = bound and _ide_text_list_contains(exercised_commands, cmd.id)
+        var state = ide_operation_truth_state_name(IdeOperationTruthState.Indexed)
+        var reason = admission_reason
+        if exercised:
+            state = ide_operation_truth_state_name(IdeOperationTruthState.Exercised)
+            reason = ""
+        elif bound:
+            state = ide_operation_truth_state_name(IdeOperationTruthState.Bound)
+            reason = ""
+        elif active:
+            state = ide_operation_truth_state_name(IdeOperationTruthState.Active)
+            reason = "no_command_handler"
+        elif admitted:
+            state = ide_operation_truth_state_name(IdeOperationTruthState.Admitted)
+            reason = "extension_not_active"
+        out.push(IdeOperationTruth(
+            command_id: cmd.id,
+            indexed: true,
+            admitted: admitted,
+            active: active,
+            bound: bound,
+            exercised: exercised,
+            state: state,
+            reason: reason
+        ))
+    out
 
 # Synthetic probe token for capabilities with no builtin manifest yet, so
 # `feature_check` always names the id that was (unsuccessfully) probed.
 fn _ide_capability_smoke_token(id: text) -> text:
     id.replace("-", ".") + ".smoke"
 
-fn _ide_capability_with_live_state(cap: IdeCapability, host: ExtensionHost, manifests: [ExtensionManifest]) -> IdeCapability:
+fn _ide_capability_with_live_state(
+    cap: IdeCapability,
+    host: ExtensionHost,
+    manifests: [ExtensionManifest],
+    exercised_commands: [text]
+) -> IdeCapability:
     match _ide_capability_manifest_for(cap.compatible_with, manifests):
         case Some(m):
-            val command_id = _ide_capability_first_command_id(m)
-            var state = "indexed"
-            var checked = if command_id != "": command_id else: m.name
-            if command_id != "":
-                host.activate_command(command_id)
-            if command_id != "" and host.is_active(m.name):
-                state = "activatable"
-                val bound_id = _ide_capability_bound_command_id(m, host)
-                if bound_id != "":
-                    state = "bound"
-                    checked = bound_id
+            val ops = ide_operation_truth_for_manifest(m, host, exercised_commands)
+            val admission_reason = _ide_manifest_admission_reason(m, host)
+            val active = host.is_active(m.name)
+            val first_cmd = _ide_capability_first_command_id(m)
+            var state = ide_operation_truth_state_name(IdeOperationTruthState.Indexed)
+            var checked = if first_cmd != "": first_cmd else: m.name
+            var found_exercised = ""
+            var found_bound = ""
+            for op in ops:
+                if op.exercised and found_exercised == "":
+                    found_exercised = op.command_id
+                if op.bound and found_bound == "":
+                    found_bound = op.command_id
+            if found_exercised != "":
+                state = ide_operation_truth_state_name(IdeOperationTruthState.Exercised)
+                checked = found_exercised
+            elif found_bound != "":
+                state = ide_operation_truth_state_name(IdeOperationTruthState.Bound)
+                checked = found_bound
+            elif active:
+                state = ide_operation_truth_state_name(IdeOperationTruthState.Active)
+            elif admission_reason == "":
+                state = ide_operation_truth_state_name(IdeOperationTruthState.Admitted)
             IdeCapability(
                 id: cap.id,
                 label: cap.label,
@@ -245,7 +369,8 @@ fn _ide_capability_with_live_state(cap: IdeCapability, host: ExtensionHost, mani
                 owner_module: cap.owner_module,
                 compatible_with: cap.compatible_with,
                 feature_check: checked,
-                state: state
+                state: state,
+                operations: ops
             )
         case None:
             IdeCapability(
@@ -255,27 +380,62 @@ fn _ide_capability_with_live_state(cap: IdeCapability, host: ExtensionHost, mani
                 owner_module: cap.owner_module,
                 compatible_with: cap.compatible_with,
                 feature_check: _ide_capability_smoke_token(cap.id),
-                state: "declared"
+                state: ide_operation_truth_state_name(IdeOperationTruthState.Declared),
+                operations: []
             )
 
-# Recompute `state`/`feature_check` for one capability entry against a fresh
-# extension host. Intended for probing a SINGLE (possibly fabricated)
-# capability id in tests; `ide_capabilities_live()` shares one host instead.
+# Probe one capability against a caller-owned live ExtensionHost without
+# mutating or activating the host.
+pub fn ide_capability_live_state_on(
+    cap: IdeCapability,
+    host: ExtensionHost,
+    exercised_commands: [text]
+) -> IdeCapability:
+    val manifests = builtin_manifest_providers()
+    _ide_capability_with_live_state(cap, host, manifests, exercised_commands)
+
+# Probe all capabilities against a caller-owned live ExtensionHost without
+# mutating or activating the host.
+pub fn ide_capabilities_live_on(
+    host: ExtensionHost,
+    exercised_commands: [text]
+) -> [IdeCapability]:
+    val manifests = builtin_manifest_providers()
+    var out: [IdeCapability] = []
+    for cap in ide_capabilities():
+        out.push(_ide_capability_with_live_state(cap, host, manifests, exercised_commands))
+    out
+
+# Legacy throwaway-host census wrapper: activates each matched manifest's
+# first command on a fresh host before reporting state so existing static
+# census callers keep seeing which builtins can bind handlers.
 pub fn ide_capability_live_state(cap: IdeCapability) -> IdeCapability:
     val host = extension_host_with_builtin_handlers()
     val manifests = builtin_manifest_providers()
-    _ide_capability_with_live_state(cap, host, manifests)
+    match _ide_capability_manifest_for(cap.compatible_with, manifests):
+        case Some(m):
+            val cmd_id = _ide_capability_first_command_id(m)
+            if cmd_id != "":
+                host.activate_command(cmd_id)
+        case None:
+            ()
+    _ide_capability_with_live_state(cap, host, manifests, [])
 
-# Live variant of ide_capabilities(): recomputes `state` and `feature_check`
-# against the real extension kernel. Not cheap (builds an ExtensionHost) --
-# call this from reports/specs, not hot paths. ide_capabilities() itself stays
-# static so callers that only need id/label/owner metadata pay nothing extra.
-# Builds exactly ONE host + manifest list and reuses them for every
-# capability -- no per-call registry rebuild.
+# Legacy live variant of ide_capabilities() using a single throwaway host.
+# Prefer ide_capabilities_live_on(live_host, exercised) when probing a real
+# editor session so no fresh host is constructed and no extension is activated
+# as a side effect.
 pub fn ide_capabilities_live() -> [IdeCapability]:
     val host = extension_host_with_builtin_handlers()
     val manifests = builtin_manifest_providers()
     var out: [IdeCapability] = []
     for cap in ide_capabilities():
-        out.push(_ide_capability_with_live_state(cap, host, manifests))
+        match _ide_capability_manifest_for(cap.compatible_with, manifests):
+            case Some(m):
+                val cmd_id = _ide_capability_first_command_id(m)
+                if cmd_id != "":
+                    host.activate_command(cmd_id)
+            case None:
+                ()
+        out.push(_ide_capability_with_live_state(cap, host, manifests, []))
     out
