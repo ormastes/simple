@@ -91,6 +91,22 @@ Both mutations returned exit 1. Changing `q.infoLen + 1` to `q.infoLen` failed `
 
 ### RV32 NVMe BRAM RTL analysis
 
+The J08 reduced-domain projection uses the real RV32 GHDL waveform. From the
+exact source checkout, run `python scripts/fpga/check-rv32-nvme-opcode-wave.py
+--output build/j08-wave --ghdl <ghdl> --ghwdump <ghwdump>` using programs from
+the same GHDL installation and a fresh output directory. The receipt pins the
+Git inputs, waveform hashes, CSV, and generated `caret_rv32_wave_spec.spl`.
+The declared domain contains opcodes `0x06` and `0x02` and three mailbox and
+completion states. A single repeated opcode exercises three of six pairs.
+Varying the opcode exercises six of six. These counts describe modeled firmware
+and the named states.
+
+Run the generated SSpec from the same checkout with the admitted full CLI:
+`<candidate-cli> test build/j08-wave/caret_rv32_wave_spec.spl --mode=interpreter
+--no-db`. This exercises the typed coverage helper and Caret TUI and GUI renderers via
+the actual waveform counts. The GHDL receipt records waveform observations.
+An SSpec execution receipt is required for the Caret result.
+
 The host-driven H1 AXI endpoint simulation passed at candidate
 `da431d63a0f55a23d6566067047b505b379c905a` on Windows x86-64 using GHDL
 5.1.1 mcode. The RTL tree was `75184a17608ca96effd0bb2d8b736a19b8748ce4`.
