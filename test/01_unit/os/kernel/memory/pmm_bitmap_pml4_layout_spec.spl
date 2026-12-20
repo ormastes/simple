@@ -1,0 +1,42 @@
+use std.spec.{describe, it, expect, step}
+
+# Reproducer for simpleos_x86_64_pml4_overlaps_pmm_bitmap_2026-12-21.
+# Replays the scalar PMM layout arithmetic of pmm_init_identity_range
+# (src/os/kernel/memory/pmm.spl) with the exact inputs of the 2026-12-20
+# x86_64 hello OVMF boot: total_memory=0x80000000, _kernel_end=0x1607a000
+# (llvm-nm of build/os/hello/simpleos_hello_uefi128.elf). The kernel PML4 was
+# logged at 369664000 (decimal, printed with a 0x prefix) = 0x1608A000.
+
+val PAGE: u64 = 4096
+
+fn align_up(v: u64, a: u64) -> u64:
+    ((v + a - 1) / a) * a
+
+describe "x86_64 hello OVMF PMM bitmap vs kernel PML4":
+    it "places the 16-page bitmap at pages 90234..90249 (exclusive end 90250)":
+        step("Compute the scalar-init bitmap layout")
+        val total_pages = 0x80000000u64 / PAGE
+        val bitmap_bytes = (total_pages + 7) / 8
+        val bitmap_start_page = align_up(0x1607a000u64, PAGE) / PAGE
+        val bitmap_page_count = (bitmap_bytes + PAGE - 1) / PAGE
+        expect(total_pages).to_equal(524288u64)
+        expect(bitmap_bytes).to_equal(65536u64)
+        expect(bitmap_start_page).to_equal(90234u64)
+        expect(bitmap_page_count).to_equal(16u64)
+        expect(bitmap_start_page + bitmap_page_count).to_equal(90250u64)
+
+    it "puts the observed PML4 frame on the first page past the bitmap, not inside it":
+        step("Decode the logged PML4 address and compare with the reserved run")
+        val pml4_page = 369664000u64 / PAGE
+        val bitmap_start_page = 90234u64
+        val bitmap_end_page = bitmap_start_page + 16u64
+        expect(pml4_page).to_equal(90250u64)
+        expect(pml4_page >= bitmap_end_page).to_equal(true)
+
+    it "matches the logged free_pages=434032 after vmm_init took 6 frames":
+        step("Recount free pages from the reserved ranges")
+        val total_pages = 524288u64
+        val usable_start_page = 0x8000000u64 / PAGE
+        val kernel_pages = (0x1607a000u64 - 0x8000000u64) / PAGE
+        val free_after_pmm = total_pages - usable_start_page - kernel_pages - 16u64
+        expect(free_after_pmm - 6u64).to_equal(434032u64)
