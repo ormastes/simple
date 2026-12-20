@@ -2,14 +2,17 @@ use std.spec
 use std.common.crypto.sha256.{sha256_text}
 use std.common.text_bytes.{text_to_utf8_bytes, bytes_to_text, utf8_bytes_valid}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.nogc_async_mut.sffi.transient.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.io.read_only_file_view.{
     PersistentMappedFileViewV1, ReadOnlyFileViewErrorV1}
-use std.io_runtime.{getpid}
+use std.io_runtime.{getpid, file_write}
 use compiler.driver.cache.tldr_summary_v1.{
-    TLDRP1_HEADER_BYTES_V1, TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR,
+    TLDRP1_HEADER_BYTES_V1, TLDRP1_MAX_BYTES_V1, TLDRP1_FLAG_HAS_FALLBACK, TLDRP1_FLAG_NEEDS_CLASS_HIR,
     TldrPackModuleInputV1, TldrPackPortV1,
     tldr_pack_port_custom_v1,
-    tldr_pack_encode_v1, tldr_pack_seal_v1,
+    tldr_pack_encode_v1, tldr_pack_seal_v1, tldr_pack_seal_paths_v1,
     tldr_pack_open_bytes_v1, tldr_pack_open_mmap_v1, tldr_pack_close_v1,
     tldr_pack_lookup_v1, tldr_pack_render_module_v1,
     tldr_summary_parse_v1}
@@ -194,3 +197,56 @@ describe "TLDRP1 consolidated summary pack index":
             val lk = tldr_pack_lookup_v1(view_many, mid, io_sha)
             expect(lk.found).to_equal(true)
             expect(lk.hit).to_equal(true)
+
+    it "seals TLDRP1 pack from disk paths with per-module scopes, skips empty files, and rejects duplicates":
+        val tmp_base = get_temp_dir().replace("\\", "/")
+        val root = "{tmp_base}/tldrp1_paths_spec_{getpid()}"
+        dir_remove(root, true)
+        expect(dir_create_all(root)).to_equal(true)
+        val p_geo = "{root}/geo.spl"
+        val p_io = "{root}/io.spl"
+        val p_empty = "{root}/empty.spl"
+        expect(file_write(p_geo, SRC_GEO)).to_equal(true)
+        expect(file_write(p_io, SRC_IO)).to_equal(true)
+        expect(file_write(p_empty, "")).to_equal(true)
+
+        val mods = [
+            TldrPackModuleInputV1(module_id: "pkg.geo", source: SRC_GEO),
+            TldrPackModuleInputV1(module_id: "pkg.io", source: SRC_IO)
+        ]
+        val expected_digest = tldr_pack_open_bytes_v1(tldr_pack_encode_v1(mods, 3).unwrap()).unwrap().content_digest
+
+        val sealed = tldr_pack_seal_paths_v1(
+            root, "slabs/paths.tldrp1",
+            ["pkg.geo", "pkg.empty", "pkg.io"],
+            [p_geo, p_empty, p_io],
+            3)
+        expect(sealed.is_ok()).to_equal(true)
+        expect(sealed.unwrap()).to_equal(expected_digest)
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        val raw_bytes = file_read_regular_no_follow_bounded_bytes("{root}/slabs/paths.tldrp1", TLDRP1_MAX_BYTES_V1)
+        expect(raw_bytes.is_ok()).to_equal(true)
+        val pv = tldr_pack_open_bytes_v1(raw_bytes.unwrap()).unwrap()
+        expect(pv.module_count).to_equal(2)
+        val lk_geo = tldr_pack_lookup_v1(pv, "pkg.geo", sha256_text(SRC_GEO))
+        expect(lk_geo.hit).to_equal(true)
+        expect(lk_geo.entries.contains("export|Point")).to_equal(true)
+        expect(tldr_pack_lookup_v1(pv, "pkg.empty", "").found).to_equal(false)
+
+        val dup_res = tldr_pack_seal_paths_v1(
+            root, "slabs/dup.tldrp1",
+            ["pkg.geo", "pkg.geo"],
+            [p_geo, p_io],
+            3)
+        expect(dup_res.unwrap_err()).to_equal("duplicate-module-id")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+
+        val empty_only = tldr_pack_seal_paths_v1(
+            root, "slabs/empty.tldrp1",
+            ["pkg.empty"],
+            [p_empty],
+            3)
+        expect(empty_only.unwrap_err()).to_equal("tldrp1-empty-modules")
+        expect(transient_array_scope_state_v1()).to_equal(0)
+        dir_remove(root, true)

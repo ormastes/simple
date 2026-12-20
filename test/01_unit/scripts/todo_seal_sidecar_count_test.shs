@@ -1,0 +1,56 @@
+#!/bin/sh
+# Fixture test for scripts/check/check-todo-seal-sidecar-count.shs:
+# exactly one .csm under doc/08_tracking/todo/ passes; zero (unsealed tip)
+# and two (concurrent duplicate reseal merge) fail closed.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+check="$root/scripts/check/check-todo-seal-sidecar-count.shs"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/repo"
+cd "$scratch/repo"
+git init -q
+git config user.name fixture
+git config user.email fixture@example.invalid
+git config core.hooksPath /dev/null
+git config commit.gpgSign false
+mkdir -p doc/08_tracking/todo
+
+commit() {
+    git add -A
+    git commit -qm "$1"
+    git rev-parse HEAD
+}
+
+# 1. Single sidecar: PASS
+printf 'items |id, state|\n    one, open\n' >doc/08_tracking/todo/todo_db.sdn
+: >doc/08_tracking/todo/todo_db.xxh3_bb0a2a5dc85c094c.csm
+one=$(commit one-sidecar)
+out=$(sh "$check" --root "$PWD" --rev "$one")
+echo "$out" | grep -q '^PASS' || { echo "expected PASS with one sidecar, got: $out"; exit 1; }
+
+# 2. Duplicate sidecars (concurrent reseal merge): FAIL
+: >doc/08_tracking/todo/todo_db.blake3_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.csm
+two=$(commit two-sidecars)
+if sh "$check" --root "$PWD" --rev "$two" >"$scratch/two.out" 2>&1; then
+    echo "expected FAIL with two sidecars, got: $(cat "$scratch/two.out")"
+    exit 1
+fi
+grep -q '^FAIL' "$scratch/two.out" || { echo "missing FAIL verdict: $(cat "$scratch/two.out")"; exit 1; }
+
+# 3. Unsealed tip (sidecar removed): FAIL
+git rm -q doc/08_tracking/todo/*.csm
+zero=$(commit unsealed-tip)
+if sh "$check" --root "$PWD" --rev "$zero" >"$scratch/zero.out" 2>&1; then
+    echo "expected FAIL with zero sidecars, got: $(cat "$scratch/zero.out")"
+    exit 1
+fi
+grep -q '^FAIL' "$scratch/zero.out" || { echo "missing FAIL verdict: $(cat "$scratch/zero.out")"; exit 1; }
+
+# 4. Unknown rev: ERROR (exit 2), not a pass
+if sh "$check" --root "$PWD" --rev deadbeefdeadbeefdeadbeefdeadbeefdeadbeef >"$scratch/err.out" 2>&1; then
+    echo "expected non-zero exit for unknown rev"
+    exit 1
+fi
+
+echo "todo_seal_sidecar_count_test: PASS"

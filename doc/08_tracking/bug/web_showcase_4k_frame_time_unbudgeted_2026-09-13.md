@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-09-13
 - **Area:** ui / web renderer showcase 4K lane
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 rel100-bug-lane-3: configurable receipt budget gate + `cpu_simd` cold-start reversal verified; owner budget threshold & pure-Simple Vulkan 4K receipt pending
 
 ## What was measured
 
@@ -103,3 +103,19 @@ or Apple M-series) at 160x90, 320x180, 3840x2160 with the same command, repeated
 at least 3 times, and record medians. Only then decide whether 4K frame time is a gated
 property and what budget to pin per size. The non-monotonic 160x90 vs 320x180 result
 still needs an explanation (layout or per-call setup) before any budget.
+
+---
+
+## 2026-12-20 rel100-bug-lane-3 — configurable budget gate + reversal diagnosis (`verification_pending`)
+
+- **Gate updated** in `scripts/check/check-web-showcase-4k-receipt.shs`:
+  - Extracts in-process `render_us` and records/validates `frame_render_us`, `frame_render_ms`, `frame_time_scope`, `frame_time_budget_ms`, `frame_time_budget_source`, and `frame_time_budget_status` in `receipt.env`.
+  - Enforces a configurable fail-closed budget via `--budget-ms <MS>` or `WEB_SHOWCASE_4K_FRAME_BUDGET_MS=<MS>`. Defaults to `unpinned` when unset (no host-specific threshold invented).
+  - Fixed `nonzero` validation (`f["nonzero"]!="true"` matching bool output) and added `--selftest` (6/6 fixtures).
+- **Verified** (Linux aarch64, `bin/local/simple` sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`, `--mode=interpreter`, `MemoryMax=4G`):
+  - `sh -n scripts/check/check-web-showcase-4k-receipt.shs`: OK
+  - `sh scripts/check/check-web-showcase-4k-receipt.shs --selftest`: `PASS — selftest 6 4K web-showcase receipt fixtures`
+  - `test/01_unit/app/ui/web_showcase_4k_receipt_gate_spec.spl`: 3/3
+  - `test/02_integration/ui/web_showcase/overview_cpu_simd_order_reversal_spec.spl`: 1/1 (`320x180` first: cold 4458 ms, warm 373/371 ms; `160x90` second: cold 1210 ms, warm 288/288 ms) — warm renders are monotonic in pixel count; cold first-render overhead explains the `cpu_simd` inversion.
+  - Prior Linux aarch64 Vulkan runs in this worktree: `overview_frame_time_sizes_spec.spl` 2/2 (`160x90` cold 3194 / warm 262,242 ms; `320x180` cold 1843 / warm 266,263 ms; `3840x2160` cold 7381 / warm 1294,1284 ms); `overview_4k_render_spec.spl` 1/1 (`px=8294400 ms=9486 digest=16900bcf nonblank=true`).
+- **Status:** `verification_pending` pending owner pinning of a reference-host 4K budget and live pure-Simple Vulkan 4K receipt confirmation. Linked TODO `#1436` remains open in `todo_db.sdn`.

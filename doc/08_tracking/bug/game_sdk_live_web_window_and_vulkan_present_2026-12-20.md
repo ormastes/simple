@@ -21,6 +21,19 @@ However, `Game2D.run()` (`src/lib/nogc_async_mut/game2d/host/game2d_host.spl`) a
 2. Present viewport images through the live software image ring (no GPU required) and retained Vulkan swapchain with surface-generation lease retirement and fallback on device loss.
 3. Verify DOM/viewport event isolation, real pointer-lock lifecycle, GPU compute picking parity against CPU/SIMD, and 10k-frame / 60-minute soak (G6–G8) / 30-minute audio soak qualification (Q05–Q07).
 
+## Progress (2026-12-20)
+
+- **PR #18741 (`b4ca015cda2`) — Implemented `GameLiveWindowHost` & physical Vulkan `Engine2D` presentation:**
+  - Added `src/lib/nogc_async_mut/game2d/host/live_window_host.spl` and wired `Game2D.run_with_profile` / `Game3D.run_with_profile` for `vulkan` and `software_window` profiles with `GuiRenderer.create("winit", w, h, title)` probing and automatic `software` fallback.
+  - Verified on physical `NVIDIA GB10` GPU (`device_identity=1`, `readback_source=device_readback`, `vulkan_checksum=software_checksum=1263930655927536`, `mismatches=0`); `live_window_vulkan_present_spec.spl` 3/3 PASS.
+- **PR #18746 (`1cd078e9a27`) — Measured perf/soak/audio/G8/Vulkan evidence:**
+  - `game_sdk_perf_soak_spec.spl` 4/4 PASS (`doc/08_tracking/evidence/game_sdk_perf_vulkan_aot_2026-12-20.sdn`): 25-cycle restart soak (0 leaks), 10,000-frame audio soak (0 clipped/nonfinite/underruns), 220-entity G8 dense pick soak (120 parity checks, 0 mismatches, resync recovered), 20-frame 64×64 Vulkan timing (`p50=5560 us`, `p95=16125 us`, `max=16633 us`, `mismatches=0`) vs software (`p50=1737 us`, `p95=1806 us`).
+
+## Remaining Open Scope
+
+- Interactive OS desktop window execution with `DISPLAY`/`WAYLAND_DISPLAY` and built `build/sffi/libspl_winit.so` (this SSH host is headless and stays fail-honest at `window_backend=offscreen_compositor`).
+- Native-compiled 10k-frame pacing, 60-minute G6–G8 soak, and 30-minute real-time hardware audio soak.
+
 ## Reproducing / Contract References
 
 - `test/03_system/app/game/feature/web_window_shell_spec.spl`

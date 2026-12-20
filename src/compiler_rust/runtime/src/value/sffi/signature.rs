@@ -667,6 +667,73 @@ pub extern "C" fn rt_ed25519_sign_checked(pkcs8: RuntimeValue, message: RuntimeV
     checked_sign_result(ed25519_sign_value(pkcs8, message))
 }
 
+fn seed_sign_byte_array(bytes: &[u8]) -> RuntimeValue {
+    let array = crate::value::collections::rt_byte_array_new_len(bytes.len() as u64);
+    if array.is_nil() {
+        return crate::value::collections::rt_array_new(0);
+    }
+    if !crate::value::byte_array_write(array, bytes) {
+        return crate::value::collections::rt_array_new(0);
+    }
+    array
+}
+
+fn ed25519_sign_seed_array_value(
+    seed: RuntimeValue,
+    pubkey: RuntimeValue,
+    message: RuntimeValue,
+) -> RuntimeValue {
+    use zeroize::Zeroize;
+
+    if seed.is_nil() || pubkey.is_nil() || message.is_nil() {
+        return crate::value::collections::rt_array_new(0);
+    }
+    let Some(mut seed_bytes) = runtime_byte_array_to_vec(seed) else {
+        return crate::value::collections::rt_array_new(0);
+    };
+    let Some(pub_bytes) = runtime_byte_array_to_vec(pubkey) else {
+        seed_bytes.zeroize();
+        return crate::value::collections::rt_array_new(0);
+    };
+    let Some(msg_bytes) = runtime_byte_array_to_vec(message) else {
+        seed_bytes.zeroize();
+        return crate::value::collections::rt_array_new(0);
+    };
+    if seed_bytes.len() != 32 || pub_bytes.len() != 32 {
+        seed_bytes.zeroize();
+        return crate::value::collections::rt_array_new(0);
+    }
+    let keypair = ring::signature::Ed25519KeyPair::from_seed_and_public_key(&seed_bytes, &pub_bytes);
+    seed_bytes.zeroize();
+    let Ok(keypair) = keypair else {
+        return crate::value::collections::rt_array_new(0);
+    };
+    let sig = keypair.sign(&msg_bytes);
+    seed_sign_byte_array(sig.as_ref())
+}
+
+/// 3-argument RFC 8032 Ed25519 seed signing (`seed: [u8]`, `pubkey: [u8]`, `message: [u8]`) -> `[u8]`.
+/// Enforces `seed.len() == 32`, `pubkey.len() == 32`, cryptographic binding between `seed` and `pubkey`,
+/// and zeroization of copied seed bytes. Returns a 64-byte `[u8]` array on success or empty `[]` on error.
+#[no_mangle]
+pub extern "C" fn rt_ed25519_sign_seed(
+    seed: RuntimeValue,
+    pubkey: RuntimeValue,
+    message: RuntimeValue,
+) -> RuntimeValue {
+    ed25519_sign_seed_array_value(seed, pubkey, message)
+}
+
+/// Hosted ABI twin of baremetal `rt_tls13_ed25519_sign(seed, pubkey, message)`.
+#[no_mangle]
+pub extern "C" fn rt_tls13_ed25519_sign(
+    seed: RuntimeValue,
+    pubkey: RuntimeValue,
+    message: RuntimeValue,
+) -> RuntimeValue {
+    ed25519_sign_seed_array_value(seed, pubkey, message)
+}
+
 /// Sign `message` with ECDSA P-256 SHA-256 using a PKCS#8-v1 DER
 /// private key (RFC 5656 `ecdsa-sha2-nistp256`).
 ///
@@ -810,5 +877,41 @@ mod tests {
         assert_eq!(checked_sign_status(rt_rsa_sha512_sign_checked(nil, nil)), 1);
         assert_eq!(checked_sign_status(rt_ed25519_sign_checked(nil, nil)), 1);
         assert_eq!(checked_sign_status(rt_ecdsa_p256_sign_checked(nil, nil)), 1);
+    }
+
+    #[test]
+    fn ed25519_sign_seed_and_tls13_ed25519_sign_match_rfc8032_and_reject_mismatched_pubkey() {
+        const SEED1: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+            0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+        ];
+        const PK1: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+            0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+        ];
+        const SIG1: [u8; 64] = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+            0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+            0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+            0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+
+        let sig1 = rt_ed25519_sign_seed(bytes_value(&SEED1), bytes_value(&PK1), bytes_value(&[]));
+        assert_eq!(runtime_byte_array_to_vec(sig1).as_deref(), Some(SIG1.as_slice()));
+
+        let sig1_tls = rt_tls13_ed25519_sign(bytes_value(&SEED1), bytes_value(&PK1), bytes_value(&[]));
+        assert_eq!(runtime_byte_array_to_vec(sig1_tls).as_deref(), Some(SIG1.as_slice()));
+        assert_eq!(rt_ed25519_verify_checked(bytes_value(&[]), bytes_value(&PK1), sig1), 1);
+
+        let mut wrong_pk = PK1;
+        wrong_pk[0] ^= 0x01;
+        let rejected_pk = rt_ed25519_sign_seed(bytes_value(&SEED1), bytes_value(&wrong_pk), bytes_value(&[]));
+        assert_eq!(crate::value::collections::rt_array_len(rejected_pk), 0);
+
+        let rejected_len = rt_ed25519_sign_seed(bytes_value(&SEED1[..31]), bytes_value(&PK1), bytes_value(&[]));
+        assert_eq!(crate::value::collections::rt_array_len(rejected_len), 0);
+
+        let rejected_nil = rt_tls13_ed25519_sign(RuntimeValue::NIL, bytes_value(&PK1), bytes_value(&[]));
+        assert_eq!(crate::value::collections::rt_array_len(rejected_nil), 0);
     }
 }
