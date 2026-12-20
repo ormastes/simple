@@ -890,6 +890,20 @@ if absent. For bare text,
 `"Anonymous"`. The standalone Windows rc.71 interpreter printed `true`
 for both inputs. Verify this behavior on your target before relying on it.
 
+In a control-flow condition, the optional empty string is present and the bare empty
+string is absent.
+
+```sdoctest:tag=example-empty-text-presence
+>>> fn optional_empty_text_is_present() -> bool:
+...     val wrapped: text? = Some("")
+...     val bare = ""
+...     if wrapped.? and not bare.?:
+...         return true
+...     false
+>>> print optional_empty_text_is_present()
+true
+```
+
 ```text
 # Returns T? (value if present, None if absent)
 opt.?                         # T?:    pass-through (already optional); Some("") stays present
