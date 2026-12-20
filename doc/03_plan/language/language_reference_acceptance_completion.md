@@ -221,7 +221,48 @@ These samples used the Windows x64 rc.71 interpreter (CLI SHA-256 `3cc67ee38ab1f
 
 ### Markdown extraction measurement
 
-Set `SIMPLE_SDOCTEST_PROFILE=1` on the focused SDoctest commands above. The runner emits `sdoctest_extract` records to stderr with the phase (`register`, `execute`, or `list`), logical input bytes, fence count, monotonic extraction time in nanoseconds, and path. Compare the records for the same path and retain the normal test summary. Pin the candidate and runner digests, Markdown source hashes, and host, and measure wall time and peak RSS for both runs. The existing extraction behavior stays in place until the qualified measurement is available.
+Use the three-guide `--language-reference` interpreter lane from each clean candidate checkout. The lane enables `SIMPLE_SDOCTEST_PROFILE=1` and verifies the exact reviewed example IDs. Supply the candidate's admitted full CLI and resolver values shown below. On the same quiet Linux host, use an unused absolute `sample_root` outside the checkout for each measurement. Use separate before and after directories, and record the same host and toolchain label for both runs.
+
+```sh
+(
+  set -eu
+  export LC_ALL=C SIMPLE_NO_BOOTSTRAP_DELEGATE=1
+  source_commit=$(git rev-parse --verify HEAD)
+  test "$source_commit" = "$compiler_source_commit"
+  case "$sample_root" in /*) ;; *) exit 2 ;; esac
+  test -n "$host_label"
+  test -x /usr/bin/time
+  mkdir "$sample_root"
+  /usr/bin/time --version >"$sample_root/time-version.txt"
+  grep -q 'GNU Time' "$sample_root/time-version.txt"
+  sha256sum /usr/bin/time \
+    doc/07_guide/quick_reference/syntax_quick_reference.md \
+    doc/07_guide/language/syntax.md doc/07_guide/language/type_system.md \
+    config/traceability/language-reference-examples.sdn >"$sample_root/input-sha256.txt"
+  printf '%s\n' "$host_label" >"$sample_root/host.txt"
+  uname -srm >>"$sample_root/host.txt"
+
+  status=0
+  /usr/bin/time -f 'wall_seconds: %e\npeak_rss_kib: %M' -o "$sample_root/lane-time.sdn" -- \
+    sh scripts/check/run-whole-test-lanes.shs --language-reference --lane md --mode interpreter \
+      --root "$PWD" --results-dir "$sample_root/receipts" --compiler "$candidate_cli" \
+      --cli-digest "$cli_digest" --source-commit "$source_commit" \
+      --compiler-source-commit "$compiler_source_commit" --producer-phase "$producer_phase" \
+      --producer-digest "$producer_digest" --producer-source-commit "$producer_source_commit" \
+      >"$sample_root/lane.log" 2>&1 || status=$?
+  printf '%s\n' "$status" >"$sample_root/lane-exit.txt"
+  test "$status" -eq 0
+  awk '
+    NR == 1 && /^wall_seconds: [0-9]+\.[0-9]+$/ && $2 > 0 { wall = 1 }
+    NR == 2 && /^peak_rss_kib: [0-9]+$/ && $2 > 0 { peak = 1 }
+    END { exit !(NR == 2 && wall && peak) }
+  ' "$sample_root/lane-time.sdn"
+)
+```
+
+Keep the three per-page logs and SDN receipts, `md-language-reference-summary.sdn`, and the admission record with the timing files. Compare successful lanes with matching page and inventory hashes and identical executed IDs. GNU Time reports elapsed wall seconds and maximum resident set in KiB for the measured command. This whole-lane measurement includes resolver validation and receipt work. It does not sum concurrent process memory or give per-page elapsed times.
+
+Each per-page log contains `sdoctest_extract` records with path, phase, logical input bytes, fence count, and monotonic extraction time in nanoseconds. Count actual `register` and `execute` events for the page and compare their durations. A `list` event belongs to the separate listing route. Logical input bytes describe file size. Use the separate trace observer run for file-open or subprocess counts, and keep tracing outside the timed run. Measure the qualified baseline before changing extraction behavior.
 
 ### Loader alias fixture on Windows
 
