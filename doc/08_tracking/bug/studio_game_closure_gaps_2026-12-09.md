@@ -17,7 +17,7 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
 
 1. **(Fixed 2026-12-10, see "Studio IDE profile" below.)** No Studio IDE
    profile: `src/app/editor/profile_plan.spl` knew only `caret` and `editor`.
-2. **Edit surface: add/remove FIXED (2026-12-10), asset/label edit still open.**
+2. **Edit surface: FIXED (2026-12-10 add/remove; 2026-12-20 `set_asset` / `set_label`).**
    `EditorSceneDocument` now has `add_object` / `remove_object` / `redo` /
    `allocate_object_id`, recorded on one `std.common.command.history.CommandHistory`
    together with gizmo moves (labels `scene.move` / `scene.entity`; payloads in
@@ -30,8 +30,10 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    subtree at its recorded indices. Reproducing spec:
    `test/01_unit/lib/editor/studio_scene_entity_edit_spec.spl` (0/5 -> 5/5);
    generalization: internal-reference removal, interleaved move/add replay,
-   save -> reload equality. Still open: prefab/sprite/asset assignment and
-   label edit (`set_asset` / `set_label` with history entries).
+   save -> reload equality. **2026-12-20 update (PR #18704, `0a6dc034ed3`):**
+   `set_asset` and `set_label` with `CommandHistory` undo/redo are implemented in
+   `src/lib/nogc_sync_mut/editor/scene_authoring.spl` and verified by
+   `test/03_system/app/game/feature/sdk_hardening_a01_a24_spec.spl`.
    Review fixes (PR #15816): add/remove return `GAME-EDIT-008` and undo/redo
    return false while a gizmo drag is active (the drag tracks its object by
    index); `allocate_object_id` issues 1 + the largest suffix ever seen in the
@@ -58,17 +60,22 @@ before `file_atomic_write` runs; an id that is not a bare SDN key returns
    entry lives in a sibling module and is not re-exported from
    `editor/__init__.spl`. Unblock: route `play_here_start` through
    `play_here_start_at(doc, "")` once #15816 lands.
-4. **Play-Here plays the saved file, not unsaved edits.** It reopens
-   `manifest_path` from disk. Unblock: start the session from
-   `to_scene_desc()`.
+4. **(FIXED 2026-12-20, PR #18704 `0a6dc034ed3`) Play-Here plays unsaved edits from `to_scene_desc()`.**
+   Implemented `EditorSceneDocument.play_here_start_live` in
+   `src/lib/nogc_sync_mut/editor/scene_authoring.spl` backed by
+   `GameTest.open_from_scene_desc` and `GameTest3D.open_from_scene_desc`,
+   preserving unsaved edits and `dirty` state; verified by
+   `test/03_system/app/game/feature/sdk_hardening_a01_a24_spec.spl`.
 5. **(Fixed in review, see below.)** Export copied only top-level `asset/*`. Declared assets in
    subdirectories or outside `asset/` pass the new existence gate but are not
    copied into the bundle; `fonts` are not checked by `load_assets`
    (`src/lib/nogc_async_mut/game2d/asset/table.spl`). Unblock: copy and
    hash every path the asset table declares.
-6. **Only one 2D and one 3D starter beyond hello-2d.** The two installed
-   projects are `platformer-2d` (Coin Garden) and `obstacle-course-3d`
-   (Sky Steps) from `src/app/game/templates.spl`.
+6. **(FIXED 2026-12-20, PR #18709 `b619c63ae74` & PR #18712 `ae2620049ea`) Full G1–G8 game suite and benchmark exercises.**
+   Beyond `platformer-2d` (Coin Garden) and `obstacle-course-3d` (Sky Steps),
+   added standalone G2–G8 example projects and G1/G4 category benchmark exercises
+   (8 games, 10 manifests/scenes) verified by
+   `test/03_system/app/game/feature/game_sdk_release_matrix_spec.spl`.
 
 ## Review fixes (PR #15713)
 
