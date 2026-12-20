@@ -1,8 +1,11 @@
 #!/bin/sh
 # Minimal RV32 live check for the NVMe firmware hook logic.
 # Use an admitted NVME_RV32_SIMPLE_BIN and the matching tool/runtime authority.
-# Provide NVME_RV32_{RUNNER,WRITER,TEMPLATE,LD}, each with its _SHA256 pin,
+# Provide NVME_RV32_{RUNNER,WRITER,TEMPLATE,AR,LD}, each with its _SHA256 pin,
 # NVME_RV32_SIMPLE_SHA256, and the SIMPLE_MANAGED_* tool/runtime selectors.
+# Set NVME_RV32_AR and NVME_RV32_LD to absolute paths to the resolved regular
+# binaries. The links select GNU flavor explicitly for a multicall LLD binary.
+# The managed worker uses Node and ZIP evidence via Windows tar or zip/unzip.
 set -e
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
@@ -59,7 +62,9 @@ SIMPLE_BIN=$SELF_HOSTED_BIN
 SECTION_LIMIT="${NVME_RV32_MINIMAL_SECTIONS:-}"
 REAL_SECTIONS="${NVME_RV32_REAL_SECTIONS:-0}"
 : "${SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH:?managed runtime authority required}"
+: "${NVME_RV32_AR:?absolute admitted llvm-ar required}"
 : "${NVME_RV32_LD:?absolute admitted ld.lld required}"
+unset NODE_OPTIONS NODE_PATH NODE_COMPILE_CACHE
 
 # Cross-toolchain resolution for the rv32 start stub and soft-arithmetic link.
 # Canonical: riscv64-unknown-elf-gcc. Fallback: a clang with the RISC-V backend
@@ -720,7 +725,7 @@ fi
 
 rm -f "$OUT" "$OBJ" "$START_OBJ" "$START_ASM" "$LOG" "$BUILD_OUT" "$BUILD_ERR"
 set +e
-python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" qualify \
+node "$SCRIPT_DIR/check-nvme-rv32-managed.cjs" qualify \
   --source "$SRC_DIR" --work "$manager_work/result" --output "$OBJ" \
   --compiler "$SIMPLE_BIN" --compiler-sha "${NVME_RV32_SIMPLE_SHA256:-}" \
   --runner "${NVME_RV32_RUNNER:-}" --runner-sha "${NVME_RV32_RUNNER_SHA256:-}" \
@@ -731,6 +736,7 @@ python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" qualify \
   --runtime "${SIMPLE_MANAGED_RUNTIME_AUTHORITY_PATH:?managed runtime authority required}" \
   --snapshot "${SIMPLE_MANAGED_RUNTIME_SNAPSHOT_PATH:-}" \
   --snapshot-sha "${SIMPLE_MANAGED_RUNTIME_SNAPSHOT_SHA256:-}" \
+  --ar "$NVME_RV32_AR" --ar-sha "${NVME_RV32_AR_SHA256:-}" \
   --linker "${NVME_RV32_LD:-}" --linker-sha "${NVME_RV32_LD_SHA256:-}" \
   --section-limit "$SECTION_LIMIT" --real-sections "$REAL_SECTIONS" \
   --timeout-seconds "$TIMEOUT_SECS" --memory-bytes "${NVME_RV32_MEMORY_BYTES:-4294967296}" \
@@ -745,12 +751,12 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 if [ "$SECTION_LIMIT" = "0" ]; then
-  if ! "$NVME_RV32_LD" -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
+  if ! "$NVME_RV32_LD" -flavor gnu -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$OBJ" >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
     echo "STATUS: FAIL nvme-rv32-minimal-live link out=$BUILD_OUT err=$BUILD_ERR"
     tail -n 40 "$BUILD_ERR" || true
     exit 1
   fi
-  python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" verify-linked "$OUT" "$manager_work/result/linked.sdn"
+  node "$SCRIPT_DIR/check-nvme-rv32-managed.cjs" verify-linked "$OUT" "$manager_work/result/linked.sdn"
   echo "STATUS: PASS nvme-rv32-minimal-live-root-build diagnostic_only=true"
   exit 0
 fi
@@ -840,12 +846,12 @@ fi
 NVME_RV32_LIBGCC="$(rv32_softmath_archive)"
 # Deliberately unquoted: empty when the host has no soft-arithmetic archive.
 # shellcheck disable=SC2086
-if ! "$NVME_RV32_LD" -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$START_OBJ" "$LINK_OBJ" $NVME_RV32_LIBGCC >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
+if ! "$NVME_RV32_LD" -flavor gnu -m elf32lriscv -T src/os/kernel/arch/riscv32/linker.ld --no-relax --gc-sections -o "$OUT" "$START_OBJ" "$LINK_OBJ" $NVME_RV32_LIBGCC >>"$BUILD_OUT" 2>>"$BUILD_ERR"; then
   echo "STATUS: FAIL nvme-rv32-minimal-live link out=$BUILD_OUT err=$BUILD_ERR"
   tail -n 40 "$BUILD_ERR" || true
   exit 1
 fi
-python3 "$SCRIPT_DIR/check-nvme-rv32-managed.py" verify-linked "$OUT" "$manager_work/result/linked.sdn"
+node "$SCRIPT_DIR/check-nvme-rv32-managed.cjs" verify-linked "$OUT" "$manager_work/result/linked.sdn"
 
 timeout 15 qemu-system-riscv32 -machine virt -cpu rv32 -m 128M -nographic -bios none \
   -kernel "$OUT" -serial file:"$LOG" </dev/null >/dev/null 2>&1 || true
