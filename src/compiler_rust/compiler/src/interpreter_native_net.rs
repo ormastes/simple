@@ -110,6 +110,18 @@ pub(crate) fn socket_handle_raw_fd(id: i64) -> Option<i32> {
     })
 }
 
+/// Raw OS SOCKET behind an interpreter socket handle (1000+) on Windows.
+#[cfg(windows)]
+pub(crate) fn socket_handle_raw_socket(id: i64) -> Option<usize> {
+    use std::os::windows::io::AsRawSocket;
+    socket_entry(id).map(|entry| match entry.as_ref() {
+        SocketHandle::TcpListener(s) => s.as_raw_socket() as usize,
+        SocketHandle::TcpStream(s) => s.as_raw_socket() as usize,
+        SocketHandle::UdpSocket(s) => s.as_raw_socket() as usize,
+        SocketHandle::RawSocket(s) => s.as_raw_socket() as usize,
+    })
+}
+
 fn allocate_socket(socket: SocketHandle) -> i64 {
     let id = NEXT_SOCKET_HANDLE_ID.fetch_add(1, NetOrdering::SeqCst);
     SOCKET_HANDLES.insert(id, Arc::new(socket));

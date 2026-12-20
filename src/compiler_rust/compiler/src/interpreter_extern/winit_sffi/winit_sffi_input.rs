@@ -130,8 +130,27 @@ pub(super) fn dispatch_input(name: &str, args: &[Value]) -> Result<Value, Compil
                 _ => Ok(int_value(-1)),
             }
         }
-        "rt_winit_event_keyboard_modifiers" => Ok(int_value(0)),
-        "rt_winit_event_received_character" => Ok(Value::text(String::new())),
+        "rt_winit_event_keyboard_modifiers" => {
+            let event_id = get_i64(args, 0, name)?;
+            let events = EVENTS.lock();
+            let mods = match events.get(&event_id) {
+                Some(RuntimeEvent::KeyboardInput { modifiers, .. })
+                | Some(RuntimeEvent::TextInput { modifiers, .. }) => *modifiers,
+                _ => 0,
+            };
+            Ok(int_value(mods))
+        }
+        "rt_winit_event_received_character" => {
+            let event_id = get_i64(args, 0, name)?;
+            let events = EVENTS.lock();
+            let s = match events.get(&event_id) {
+                Some(RuntimeEvent::TextInput { text, .. })
+                | Some(RuntimeEvent::ImePreedit { text, .. }) => text.clone(),
+                Some(RuntimeEvent::KeyboardInput { text: Some(text), .. }) => text.clone(),
+                _ => String::new(),
+            };
+            Ok(Value::text(s))
+        }
         "rt_winit_event_mouse_button" => {
             let event_id = get_i64(args, 0, name)?;
             let events = EVENTS.lock();
@@ -199,9 +218,43 @@ pub(super) fn dispatch_input(name: &str, args: &[Value]) -> Result<Value, Compil
                 _ => Ok(int_value(-1)),
             }
         }
-        // The interpreter event stream does not track shift state or IME text
-        // events; report none rather than guessing.
-        "rt_winit_event_key_shifted" | "rt_winit_event_text_len" | "rt_winit_event_text_byte" => Ok(int_value(-1)),
+        "rt_winit_event_key_shifted" => {
+            let event_id = get_i64(args, 0, name)?;
+            let events = EVENTS.lock();
+            match events.get(&event_id) {
+                Some(RuntimeEvent::KeyboardInput { modifiers, .. }) => {
+                    Ok(int_value(if (*modifiers & 1) != 0 { 1 } else { 0 }))
+                }
+                _ => Ok(int_value(-1)),
+            }
+        }
+        "rt_winit_event_text_len" => {
+            let event_id = get_i64(args, 0, name)?;
+            let events = EVENTS.lock();
+            let len = match events.get(&event_id) {
+                Some(RuntimeEvent::TextInput { text, .. })
+                | Some(RuntimeEvent::ImePreedit { text, .. }) => text.len() as i64,
+                Some(RuntimeEvent::KeyboardInput { text: Some(text), .. }) => text.len() as i64,
+                _ => -1,
+            };
+            Ok(int_value(len))
+        }
+        "rt_winit_event_text_byte" => {
+            let event_id = get_i64(args, 0, name)?;
+            let idx = get_i64(args, 1, name)?;
+            let events = EVENTS.lock();
+            let text_opt = match events.get(&event_id) {
+                Some(RuntimeEvent::TextInput { text, .. })
+                | Some(RuntimeEvent::ImePreedit { text, .. }) => Some(text.as_bytes()),
+                Some(RuntimeEvent::KeyboardInput { text: Some(text), .. }) => Some(text.as_bytes()),
+                _ => None,
+            };
+            let byte = match text_opt {
+                Some(bytes) if idx >= 0 && (idx as usize) < bytes.len() => bytes[idx as usize] as i64,
+                _ => -1,
+            };
+            Ok(int_value(byte))
+        }
         "rt_winit_event_mouse_pressed" => {
             let event_id = get_i64(args, 0, name)?;
             let events = EVENTS.lock();
@@ -249,11 +302,88 @@ pub(super) fn dispatch_input(name: &str, args: &[Value]) -> Result<Value, Compil
 #[cfg(test)]
 mod tests {
     use super::keycode_to_simple;
+    use super::dispatch_input;
+    use super::super::winit_sffi_events::dispatch_events;
+    use super::super::{EVENTS, NEXT_EVENT_ID, RuntimeEvent, EVENT_IME_PREEDIT, EVENT_TEXT_INPUT};
+    use crate::value::Value;
+    use std::sync::atomic::Ordering;
     use winit::keyboard::KeyCode;
 
     #[test]
     fn control_keys_match_the_dynamic_winit_boundary() {
         assert_eq!(keycode_to_simple(KeyCode::ControlLeft), Some(162));
         assert_eq!(keycode_to_simple(KeyCode::ControlRight), Some(163));
+    }
+
+    #[test]
+    fn modifiers_text_and_ime_events_dispatch_correctly() {
+        let key_id = NEXT_EVENT_ID.fetch_add(1, Ordering::SeqCst);
+        let text_id = NEXT_EVENT_ID.fetch_add(1, Ordering::SeqCst);
+        let ime_id = NEXT_EVENT_ID.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut events = EVENTS.lock();
+            events.insert(
+                key_id,
+                RuntimeEvent::KeyboardInput {
+                    window_id: 1,
+                    scancode: 65,
+                    keycode: 65,
+                    pressed: true,
+                    modifiers: 1 | 2, // Shift + Ctrl
+                    text: Some("A".to_string()),
+                },
+            );
+            events.insert(
+                text_id,
+                RuntimeEvent::TextInput {
+                    window_id: 1,
+                    text: "hi".to_string(),
+                    modifiers: 4,
+                },
+            );
+            events.insert(
+                ime_id,
+                RuntimeEvent::ImePreedit {
+                    window_id: 1,
+                    text: "한".to_string(),
+                    cursor_start: 0,
+                    cursor_end: 3,
+                },
+            );
+        }
+
+        assert_eq!(
+            dispatch_input("rt_winit_event_keyboard_modifiers", &[Value::Int(key_id)]).unwrap().as_int().unwrap(),
+            3
+        );
+        assert_eq!(
+            dispatch_input("rt_winit_event_key_shifted", &[Value::Int(key_id)]).unwrap().as_int().unwrap(),
+            1
+        );
+        assert_eq!(
+            dispatch_input("rt_winit_event_text_len", &[Value::Int(text_id)]).unwrap().as_int().unwrap(),
+            2
+        );
+        assert_eq!(
+            dispatch_input("rt_winit_event_text_byte", &[Value::Int(text_id), Value::Int(1)]).unwrap().as_int().unwrap(),
+            b'i' as i64
+        );
+        assert_eq!(
+            dispatch_events("rt_winit_event_get_type", &[Value::Int(text_id)]).unwrap().as_int().unwrap(),
+            EVENT_TEXT_INPUT
+        );
+        assert_eq!(
+            dispatch_events("rt_winit_event_get_type", &[Value::Int(ime_id)]).unwrap().as_int().unwrap(),
+            EVENT_IME_PREEDIT
+        );
+        assert_eq!(
+            dispatch_input("rt_winit_event_text_len", &[Value::Int(ime_id)]).unwrap().as_int().unwrap(),
+            3
+        );
+
+        let mut events = EVENTS.lock();
+        events.remove(&key_id);
+        events.remove(&text_id);
+        events.remove(&ime_id);
     }
 }
