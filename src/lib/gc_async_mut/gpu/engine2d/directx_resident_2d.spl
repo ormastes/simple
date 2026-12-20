@@ -1,0 +1,806 @@
+#![allow(primitive_api)]
+"""Fixed-arena DirectX 11 resident-2D vertical slice and device evidence.
+
+Mirrors `metal_resident_2d.spl` cleanly for Windows DirectX 11:
+- Bounded `DrawIrPackedGenerationStoreV3` (`admit -> write -> seal -> publish ->
+  take -> complete`) with `RingToken` + `RingPayloadLease`, fixed preallocated
+  D3D11 RW buffers, `semantic_rebuilds == 0` and `upload_bytes == 0` on
+  unchanged repeated scenes.
+- Zero per-frame framebuffer readback; only an explicit 4-byte HLSL FNV-1a
+  checksum proof word readback.
+- SOSIX `ProcessingBinding`, `ProcessingTicket`, `ProcessingBackendArtifact`
+  validation BEFORE `dx_sffi_compile_cs`, `PX-07` mismatch checks, and
+  fence + quarantine release proof before buffer retirement.
+"""
+
+use std.common.contracts.execution.simple_ring_async_v1.{
+    RingGeneration,
+    RingPayloadLease,
+    RingPayloadOwnership
+}
+use std.common.contracts.sosix.operation_v1.{
+    SOSIX_OPERATION_COMPLETED,
+    SosixOperationSlot
+}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding,
+    processing_binding_is_valid
+}
+use std.common.gpu.directx_2d_web_gui_offload_contract.{
+    DIRECTX_OFFLOAD_PROOF_READBACK_BYTES,
+    DIRECTX_OFFLOAD_TICKET_MISMATCH_REASON,
+    DIRECTX_RESIDENT_2D_KERNEL_ENTRY,
+    DIRECTX_RESIDENT_2D_SEMANTIC_KEY,
+    DirectXOffloadDomain,
+    DirectXOffloadProfile,
+    DirectXOffloadReceipt,
+    DirectXPlacementOrigin,
+    directx_fnv1a_u32,
+    directx_offload_admit,
+    directx_offload_artifact,
+    directx_offload_default_binding,
+    directx_offload_make_ticket,
+    directx_offload_observe_ticket,
+    directx_offload_quarantine_release_safe,
+    directx_offload_receipt_new,
+    directx_offload_validate_kernel_artifact
+}
+use std.common.gpu.engine2d.gpu_epoch.{
+    ENGINE2D_GPU_PHASE_GPU_FINISHED,
+    ENGINE2D_GPU_PHASE_REJECTED,
+    ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL,
+    Engine2dGpuDeviceEvidence,
+    Engine2dGpuEpochReceipt,
+    Engine2dGpuEpochRequest,
+    engine2d_gpu_device_evidence_none,
+    engine2d_gpu_device_evidence_qualifies,
+    engine2d_gpu_epoch_admit,
+    engine2d_gpu_epoch_advance,
+    engine2d_gpu_epoch_receipt_summary,
+    engine2d_gpu_truth_none
+}
+use std.common.gpu.processing_backend_artifact.{ProcessingBackendArtifact}
+use std.common.mission_critical.draw_ir_packed_generation_store_v3.{
+    DRAW_IR_PACKED_REASON_OK,
+    DRAW_IR_PACKED_REASON_STALE,
+    DrawIrPackedGenerationStoreV3
+}
+use std.common.ui.draw_ir_v3_execution_route.{
+    DRAW_IR_V3_REASON_CAPACITY_OVERFLOW,
+    DRAW_IR_V3_REASON_DEVICE_FAULT,
+    DRAW_IR_V3_REASON_NONE
+}
+use std.common.ui.draw_ir_v3_ports.{
+    DRAW_IR_V3_CAP_COMPUTE_PASSES,
+    DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+}
+use std.common.ui.gpu_web_receipt_contract.{
+    GPU_FALLBACK_L0_GPU_NATIVE,
+    GPU_FALLBACK_L5_DEVICE_RECOVERY,
+    GPU_ROUTE_GPU,
+    GPU_ROUTE_GPU_FALLBACK
+}
+use std.gc_async_mut.gpu.engine2d.directx_session.{
+    DirectXSession,
+    directx_shared_session_acquire,
+    directx_shared_session_release
+}
+use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.gc_async_mut.gpu.engine2d_host_io.{env_get}
+use std.nogc_sync_mut.gpu.engine2d.sffi_directx.{
+    dx_sffi_is_available,
+    dx_sffi_alloc_rw_buffer,
+    dx_sffi_compile_cs,
+    dx_sffi_destroy_cs,
+    dx_sffi_dispatch_compute_desc,
+    dx_sffi_download_u32s,
+    dx_sffi_free_buffer,
+    dx_sffi_upload_u32s
+}
+
+pub val ENGINE2D_DIRECTX_RESIDENT_GATE_REASON: text = "needs Windows DirectX 11 hardware adapter"
+pub val ENGINE2D_DIRECTX_MAX_SCENE_PAYLOAD_BYTES: i64 = 2147483648
+pub val ENGINE2D_DIRECTX_BINARY_IDENTITY_ENV: text = "SIMPLE_BINARY_IDENTITY"
+pub val ENGINE2D_DIRECTX_CORE_CAPABILITIES: u32 = DRAW_IR_V3_CAP_COMPUTE_PASSES + DRAW_IR_V3_CAP_INDIRECT_DISPATCH
+
+# @allow(primitive_api): resident frame result carries store reason codes, generation counters, and admission booleans
+pub struct Engine2dDirectXResidentFrame:
+    receipt: Engine2dGpuEpochReceipt
+    offload_receipt: DirectXOffloadReceipt
+    admitted: bool
+    slot_acquired: bool
+    store_reason: u16
+    generation: u64
+    scene_identity: u64
+
+# @allow(primitive_api): vertical slice report tracks integer scene transfer counters and proof flags
+pub struct Engine2dDirectXResidentSliceReport:
+    frames_requested: i64
+    frames_submitted: i64
+    semantic_rebuilds: i64
+    session_initialised: bool
+    init_error: text
+    device_name: text
+    device_type: text
+    driver_identity: text
+    negative_control_passed: bool
+    px07_mismatch_passed: bool
+    artifact_gate_passed: bool
+    quarantine_gate_passed: bool
+    evidence_qualifies: bool
+    device_execution_proven: bool
+    last_phase: text
+    submit_failures: i64
+    device_scene_uploads: i64
+    device_scene_upload_bytes: i64
+    device_scene_reuses: i64
+    device_scene_upload_failures: i64
+    device_scene_allocations: i64
+    device_scene_releases: i64
+    device_scene_release_failures: i64
+    device_scene_dispatches: i64
+    device_scene_shader_consumed: bool
+    device_scene_proof_readbacks: i64
+    device_scene_proof_readback_bytes: i64
+    device_scene_proof_checksum_u32: u32
+    quarantine_pending: bool
+    host_submit_ns: i64
+    host_complete_ns: i64
+    offload_receipt: DirectXOffloadReceipt
+    summary: text
+
+# @allow(primitive_api): resident 2D arena stores D3D11 buffer handles and byte/row counters
+pub class Engine2dDirectXResidentArena:
+    store: DrawIrPackedGenerationStoreV3
+    arena_id: u64
+    arena_generation: u64
+    binding: ProcessingBinding
+    frames_submitted: i64
+    semantic_rebuilds: i64
+    last_scene_identity: u64
+    last_scene_rows: [u64]
+    device_scene_buffer: i64
+    device_scene_buffer_capacity_bytes: i64
+    device_scene_identity: u64
+    device_scene_rows: [u64]
+    device_scene_uploads: i64
+    device_scene_upload_bytes: i64
+    device_scene_reuses: i64
+    device_scene_upload_failures: i64
+    device_scene_allocations: i64
+    device_scene_releases: i64
+    device_scene_release_failures: i64
+    device_scene_dispatches: i64
+    device_scene_shader_consumed: bool
+    device_scene_proof_readbacks: i64
+    device_scene_proof_readback_bytes: i64
+    device_scene_shader: i64
+    device_scene_proof_buffer: i64
+    device_scene_proof_checksum_u32: u32
+    quarantine_pending: bool
+    artifact_validation_error: text
+
+# @allow(primitive_api): embedded HLSL CS 5.0 checksum kernel source text
+pub fn engine2d_directx_resident_hlsl_source() -> text:
+    r"""StructuredBuffer<uint> rows : register(t0);
+RWStructuredBuffer<uint> proof : register(u0);
+
+cbuffer Params : register(b0) {
+    uint word_count;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+[numthreads(1, 1, 1)]
+void resident_scene_checksum(uint3 gid : SV_DispatchThreadID) {
+    if (gid.x != 0u) return;
+    uint checksum = 2166136261u;
+    [loop]
+    for (uint i = 0u; i < word_count; ++i) {
+        checksum = (checksum ^ rows[i]) * 16777619u;
+    }
+    proof[0] = checksum;
+}
+"""
+
+# @allow(primitive_api): embedded default DirectXHlsl artifact carrying HLSL checksum kernel
+pub fn engine2d_directx_resident_default_artifact() -> ProcessingBackendArtifact:
+    directx_offload_artifact(
+        DIRECTX_RESIDENT_2D_KERNEL_ENTRY,
+        engine2d_directx_resident_hlsl_source(),
+        DIRECTX_RESIDENT_2D_SEMANTIC_KEY
+    )
+
+# @allow(primitive_api): computes u64 scene prefilter hash over packed u64 draw rows
+pub fn engine2d_directx_resident_scene_identity(rows: [u64]) -> u64:
+    var mixed = 0xcbf29ce484222325u64 ^ (rows.len() as u64)
+    var i = 0
+    while i < rows.len():
+        mixed = ((mixed << 7u64) | (mixed >> 57u64)) ^ (rows[i] ^ 0x9e3779b97f4a7c15u64)
+        i = i + 1
+    mixed
+
+fn _dx_rows_to_u32_words(rows: [u64]) -> [u32]:
+    var words: [u32] = []
+    for row in rows:
+        words.push((row & 0xFFFFFFFFu64) as u32)
+        words.push(((row >> 32u64) & 0xFFFFFFFFu64) as u32)
+    words
+
+fn _dx_scene_snapshot(rows: [u64]) -> [u64]:
+    var out: [u64] = []
+    for r in rows:
+        out.push(r)
+    out
+
+fn _dx_scene_rows_equal(left: [u64], right: [u64]) -> bool:
+    if left.len() != right.len():
+        return false
+    var i = 0
+    while i < left.len():
+        if left[i] != right[i]:
+            return false
+        i = i + 1
+    true
+
+# @allow(primitive_api): bounded arena constructor takes integer arena ID and slot counts
+pub fn engine2d_directx_resident_arena(
+    arena_id: u64,
+    slot_count: u32,
+    rows_per_slot: u32,
+    queue_capacity: u32
+) -> Engine2dDirectXResidentArena:
+    engine2d_directx_resident_arena_with_binding(
+        arena_id,
+        slot_count,
+        rows_per_slot,
+        queue_capacity,
+        directx_offload_default_binding(1u32, 1u32, 1u64)
+    )
+
+# @allow(primitive_api): bounded arena constructor takes integer arena ID, slot counts, and SOSIX binding
+pub fn engine2d_directx_resident_arena_with_binding(
+    arena_id: u64,
+    slot_count: u32,
+    rows_per_slot: u32,
+    queue_capacity: u32,
+    binding: ProcessingBinding
+) -> Engine2dDirectXResidentArena:
+    Engine2dDirectXResidentArena(
+        store: DrawIrPackedGenerationStoreV3.bounded(arena_id, slot_count, rows_per_slot, queue_capacity),
+        arena_id: arena_id,
+        arena_generation: 1u64,
+        binding: binding,
+        frames_submitted: 0,
+        semantic_rebuilds: 0,
+        last_scene_identity: 0u64,
+        last_scene_rows: [],
+        device_scene_buffer: 0,
+        device_scene_buffer_capacity_bytes: 0,
+        device_scene_identity: 0u64,
+        device_scene_rows: [],
+        device_scene_uploads: 0,
+        device_scene_upload_bytes: 0,
+        device_scene_reuses: 0,
+        device_scene_upload_failures: 0,
+        device_scene_allocations: 0,
+        device_scene_releases: 0,
+        device_scene_release_failures: 0,
+        device_scene_dispatches: 0,
+        device_scene_shader_consumed: false,
+        device_scene_proof_readbacks: 0,
+        device_scene_proof_readback_bytes: 0,
+        device_scene_shader: 0,
+        device_scene_proof_buffer: 0,
+        device_scene_proof_checksum_u32: 0u32,
+        quarantine_pending: false,
+        artifact_validation_error: ""
+    )
+
+# @allow(primitive_api): constructs epoch request from monotonic u64 generations and row count
+pub fn engine2d_directx_resident_request(
+    profile: text,
+    arena_generation: u64,
+    scene_generation: u64,
+    row_count: i64
+) -> Engine2dGpuEpochRequest:
+    Engine2dGpuEpochRequest(
+        profile: profile,
+        queue_handle: 1,
+        backend_handle: 1,
+        queue_generation: 1u64,
+        operation_generation: scene_generation,
+        scene_generation: scene_generation,
+        surface_generation: 1u64,
+        arena_generation: arena_generation,
+        payload_lease: RingPayloadLease(
+            ownership: RingPayloadOwnership.RegisteredLease,
+            owner_id: 1u64,
+            handle: 1u64,
+            generation: RingGeneration(value: 1u64),
+            byte_length: (row_count * 8) as u64
+        ),
+        command_count: row_count,
+        packet_bytes: row_count * 8,
+        content_hash: 0u64
+    )
+
+fn _dx_resident_refusal(
+    request: Engine2dGpuEpochRequest,
+    profile: DirectXOffloadProfile,
+    binding: ProcessingBinding,
+    route_reason: u16,
+    store_reason: u16,
+    diagnostic: text
+) -> Engine2dDirectXResidentFrame:
+    val base = engine2d_gpu_epoch_admit(
+        request, true, 16u32, false, false, 0,
+        ENGINE2D_DIRECTX_CORE_CAPABILITIES, 0u32,
+        engine2d_gpu_truth_none()
+    )
+    val receipt = Engine2dGpuEpochReceipt(
+        phase: ENGINE2D_GPU_PHASE_REJECTED,
+        profile: base.profile,
+        frame_id: base.frame_id,
+        queue_generation: base.queue_generation,
+        operation_generation: base.operation_generation,
+        scene_generation: base.scene_generation,
+        surface_generation: base.surface_generation,
+        arena_generation: base.arena_generation,
+        payload_lease: base.payload_lease,
+        fallback_used: false,
+        readback_avoided: false,
+        fallback_reason: base.fallback_reason,
+        required_capabilities: base.required_capabilities,
+        supported_capabilities: base.supported_capabilities,
+        device_execution_proven: false,
+        negative_control_passed: false,
+        route_reason: route_reason,
+        store_reason: store_reason,
+        diagnostic: diagnostic,
+        evidence: engine2d_gpu_device_evidence_none(),
+        truth: base.truth
+    )
+    val ticket = directx_offload_make_ticket(binding, 0u32, request.scene_generation as u32)
+    val offload_receipt = directx_offload_receipt_new(
+        profile,
+        DirectXOffloadDomain.Engine2dResident,
+        binding,
+        ticket,
+        DirectXPlacementOrigin.NoDevice,
+        GPU_FALLBACK_L5_DEVICE_RECOVERY,
+        GPU_ROUTE_GPU_FALLBACK,
+        0,
+        0,
+        0,
+        0u32,
+        false,
+        false,
+        diagnostic
+    )
+    Engine2dDirectXResidentFrame(
+        receipt: receipt,
+        offload_receipt: offload_receipt,
+        admitted: false,
+        slot_acquired: false,
+        store_reason: store_reason,
+        generation: 0u64,
+        scene_identity: 0u64
+    )
+
+impl Engine2dDirectXResidentArena:
+    me ensure_scene_consumer(sess: DirectXSession, rows: [u64], artifact: ProcessingBackendArtifact) -> bool:
+        self.artifact_validation_error = directx_offload_validate_kernel_artifact(
+            artifact, DIRECTX_RESIDENT_2D_KERNEL_ENTRY, DIRECTX_RESIDENT_2D_SEMANTIC_KEY
+        )
+        if self.artifact_validation_error != "ok":
+            return false
+        if not sess.is_valid():
+            return false
+        if self.device_scene_shader <= 0:
+            val cs = dx_sffi_compile_cs(sess.device_handle, artifact.source, artifact.entry_point)
+            if cs <= 0:
+                return false
+            self.device_scene_shader = cs
+        if self.device_scene_proof_buffer <= 0:
+            val pbuf = dx_sffi_alloc_rw_buffer(sess.device_handle, 4)
+            if pbuf <= 0:
+                return false
+            self.device_scene_proof_buffer = pbuf
+            self.device_scene_allocations = self.device_scene_allocations + 1
+        true
+
+    me upload_scene_if_changed(sess: DirectXSession, rows: [u64]) -> bool:
+        if not sess.is_valid() or rows.len() <= 0 or rows.len() > ENGINE2D_DIRECTX_MAX_SCENE_PAYLOAD_BYTES / 8:
+            self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+            return false
+        val identity = engine2d_directx_resident_scene_identity(rows)
+        val needed_bytes = rows.len().to_i64() * 8
+        if (self.device_scene_buffer > 0 and
+            self.device_scene_buffer_capacity_bytes >= needed_bytes and
+            self.device_scene_identity == identity and
+            _dx_scene_rows_equal(self.device_scene_rows, rows)):
+            self.device_scene_reuses = self.device_scene_reuses + 1
+            return true
+        if self.device_scene_buffer <= 0 or self.device_scene_buffer_capacity_bytes < needed_bytes:
+            if self.device_scene_buffer > 0:
+                if self.quarantine_pending:
+                    var mut_sess = sess
+                    if not mut_sess.wait_idle():
+                        self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                        return false
+                    self.quarantine_pending = false
+                if dx_sffi_free_buffer(self.device_scene_buffer):
+                    self.device_scene_releases = self.device_scene_releases + 1
+                else:
+                    self.device_scene_release_failures = self.device_scene_release_failures + 1
+                self.device_scene_buffer = 0
+                self.device_scene_buffer_capacity_bytes = 0
+            val buf = dx_sffi_alloc_rw_buffer(sess.device_handle, needed_bytes)
+            if buf <= 0:
+                self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+                return false
+            self.device_scene_buffer = buf
+            self.device_scene_buffer_capacity_bytes = needed_bytes
+            self.device_scene_allocations = self.device_scene_allocations + 1
+        val words = _dx_rows_to_u32_words(rows)
+        if not dx_sffi_upload_u32s(sess.device_handle, self.device_scene_buffer, words):
+            self.device_scene_upload_failures = self.device_scene_upload_failures + 1
+            return false
+        self.device_scene_uploads = self.device_scene_uploads + 1
+        self.device_scene_upload_bytes = self.device_scene_upload_bytes + needed_bytes
+        self.device_scene_identity = identity
+        self.device_scene_rows = _dx_scene_snapshot(rows)
+        true
+
+    me dispatch_scene(sess: DirectXSession, rows: [u64], artifact: ProcessingBackendArtifact) -> bool:
+        if not self.ensure_scene_consumer(sess, rows, artifact):
+            return false
+        if self.device_scene_buffer <= 0 or self.device_scene_proof_buffer <= 0 or self.device_scene_shader <= 0:
+            return false
+        val word_count = (rows.len().to_i64() * 2) as u32
+        val cbuf: [u32] = [word_count, 0u32, 0u32, 0u32]
+        if not dx_sffi_dispatch_compute_desc(
+            sess.device_handle,
+            self.device_scene_shader,
+            [self.device_scene_proof_buffer],
+            [self.device_scene_buffer],
+            cbuf,
+            1, 1, 1
+        ):
+            return false
+        var mut_sess = sess
+        val synced = mut_sess.wait_idle()
+        self.quarantine_pending = not synced
+        if synced:
+            self.device_scene_dispatches = self.device_scene_dispatches + 1
+            self.device_scene_shader_consumed = true
+        synced
+
+    me read_proof_checksum(sess: DirectXSession, rows: [u64]) -> bool:
+        if not sess.is_valid() or self.device_scene_proof_buffer <= 0:
+            return false
+        val words = dx_sffi_download_u32s(sess.device_handle, self.device_scene_proof_buffer, 1)
+        if words.len() != 1:
+            return false
+        self.device_scene_proof_readbacks = self.device_scene_proof_readbacks + 1
+        self.device_scene_proof_readback_bytes = self.device_scene_proof_readback_bytes + DIRECTX_OFFLOAD_PROOF_READBACK_BYTES
+        self.device_scene_proof_checksum_u32 = words[0]
+        val expected = directx_fnv1a_u32(_dx_rows_to_u32_words(rows))
+        words[0] == expected
+
+    fn can_retire_buffers() -> bool:
+        directx_offload_quarantine_release_safe(not self.quarantine_pending, false)
+
+    me release_device_resources() -> bool:
+        if self.quarantine_pending:
+            return false
+        var ok = true
+        if self.device_scene_buffer > 0:
+            if dx_sffi_free_buffer(self.device_scene_buffer):
+                self.device_scene_releases = self.device_scene_releases + 1
+            else:
+                self.device_scene_release_failures = self.device_scene_release_failures + 1
+                ok = false
+            self.device_scene_buffer = 0
+            self.device_scene_buffer_capacity_bytes = 0
+        if self.device_scene_proof_buffer > 0:
+            if dx_sffi_free_buffer(self.device_scene_proof_buffer):
+                self.device_scene_releases = self.device_scene_releases + 1
+            else:
+                self.device_scene_release_failures = self.device_scene_release_failures + 1
+                ok = false
+            self.device_scene_proof_buffer = 0
+        if self.device_scene_shader > 0:
+            _ = dx_sffi_destroy_cs(self.device_scene_shader)
+            self.device_scene_shader = 0
+        ok
+
+    # @allow(primitive_api): processes one frame through SOSIX admission, bounded store, and DirectX profile
+    me frame_with_profile(
+        rows: [u64],
+        request: Engine2dGpuEpochRequest,
+        device_available: bool,
+        caps: u32,
+        profile: DirectXOffloadProfile,
+        caller_binding: ProcessingBinding
+    ) -> Engine2dDirectXResidentFrame:
+        if request.arena_generation != self.arena_generation:
+            return _dx_resident_refusal(
+                request, profile, caller_binding,
+                DRAW_IR_V3_REASON_DEVICE_FAULT, DRAW_IR_PACKED_REASON_STALE,
+                "stale arena generation rejected before store admission"
+            )
+        val ticket = directx_offload_make_ticket(caller_binding, 0u32, request.scene_generation as u32)
+        val dummy_slot = SosixOperationSlot.occupied(ticket.operation, SOSIX_OPERATION_COMPLETED, 0u32, 0u64)
+        val obs = directx_offload_observe_ticket(ticket, self.binding, 0u32, dummy_slot, true)
+        match obs:
+            case Err(reason):
+                return _dx_resident_refusal(
+                    request, profile, caller_binding,
+                    DRAW_IR_V3_REASON_DEVICE_FAULT, DRAW_IR_PACKED_REASON_OK, reason
+                )
+            case Ok(_): pass_dn
+        val adm = directx_offload_admit(
+            caller_binding, profile, DirectXOffloadDomain.Engine2dResident,
+            device_available, (caps & ENGINE2D_DIRECTX_CORE_CAPABILITIES) == ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+            false, GPU_FALLBACK_L0_GPU_NATIVE, ""
+        )
+        if not adm.admitted or not adm.slot_acquired:
+            return _dx_resident_refusal(
+                request, profile, caller_binding,
+                DRAW_IR_V3_REASON_CAPACITY_OVERFLOW, DRAW_IR_PACKED_REASON_OK, adm.reason
+            )
+        val identity = engine2d_directx_resident_scene_identity(rows)
+        val changed = (self.frames_submitted > 0 and
+            (self.last_scene_identity != identity or not _dx_scene_rows_equal(self.last_scene_rows, rows)))
+        if changed:
+            self.semantic_rebuilds = self.semantic_rebuilds + 1
+        if self.frames_submitted == 0 or changed:
+            self.last_scene_identity = identity
+            self.last_scene_rows = _dx_scene_snapshot(rows)
+        self.frames_submitted = self.frames_submitted + 1
+        val epoch = engine2d_gpu_epoch_admit(
+            request, true, 16u32, false, true, 0,
+            caps, ENGINE2D_DIRECTX_CORE_CAPABILITIES,
+            engine2d_gpu_truth_none()
+        )
+        val offload_rec = directx_offload_receipt_new(
+            profile, DirectXOffloadDomain.Engine2dResident,
+            caller_binding, ticket, adm.origin, adm.fallback_level, adm.route,
+            self.device_scene_upload_bytes, 0, self.device_scene_proof_readback_bytes,
+            self.device_scene_proof_checksum_u32, false, false, "pending-device-proof"
+        )
+        Engine2dDirectXResidentFrame(
+            receipt: epoch,
+            offload_receipt: offload_rec,
+            admitted: true,
+            slot_acquired: true,
+            store_reason: DRAW_IR_PACKED_REASON_OK,
+            generation: self.arena_generation,
+            scene_identity: identity
+        )
+
+fn _dx_host_ns() -> i64:
+    time_now_unix_micros() * 1000
+
+# @allow(primitive_api): vertical-slice runner executes N frames on real D3D11 hardware with 0-upload scene reuse
+pub fn engine2d_directx_resident_slice_run(
+    frames: i64,
+    scene_rows: [u64],
+    caps: u32
+) -> Engine2dDirectXResidentSliceReport:
+    engine2d_directx_resident_slice_run_with_artifact(
+        frames, scene_rows, caps, engine2d_directx_resident_default_artifact()
+    )
+
+# @allow(primitive_api): vertical-slice runner with explicit HLSL ProcessingBackendArtifact
+pub fn engine2d_directx_resident_slice_run_with_artifact(
+    frames: i64,
+    scene_rows: [u64],
+    caps: u32,
+    artifact: ProcessingBackendArtifact
+) -> Engine2dDirectXResidentSliceReport:
+    val binding = directx_offload_default_binding(1u32, 1u32, 1u64)
+    var arena = engine2d_directx_resident_arena_with_binding(0x44583131u64, 2u32, (scene_rows.len() as u32) + 1u32, 2u32, binding)
+    val sess = directx_shared_session_acquire()
+    if not sess.is_valid():
+        val init_err = sess.init_error
+        val blocked = _dx_resident_refusal(
+            engine2d_directx_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+            DirectXOffloadProfile.DirectXStrict, binding,
+            DRAW_IR_V3_REASON_DEVICE_FAULT, DRAW_IR_PACKED_REASON_OK,
+            "directx session did not initialise: {init_err}"
+        )
+        directx_shared_session_release()
+        return Engine2dDirectXResidentSliceReport(
+            frames_requested: frames,
+            frames_submitted: 0,
+            semantic_rebuilds: 0,
+            session_initialised: false,
+            init_error: init_err,
+            device_name: "",
+            device_type: "directx11-gpu",
+            driver_identity: "",
+            negative_control_passed: false,
+            px07_mismatch_passed: false,
+            artifact_gate_passed: false,
+            quarantine_gate_passed: false,
+            evidence_qualifies: false,
+            device_execution_proven: false,
+            last_phase: blocked.receipt.phase,
+            submit_failures: 0,
+            device_scene_uploads: 0,
+            device_scene_upload_bytes: 0,
+            device_scene_reuses: 0,
+            device_scene_upload_failures: 0,
+            device_scene_allocations: 0,
+            device_scene_releases: 0,
+            device_scene_release_failures: 0,
+            device_scene_dispatches: 0,
+            device_scene_shader_consumed: false,
+            device_scene_proof_readbacks: 0,
+            device_scene_proof_readback_bytes: 0,
+            device_scene_proof_checksum_u32: 0u32,
+            quarantine_pending: false,
+            host_submit_ns: 0,
+            host_complete_ns: 0,
+            offload_receipt: blocked.offload_receipt,
+            summary: "directx session unavailable: {init_err}"
+        )
+
+    val device_name = sess.device_name
+    val driver_identity = sess.driver_identity
+    var last = _dx_resident_refusal(
+        engine2d_directx_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+        DirectXOffloadProfile.DirectXStrict, binding,
+        DRAW_IR_V3_REASON_NONE, DRAW_IR_PACKED_REASON_OK, "no frame ran"
+    ).receipt
+
+    val bad_artifact = directx_offload_artifact(DIRECTX_RESIDENT_2D_KERNEL_ENTRY, "void bad(){}", "wrong-semantic-key")
+    val artifact_gate_passed = (not arena.ensure_scene_consumer(sess, scene_rows, bad_artifact)) and
+        arena.artifact_validation_error == "artifact-semantic-key-mismatch"
+
+    val submit_ns = _dx_host_ns()
+    var submit_failures = 0
+    var frame_index = 0
+    while frame_index < frames:
+        if not arena.upload_scene_if_changed(sess, scene_rows):
+            submit_failures = submit_failures + 1
+            frame_index = frame_index + 1
+            continue
+        if not arena.dispatch_scene(sess, scene_rows, artifact):
+            submit_failures = submit_failures + 1
+        else:
+            val request = engine2d_directx_resident_request(
+                ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()
+            )
+            val outcome = arena.frame_with_profile(scene_rows, request, true, caps, DirectXOffloadProfile.DirectXStrict, binding)
+            last = outcome.receipt
+        frame_index = frame_index + 1
+
+    val stale = arena.frame_with_profile(
+        scene_rows,
+        engine2d_directx_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation + 1u64, 1u64, scene_rows.len()),
+        true, caps, DirectXOffloadProfile.DirectXStrict, binding
+    )
+    val negative_control_passed = stale.receipt.phase == ENGINE2D_GPU_PHASE_REJECTED
+
+    val mismatched_binding = directx_offload_default_binding(1u32, 1u32, binding.provider_generation + 1u64)
+    val px07_stale = arena.frame_with_profile(
+        scene_rows,
+        engine2d_directx_resident_request(ENGINE2D_GPU_PROFILE_SCENE_STATIC_POOL, arena.arena_generation, 1u64, scene_rows.len()),
+        true, caps, DirectXOffloadProfile.DirectXStrict, mismatched_binding
+    )
+    val px07_mismatch_passed = (not px07_stale.admitted) and
+        (not px07_stale.slot_acquired) and
+        px07_stale.receipt.diagnostic == DIRECTX_OFFLOAD_TICKET_MISMATCH_REASON
+
+    val quarantine_gate_passed = (not arena.quarantine_pending) and arena.can_retire_buffers()
+    val proof_ok = arena.read_proof_checksum(sess, scene_rows)
+    val complete_ns = _dx_host_ns()
+    val released = arena.release_device_resources()
+    val bin_id = env_get(ENGINE2D_DIRECTX_BINARY_IDENTITY_ENV) ?? ""
+    val slice_ok = (submit_failures == 0 and proof_ok and released and
+        arena.device_scene_release_failures == 0 and quarantine_gate_passed)
+    val evidence = if not slice_ok:
+        engine2d_gpu_device_evidence_none()
+    else:
+        Engine2dGpuDeviceEvidence(
+            binary_identity: if bin_id != "": bin_id else: "directx11-d3dcompiler",
+            device_name: device_name,
+            device_type: "directx11-gpu",
+            driver_identity: driver_identity,
+            host_submit_ns: submit_ns,
+            host_complete_ns: complete_ns,
+            device_timestamp_available: false,
+            device_begin_ticks: 0,
+            device_end_ticks: 0,
+            transfer_bytes: arena.device_scene_upload_bytes,
+            negative_control_passed: negative_control_passed
+        )
+    val next_phase = if slice_ok: ENGINE2D_GPU_PHASE_GPU_FINISHED else: ENGINE2D_GPU_PHASE_REJECTED
+    val proven = engine2d_gpu_epoch_advance(last, next_phase, evidence, engine2d_gpu_truth_none())
+    val ticket = directx_offload_make_ticket(binding, 0u32, 1u32)
+    val rec_origin = if slice_ok and arena.device_scene_dispatches > 0:
+        DirectXPlacementOrigin.Device
+    else:
+        DirectXPlacementOrigin.NoDevice
+    val rec_fallback = if slice_ok: GPU_FALLBACK_L0_GPU_NATIVE else: GPU_FALLBACK_L5_DEVICE_RECOVERY
+    val rec_route = if slice_ok: GPU_ROUTE_GPU else: GPU_ROUTE_GPU_FALLBACK
+    val rec_reason = if submit_failures > 0:
+        "submit-failed"
+    elif not proof_ok:
+        "proof-mismatch"
+    elif not released or arena.device_scene_release_failures > 0:
+        "release-failed"
+    elif not quarantine_gate_passed:
+        "quarantine-pending"
+    else:
+        "ok"
+    val offload_receipt = directx_offload_receipt_new(
+        DirectXOffloadProfile.DirectXStrict,
+        DirectXOffloadDomain.Engine2dResident,
+        binding,
+        ticket,
+        rec_origin,
+        rec_fallback,
+        rec_route,
+        arena.device_scene_upload_bytes,
+        0,
+        arena.device_scene_proof_readback_bytes,
+        arena.device_scene_proof_checksum_u32,
+        proof_ok,
+        proven.device_execution_proven,
+        rec_reason
+    )
+    directx_shared_session_release()
+    val qualifies = engine2d_gpu_device_evidence_qualifies(evidence)
+    Engine2dDirectXResidentSliceReport(
+        frames_requested: frames,
+        frames_submitted: arena.frames_submitted,
+        semantic_rebuilds: arena.semantic_rebuilds,
+        session_initialised: true,
+        init_error: "",
+        device_name: device_name,
+        device_type: "directx11-gpu",
+        driver_identity: driver_identity,
+        negative_control_passed: negative_control_passed,
+        px07_mismatch_passed: px07_mismatch_passed,
+        artifact_gate_passed: artifact_gate_passed,
+        quarantine_gate_passed: quarantine_gate_passed,
+        evidence_qualifies: qualifies,
+        device_execution_proven: proven.device_execution_proven,
+        last_phase: proven.phase,
+        submit_failures: submit_failures,
+        device_scene_uploads: arena.device_scene_uploads,
+        device_scene_upload_bytes: arena.device_scene_upload_bytes,
+        device_scene_reuses: arena.device_scene_reuses,
+        device_scene_upload_failures: arena.device_scene_upload_failures,
+        device_scene_allocations: arena.device_scene_allocations,
+        device_scene_releases: arena.device_scene_releases,
+        device_scene_release_failures: arena.device_scene_release_failures,
+        device_scene_dispatches: arena.device_scene_dispatches,
+        device_scene_shader_consumed: arena.device_scene_shader_consumed,
+        device_scene_proof_readbacks: arena.device_scene_proof_readbacks,
+        device_scene_proof_readback_bytes: arena.device_scene_proof_readback_bytes,
+        device_scene_proof_checksum_u32: arena.device_scene_proof_checksum_u32,
+        quarantine_pending: arena.quarantine_pending,
+        host_submit_ns: evidence.host_submit_ns,
+        host_complete_ns: evidence.host_complete_ns,
+        offload_receipt: offload_receipt,
+        summary: "frames={arena.frames_submitted}/{frames};rebuilds={arena.semantic_rebuilds};scene_uploads={arena.device_scene_uploads};scene_upload_bytes={arena.device_scene_upload_bytes};scene_reuses={arena.device_scene_reuses};dispatches={arena.device_scene_dispatches};proof_readbacks={arena.device_scene_proof_readbacks};proof_bytes={arena.device_scene_proof_readback_bytes};shader_consumed={arena.device_scene_shader_consumed};submit_failures={submit_failures};device={device_name};qualifies={qualifies};{engine2d_gpu_epoch_receipt_summary(proven)}"
+    )
+
+pub fn engine2d_directx_is_available() -> bool:
+    dx_sffi_is_available()
+
+export ENGINE2D_DIRECTX_RESIDENT_GATE_REASON, ENGINE2D_DIRECTX_MAX_SCENE_PAYLOAD_BYTES
+export ENGINE2D_DIRECTX_BINARY_IDENTITY_ENV, ENGINE2D_DIRECTX_CORE_CAPABILITIES
+export engine2d_directx_is_available
+export Engine2dDirectXResidentFrame, Engine2dDirectXResidentSliceReport, Engine2dDirectXResidentArena
+export engine2d_directx_resident_hlsl_source, engine2d_directx_resident_default_artifact
+export engine2d_directx_resident_scene_identity, engine2d_directx_resident_arena
+export engine2d_directx_resident_arena_with_binding, engine2d_directx_resident_request
+export engine2d_directx_resident_slice_run, engine2d_directx_resident_slice_run_with_artifact

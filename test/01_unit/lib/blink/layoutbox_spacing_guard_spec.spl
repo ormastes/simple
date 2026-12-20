@@ -1,11 +1,25 @@
-# Prevention guard for three_layoutbox_variants_2026-08-10, scoped to
-# src/lib/blink/layout/block_flow.spl: BoxGeometry must reuse
-# common.layout.box_model.BoxModel for spacing, and that file must not
-# reintroduce a private twelve-edge record or a `LayoutBox` type name.
+# Prevention guard for three_layoutbox_variants_2026-08-10 across all four
+# layout lanes:
+#   1. src/lib/common/layout/box_model.spl (canonical BoxModel + BlockLayoutBox)
+#   2. src/lib/blink/layout/block_flow.spl (BoxGeometry.spacing: BoxModel + BlockFlowBox)
+#   3. src/lib/common/render_scene/box_types.spl (RenderSceneBoxGeometry.spacing: BoxModel + RenderSceneBox)
+#   4. src/lib/gc_async_mut/gpu/browser_engine/layout_box.spl (BeLayoutBox.box_model: BoxModel)
+#
+# Every consumer lane must import and nest canonical common.layout.box_model.BoxModel
+# rather than declaring private twelve-edge fields, a duplicate `struct BoxModel`,
+# or a colliding `LayoutBox` container type.
 # @req REQ-SSPEC-LIB
 
 use std.spec.{describe, it, expect}
 use std.io_runtime.{file_read}
+use std.common.layout.box_model.{BoxModel, BoxKind, BlockLayoutBox}
+use std.common.render_scene.box_types.{
+    EdgeSizes, RenderSceneBoxGeometry, RenderSceneBox,
+    box_model_from_edges, margin_edges_of, padding_edges_of, border_edges_of
+}
+use std.blink.layout.block_flow.{BoxGeometry, box_geometry_new}
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, StyleProps}
+use std.gc_async_mut.gpu.browser_engine.layout_box.{BeLayoutBox}
 
 describe "blink block_flow spacing/name guard":
     it "keeps BoxGeometry spacing as the shared BoxModel":
@@ -25,3 +39,100 @@ describe "blink block_flow spacing/name guard":
         expect(src.contains("class LayoutBox")).to_equal(false)
         expect(src.contains("struct LayoutBox")).to_equal(false)
         expect(src.contains("class BlockFlowBox")).to_equal(true)
+
+describe "render_scene box_types spacing/name guard":
+    it "reuses canonical BoxModel and BoxKind from common.layout.box_model":
+        val src = file_read("src/lib/common/render_scene/box_types.spl")
+        expect(src.contains(r"use std.common.layout.box_model.{BoxKind, BoxModel}")).to_equal(true)
+        expect(src.contains("spacing: BoxModel")).to_equal(true)
+        expect(src.contains("struct BoxModel:")).to_equal(false)
+        expect(src.contains("enum BoxKind:")).to_equal(false)
+
+    it "does not reintroduce a colliding LayoutBox type in box_types.spl":
+        val src = file_read("src/lib/common/render_scene/box_types.spl")
+        expect(src.contains("class LayoutBox")).to_equal(false)
+        expect(src.contains("struct LayoutBox")).to_equal(false)
+        expect(src.contains("class RenderSceneBox")).to_equal(true)
+
+describe "browser_engine layout_box spacing guard":
+    it "nests canonical BoxModel on BeLayoutBox and removes private twelve-edge fields":
+        val src = file_read("src/lib/gc_async_mut/gpu/browser_engine/layout_box.spl")
+        expect(src.contains(r"use std.common.layout.box_model.{BoxModel}")).to_equal(true)
+        expect(src.contains("box_model: BoxModel")).to_equal(true)
+        expect(src.contains("\n    margin_top: f64")).to_equal(false)
+        expect(src.contains("\n    padding_top: f64")).to_equal(false)
+        expect(src.contains("\n    border_top: f64")).to_equal(false)
+
+describe "four-lane canonical BoxModel round-trip parity":
+    it "shares identical BoxModel instances and round-trip arithmetic across all four layout lanes":
+        val canonical = BoxModel(
+            margin_top: 1.0, margin_right: 2.0, margin_bottom: 3.0, margin_left: 4.0,
+            padding_top: 5.0, padding_right: 6.0, padding_bottom: 7.0, padding_left: 8.0,
+            border_top: 9.0, border_right: 10.0, border_bottom: 11.0, border_left: 12.0
+        )
+
+        # Lane 1: common.layout.box_model.BlockLayoutBox
+        var block_box = BlockLayoutBox.create(1, BoxKind.Block)
+        block_box.box_model = canonical
+
+        # Lane 2: blink.layout.block_flow.BoxGeometry
+        val blink_geo = BoxGeometry(width: 200.0, height: 100.0, spacing: canonical)
+
+        # Lane 3: common.render_scene.box_types.RenderSceneBoxGeometry (EdgeSizes round-trip)
+        val rs_geo = RenderSceneBoxGeometry.from_edges(
+            30.0, 24.0, 160.0, 64.0,
+            padding_edges_of(canonical),
+            border_edges_of(canonical),
+            margin_edges_of(canonical)
+        )
+        var rs_box = RenderSceneBox.create(2, BoxKind.Flex)
+        rs_box.geometry = rs_geo
+
+        # Lane 4: browser_engine.layout_box.BeLayoutBox
+        var dom_node = BeDomNode.element_with_id(3, "div")
+        var sp = StyleProps.empty()
+        sp.margin_top = 1.0
+        sp.margin_right = 2.0
+        sp.margin_bottom = 3.0
+        sp.margin_left = 4.0
+        sp.padding_top = 5.0
+        sp.padding_right = 6.0
+        sp.padding_bottom = 7.0
+        sp.padding_left = 8.0
+        sp.border_top_width = 9.0
+        sp.border_right_width = 10.0
+        sp.border_bottom_width = 11.0
+        sp.border_left_width = 12.0
+        sp.border_top_style = "solid"
+        sp.border_right_style = "solid"
+        sp.border_bottom_style = "solid"
+        sp.border_left_style = "solid"
+        dom_node.style = sp
+        val be_box = BeLayoutBox.block_for(dom_node, 10.0, 10.0, 200.0, 100.0)
+
+        # Exact arithmetic oracle:
+        # horizontal_inset = pl(8) + bl(12) + br(10) + pr(6) = 36
+        # vertical_inset   = pt(5) + bt(9)  + bb(11) + pb(7) = 32
+        # horizontal_space = ml(4) + mr(2)  + 36 = 42
+        # vertical_space   = mt(1) + mb(3)  + 32 = 36
+        expect(block_box.box_model.horizontal_inset()).to_equal(36.0)
+        expect(blink_geo.spacing.horizontal_inset()).to_equal(36.0)
+        expect(rs_box.box_model().horizontal_inset()).to_equal(36.0)
+        expect(be_box.box_model.horizontal_inset()).to_equal(36.0)
+
+        expect(block_box.box_model.horizontal_space()).to_equal(42.0)
+        expect(blink_geo.spacing.vertical_space()).to_equal(36.0)
+        expect(rs_box.box_model().vertical_space()).to_equal(36.0)
+        expect(be_box.spacing().horizontal_space()).to_equal(42.0)
+
+        # RenderScene border-box round-trip: content(30,24,160,64) -> border_box(10,10,196,96)
+        expect(rs_geo.border_box_x()).to_equal(10.0)
+        expect(rs_geo.border_box_y()).to_equal(10.0)
+        expect(rs_geo.border_box_w()).to_equal(196.0)
+        expect(rs_geo.border_box_h()).to_equal(96.0)
+
+        # BeLayoutBox content-box round-trip: outer(10,10,200,100) -> content(30,24,164,68)
+        expect(be_box.content_x()).to_equal(30.0)
+        expect(be_box.content_y()).to_equal(24.0)
+        expect(be_box.content_width()).to_equal(164.0)
+        expect(be_box.content_height()).to_equal(68.0)

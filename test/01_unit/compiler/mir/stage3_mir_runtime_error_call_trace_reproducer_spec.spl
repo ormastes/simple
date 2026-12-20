@@ -1,0 +1,96 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 MIR lowering RuntimeError call trace reproducer
+
+Reproduces the shrunk MIR lowering pattern behind
+doc/08_tracking/bug/stage3_mir_runtime_error_trace_segv_2026-08-15.md:
+repeated `CompileResult.RuntimeError(...)` enum-constructor calls combined with
+`impl CompileResult` receiver method dispatch, chained method calls, early
+returns, and expression span restoration across local IDs.
+"""
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering.{MirLowering}
+
+val RUNTIME_ERROR_TRACE_SRC = (
+    "enum CompileResult:\n" +
+    "    Success(text)\n" +
+    "    ParseError(text)\n" +
+    "    CodegenError(text)\n" +
+    "    RuntimeError(text)\n\n" +
+    "impl CompileResult:\n" +
+    "    fn is_success() -> bool:\n" +
+    "        match self:\n" +
+    "            case CompileResult.Success(_): true\n" +
+    "            case _: false\n\n" +
+    "    fn runtime_error_detail() -> text:\n" +
+    "        match self:\n" +
+    "            case CompileResult.RuntimeError(msg): msg\n" +
+    "            case CompileResult.CodegenError(msg): msg\n" +
+    "            case CompileResult.ParseError(msg): msg\n" +
+    "            case CompileResult.Success(out): out\n\n" +
+    "    fn with_context(prefix: text) -> CompileResult:\n" +
+    "        if self.is_success():\n" +
+    "            return self\n" +
+    "        val detail = self.runtime_error_detail()\n" +
+    "        return CompileResult.RuntimeError(prefix + \": \" + detail)\n\n" +
+    "fn dispatch_compile_step(step_id: i64, label: text) -> CompileResult:\n" +
+    "    if step_id == 0:\n" +
+    "        return CompileResult.RuntimeError(\"empty step: \" + label)\n" +
+    "    if step_id < 0:\n" +
+    "        val raw = CompileResult.RuntimeError(\"negative step\")\n" +
+    "        return raw.with_context(label)\n" +
+    "    val ok = CompileResult.Success(label)\n" +
+    "    if ok.is_success():\n" +
+    "        return ok\n" +
+    "    CompileResult.RuntimeError(\"unreachable fallback\")\n\n" +
+    "fn main() -> i64:\n" +
+    "    val r0 = dispatch_compile_step(0, \"load\")\n" +
+    "    val r1 = dispatch_compile_step(-1, \"hir\")\n" +
+    "    val r2 = dispatch_compile_step(2, \"mir\")\n" +
+    "    if not r0.is_success() and not r1.is_success() and r2.is_success():\n" +
+    "        return r1.runtime_error_detail().len()\n" +
+    "    return 1\n"
+)
+
+describe "Stage 3 MIR RuntimeError call trace lowering reproducer":
+    it "lowers repeated CompileResult.RuntimeError constructors, impl methods, and early returns with zero fatal errors":
+        val parsed = parse_full_frontend(RUNTIME_ERROR_TRACE_SRC, "rt_err_trace.spl", "rt_err_trace", Logger(level: 0))
+        var hl = HirLowering.with_filename("rt_err_trace.spl")
+        val hir = hl.lower_module(parsed)
+        expect(hl.errors.len()).to_equal(0)
+
+        var ml = MirLowering.new(hir.symbols)
+        val mir = ml.lower_module(hir)
+        var fatal_errors: [text] = []
+        for err in ml.errors:
+            if err.fatal:
+                fatal_errors = fatal_errors.push(err.message)
+        expect(fatal_errors).to_equal([])
+
+        var seen_dispatch = false
+        var seen_with_context = false
+        var seen_main = false
+        var total_insts = 0
+        for fn_val in mir.functions.values():
+            if fn_val.name.ends_with("dispatch_compile_step"):
+                seen_dispatch = true
+                expect(fn_val.blocks.len()).to_be_greater_than(2)
+                expect(fn_val.locals.len()).to_be_greater_than(4)
+            if fn_val.name.ends_with("with_context"):
+                seen_with_context = true
+                expect(fn_val.blocks.len()).to_be_greater_than(1)
+            if fn_val.name == "main" or fn_val.name.ends_with(".main"):
+                seen_main = true
+            for blk in fn_val.blocks:
+                total_insts = total_insts + blk.instructions.len()
+        expect(seen_dispatch).to_equal(true)
+        expect(seen_with_context).to_equal(true)
+        expect(seen_main).to_equal(true)
+        expect(total_insts).to_be_greater_than(15)

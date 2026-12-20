@@ -1,7 +1,7 @@
 # Stage 3 self-host at f030 stalls after its final parser-progress marker while RSS grows
 
 - **ID:** `stage3_f030_final_parse_marker_rss_growth_2026-08-08`
-- **Status:** OPEN — one bounded, externally terminated observation; root cause not yet attributed
+- **Status:** VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: post-parse alias deduplication & durable mem_snapshot.v1 / SIMPLE_PHASE_RSS=1 markers verified; awaiting >8 GiB Stage-3 self-host RSS replay
 - **Severity:** high — blocks the canonical pure-Simple Stage 3/Stage 4 chain and therefore safe runtime redeploy
 - **Scope:** pure-Simple compiler bootstrap only; no deployed-runtime, Rust-seed, QEMU, or Vulkan conclusion is implied
 
@@ -150,3 +150,11 @@ Verdict: **needs-artifact:stage3**. Left open. No admitted Stage 3 or Stage 4 ar
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It got past the final parse marker, but at a 48G cap and with no RSS telemetry kept, so this record is not settled.
 
 Artifact needed to settle this record: the receipted replay required by the 2026-11-04 adjudication, with RSS telemetry.
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified physical-source unique `ParserModule` retention with scalar alias -> surface index mapping in `src/compiler/80.driver/driver_source_parse_retained.spl` and durable `mem_snapshot.v1` + `SIMPLE_PHASE_RSS=1` markers across `phase2:parse:file:done` -> `phase2:parse:returned` -> `phase2:parse:done` -> `phase3:hir_typecheck:start`.
+- Repaired `test/01_unit/check/native_build_phase_profile_launch_contract_spec.spl` (`2/2 PASS`) and added/executed distinct unit specs under `MemoryMax=8G`:
+  - Reproducer: `test/01_unit/compiler/driver/stage3_f030_post_parse_marker_profile_reproducer_spec.spl` (`1/1 PASS`, `rss_kib=2706156..2745248`, `peak_kib=2755024`, `swap_kib=0`).
+  - Prevention: `test/01_unit/compiler/driver/stage3_f030_phase_rss_telemetry_prevention_spec.spl` (`3/3 PASS`).
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting full-closure Stage-3 self-host replay with `SIMPLE_COMPILER_PHASE_PROFILE=1` and `SIMPLE_PHASE_RSS=1` (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.

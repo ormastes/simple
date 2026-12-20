@@ -1,0 +1,240 @@
+# Coverage-closure unit for bug
+# simple_web_html_layout_renderer_layout_paint_coverage_gap_2026-08-07 (U4.5,
+# simple_web_html_layout_renderer_paint_primitives.spl).
+#
+# Targets uncovered post-split border, dash, corner-arc, and gradient-layer
+# geometry/raster primitives in paint_primitives.spl with exact arithmetic
+# and pixel-level oracles:
+#   - border_dash_runs, border_dash_aa_runs, border_color_at_coverage, border_dot_row_spans
+#   - border_rounded_dash_spans, _rounded_dash_style, _rounded_solid_sides
+#   - fb_border_ring_per_corner_clip and fb_border_sides_styled_clip (double rounded
+#     rings, rounded dashed/dotted spans, asymmetric radii solid ring, per-corner
+#     styled arcs, and translucent corner deduplication)
+#   - background_gradient_layers and canvas_gradient_layers
+# @req REQ-SSPEC-BROWSER_ENGINE
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_primitives.spl 65%
+# @tag: unit, browser_engine, paint_primitives, borders, gradients, coverage_closure
+
+use std.spec.{describe, it, expect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{
+    mk_node
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{
+    renderer_default_style
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{
+    ClipRect,
+    border_dash_runs,
+    border_dash_aa_runs,
+    border_color_at_coverage,
+    border_dot_row_spans,
+    border_rounded_dash_spans,
+    _rounded_dash_style,
+    _rounded_solid_sides,
+    fb_border_ring_per_corner_clip,
+    fb_border_sides_styled_clip,
+    background_gradient_layers,
+    canvas_gradient_layers,
+    fb_text_ttf_available,
+    fb_text_ttf_ascent_px,
+    fb_text_ttf_line_baseline_y,
+    fb_text_ttf_aa_clip_range,
+    radial_gradient_geometry_q10
+}
+
+fn _mkfb(w: i32, h: i32, fill: u32) -> [u32]:
+    [fill; w * h]
+
+fn _full_clip(w: i32, h: i32) -> ClipRect:
+    ClipRect(x0: 0, y0: 0, x1: w, y1: h)
+
+fn _count_nonzero(fb: [u32]) -> i32:
+    var n = 0
+    for px in fb:
+        if px != 0u32:
+            n = n + 1
+    n
+
+describe "paint_primitives.spl: straight dash, dot, and AA run geometry":
+    it "computes Chrome-159 dash and square-dot runs across 1px, 2px, and short-side regimes":
+        expect(border_dash_runs(0, 2, false, 1).len()).to_equal(0)
+        # Short side <= 2*dash collapses to one solid run [0, length]
+        val solid_short = border_dash_runs(6, 2, false, 1)
+        expect(solid_short.len()).to_equal(2)
+        expect(solid_short[0]).to_equal(0)
+        expect(solid_short[1]).to_equal(6)
+
+        # Intermediate short side (< 2*dash + gap): two scaled endpoint dashes (t=5, L=22 -> [0, 9, 13, 9])
+        val two_scaled = border_dash_runs(22, 5, false, 1)
+        expect(two_scaled.len()).to_equal(4)
+        expect(two_scaled[0]).to_equal(0)
+        expect(two_scaled[1]).to_equal(9)
+        expect(two_scaled[2]).to_equal(13)
+        expect(two_scaled[3]).to_equal(9)
+
+        # 1px dotted even length widens leading dot to 2px: L=6 -> [0,2, 3,1, 5,1]
+        val dots_1px = border_dash_runs(6, 1, true, 1)
+        expect(dots_1px.len()).to_equal(6)
+        expect(dots_1px[0]).to_equal(0)
+        expect(dots_1px[1]).to_equal(2)
+        expect(dots_1px[4]).to_equal(5)
+        expect(dots_1px[5]).to_equal(1)
+
+        # 2px dotted square runs over L=20: n = (20-2+2)/4 + 1 = 6 dots -> 12 entries
+        val dots_2px = border_dash_runs(20, 2, true, 1)
+        expect(dots_2px.len()).to_equal(12)
+        expect(dots_2px[0]).to_equal(0)
+        expect(dots_2px[1]).to_equal(2)
+
+    it "emits fractional-coverage AA dash triples and inscribed round-dot spans":
+        val aa_horiz = border_dash_aa_runs(25, 2, false)
+        val aa_vert = border_dash_aa_runs(25, 3, true)
+        expect(aa_horiz.len() >= 9).to_equal(true)
+        expect(aa_horiz.len() % 3).to_equal(0)
+        expect(aa_vert.len() >= 9).to_equal(true)
+        expect(aa_vert.len() % 3).to_equal(0)
+
+        # border_color_at_coverage scales implicit-opaque and translucent colors
+        expect(border_color_at_coverage(0xFF112233u32, 255)).to_equal(0xFF112233u32)
+        expect(border_color_at_coverage(0x00112233u32, 128)).to_equal(0x80112233u32)
+        expect(border_color_at_coverage(0x80112233u32, 0)).to_equal(0u32)
+
+        # 3x3 round dot: every row has 3 covered pixel centers ((±1)^2 + (±1)^2 = 2 <= 9 is false at corners? Wait: dy=±2, dx=±2 -> 4+4=8 <= 9! All 3 cols!)
+        # 4x4 round dot: corner dx=-3, dy=-3 -> 9+9=18 > 16, so top row clips corners -> [1, 2]!
+        val dot4 = border_dot_row_spans(4)
+        expect(dot4.len()).to_equal(8)
+        expect(dot4[0]).to_equal(1)
+        expect(dot4[1]).to_equal(2)
+        expect(dot4[2]).to_equal(0)
+        expect(dot4[3]).to_equal(4)
+
+describe "paint_primitives.spl: closed-path rounded dashed/dotted borders and styled arcs":
+    it "classifies rounded dash styles, solid-side bitmasks, and closed-loop dash/dot spans":
+        expect(_rounded_dash_style("dashed", "solid", "dashed", "solid")).to_equal("dashed")
+        expect(_rounded_dash_style("dotted", "dotted", "dotted", "dotted")).to_equal("dotted")
+        expect(_rounded_dash_style("dashed", "dotted", "solid", "solid")).to_equal("")
+        expect(_rounded_solid_sides("solid", "dashed", "solid", "dashed")).to_equal(5)
+
+        val spans_dash = border_rounded_dash_spans(24, 20, 2, [5, 5, 5, 5], false, 1)
+        val spans_dot = border_rounded_dash_spans(24, 20, 2, [5, 5, 5, 5], true, 0)
+        expect(spans_dash.len() > 0).to_equal(true)
+        expect(spans_dash.len() % 4).to_equal(0)
+        expect(spans_dot.len() > 0).to_equal(true)
+        expect(spans_dot.len() % 4).to_equal(0)
+
+        # Rejects degenerate radii where 2 * r <= t
+        expect(border_rounded_dash_spans(20, 20, 4, [2, 2, 2, 2], false, 0).len()).to_equal(0)
+
+    it "rasterizes double rounded rings, rounded dashed boxes, asymmetric rings, and per-corner styled arcs":
+        val clip = _full_clip(24, 24)
+        val c_red = 0xFFFF0000u32
+        val c_blue = 0xFF0000FFu32
+        val c_half = 0x8000FF00u32
+
+        # 1. Uniform double rounded border (t=3 >= 3 -> outer + inner ring)
+        val fb_double = fb_border_sides_styled_clip(
+            _mkfb(24, 24, 0u32), 24, 24, 2, 2, 20, 20,
+            3, 3, 3, 3, c_red, c_red, c_red, c_red,
+            "double", "double", "double", "double",
+            4, 4, 4, 4, clip
+        )
+        # Top midpoint x=12: row y=2 (outer stripe) painted, row y=3 (gap) 0, row y=4 (inner stripe) painted
+        expect(fb_double[2 * 24 + 12]).to_equal(c_red)
+        expect(fb_double[3 * 24 + 12]).to_equal(0u32)
+        expect(fb_double[4 * 24 + 12]).to_equal(c_red)
+
+        # 2. Uniform dashed rounded border (closed-loop spans path)
+        val fb_rdash = fb_border_sides_styled_clip(
+            _mkfb(24, 24, 0u32), 24, 24, 2, 2, 20, 20,
+            2, 2, 2, 2, c_red, c_blue, c_red, c_blue,
+            "dashed", "dashed", "dashed", "dashed",
+            5, 5, 5, 5, clip
+        )
+        expect(_count_nonzero(fb_rdash) > 0).to_equal(true)
+        expect(fb_rdash[12 * 24 + 12]).to_equal(0u32)
+
+        # 3. Asymmetric corner radii plain solid ring + translucent side blend
+        val fb_asym = fb_border_ring_per_corner_clip(
+            _mkfb(20, 20, 0xFFFFFFFFu32), 20, 20, 0, 0, 20, 20,
+            2, 2, 2, 2, c_half, c_red, c_blue, c_red,
+            6, 2, 4, 0, _full_clip(20, 20)
+        )
+        expect(fb_asym[0]).to_equal(0xFFFFFFFFu32)           # clipped outside TL radius=6
+        expect(fb_asym[19 * 20 + 0]).to_equal(0xFF7FFF7Fu32) # sharp BL corner diagonal tie -> translucent left side over white
+        expect(fb_asym[19 * 20 + 5]).to_equal(c_red)         # bottom horizontal side painted opaque red
+
+        # 4. Mixed styles (dashed + dotted + double + solid) with positive radii -> per-corner arc path
+        val fb_arcs = fb_border_sides_styled_clip(
+            _mkfb(24, 24, 0u32), 24, 24, 0, 0, 24, 24,
+            3, 3, 3, 3, c_red, c_blue, c_red, c_blue,
+            "dotted", "dashed", "double", "solid",
+            5, 5, 5, 5, clip
+        )
+        expect(_count_nonzero(fb_arcs) > 0).to_equal(true)
+        expect(fb_arcs[0]).to_equal(0u32)
+
+describe "paint_primitives.spl: background_gradient_layers and canvas_gradient_layers":
+    it "parses linear and radial background gradient layers and canvas root propagation":
+        val raw = "linear-gradient(90deg, #ff0000 0%, #0000ff 100%) 0px 0px / 50% 100% no-repeat, radial-gradient(circle, #ffffff 0%, #000000 100%) 0px 0px / 20px 20px repeat"
+        val layers = background_gradient_layers(raw, 0, 0, 100, 40, 16)
+        expect(layers.len()).to_equal(2)
+        expect(layers[0].radial).to_equal(false)
+        expect(layers[0].repeat_x).to_equal(false)
+        expect(layers[0].tile[2]).to_equal(50i64 * 1024i64)
+        expect(layers[1].radial).to_equal(true)
+        expect(layers[1].repeat_x).to_equal(true)
+
+        var html_node = mk_node("html", -1)
+        var st = renderer_default_style()
+        st.bg_layers_raw = raw
+        val canvas_layers = canvas_gradient_layers([html_node], [st], [0], [0], [100], [40], 0)
+        expect(canvas_layers.len()).to_equal(2)
+
+    it "computes Q10 radial gradient geometry for explicit px/%, swapped centers, and closest/farthest keywords":
+        val g_circle_px = radial_gradient_geometry_q10("radial-gradient(12.5px at 10px 15px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_circle_px[0]).to_equal(10240i64)
+        expect(g_circle_px[1]).to_equal(15360i64)
+        expect(g_circle_px[2]).to_equal(12800i64)
+        expect(g_circle_px[3]).to_equal(12800i64)
+
+        val g_ellipse_swap = radial_gradient_geometry_q10("radial-gradient(ellipse 20px 50% at top 8px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_ellipse_swap[0]).to_equal(8192i64)
+        expect(g_ellipse_swap[1]).to_equal(0i64)
+        expect(g_ellipse_swap[2]).to_equal(20480i64)
+        expect(g_ellipse_swap[3]).to_equal(40960i64)
+
+        val g_cs = radial_gradient_geometry_q10("radial-gradient(circle closest-side at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_cs[2]).to_equal(10240i64)
+        val g_fs = radial_gradient_geometry_q10("radial-gradient(circle farthest-side at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_fs[2]).to_equal(92160i64)
+        val g_cc = radial_gradient_geometry_q10("radial-gradient(circle closest-corner at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_cc[2] > 20480i64).to_equal(true)
+
+        val g_ecs = radial_gradient_geometry_q10("radial-gradient(ellipse closest-side at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_ecs[2]).to_equal(10240i64)
+        expect(g_ecs[3]).to_equal(20480i64)
+        val g_efs = radial_gradient_geometry_q10("radial-gradient(ellipse farthest-side at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_efs[2]).to_equal(92160i64)
+        expect(g_efs[3]).to_equal(61440i64)
+        val g_ecc = radial_gradient_geometry_q10("radial-gradient(ellipse closest-corner at 10px 20px, #fff, #000)", 0, 0, 100, 80)
+        expect(g_ecc[2] > 10240i64).to_equal(true)
+
+describe "paint_primitives.spl: TTF face resolution and AA glyph rasterization":
+    it "resolves serif/sans TTF ascent and baseline metrics and paints AA glyphs into a clipped framebuffer":
+        expect(fb_text_ttf_ascent_px(0, "", "serif", false, false)).to_equal(0)
+        val asc16 = fb_text_ttf_ascent_px(16, "", "serif", false, false)
+        expect(asc16 > 8).to_equal(true)
+        val base_y = fb_text_ttf_line_baseline_y(4, 20, 16, "", "serif", false, false)
+        expect(base_y > 10).to_equal(true)
+
+        if fb_text_ttf_available("", "serif", false, false):
+            val fb_ttf = fb_text_ttf_aa_clip_range(
+                _mkfb(32, 24, 0xFFFFFFFFu32), 32, 24, 2, base_y,
+                "Hi", 0, 2, 0xFF000000u32, 16,
+                "", "serif", false, false, _full_clip(32, 24)
+            )
+            var nonwhite = 0
+            for px in fb_ttf:
+                if px != 0xFFFFFFFFu32:
+                    nonwhite = nonwhite + 1
+            expect(nonwhite > 0).to_equal(true)

@@ -1,7 +1,7 @@
 # Stage 3: the post-parse module-surface window emits no progress receipts
 
 - **Date:** 2026-08-17
-- **Status:** OPEN — receipts half **FIXED in-tree** (relocated to
+- **Status:** VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: positive & poisoned-parse negative surface-window receipt specs verified; awaiting >8 GiB Stage-3 self-host replay to measure ~30-min sub-step cost (receipts half **FIXED in-tree**, relocated to
   `driver_source_parse_retained.spl`; confirmed present 2026-11-11 lane boot14). Underlying
   ~30-minute cost root-cause **BLOCKED (stage-chain probe)** — naming the sub-step requires a
   stage-3 run (not runnable on this Windows host — known native-build hang on the success path).
@@ -144,3 +144,11 @@ Verdict: **needs-artifact:stage3 (cost half)**. Left open. No admitted Stage 3 o
 The receipts half remains in tree.
 
 Artifact needed to settle this record: a receipted Stage 3 log carrying the driver_source_parse_retained.spl receipts, to name the costly sub-step.
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified live emission of ordered `surface_build`, `surface_alias`, and `surface_freeze` progress events in `src/compiler/80.driver/driver_source_parse_retained.spl` and `HirLower` / `ManifestWrite` execution-metrics span mapping in `driver_log_helpers.spl`.
+- Repaired `test/01_unit/check/native_build_phase_profile_launch_contract_spec.spl` (`2/2 PASS`) and added/executed distinct positive + negative unit specs under `MemoryMax=8G`:
+  - Reproducer: `test/01_unit/compiler/driver/stage3_post_parse_surface_receipts_reproducer_spec.spl` (`1/1 PASS`, `rss_kib=2705500..2744064`, `peak_kib=2754484`, `swap_kib=0`).
+  - Prevention (poisoned-parse negative & sentinel bounds): `test/01_unit/compiler/driver/stage3_post_parse_surface_no_progress_prevention_spec.spl` (`2/2 PASS`).
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting full-closure Stage-3 self-host replay with `SIMPLE_COMPILER_PHASE_PROFILE=1` to measure `dt_ms` across the 600+ module surface window (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.
