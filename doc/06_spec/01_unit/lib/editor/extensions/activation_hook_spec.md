@@ -147,6 +147,46 @@ expect(_activation_order).to_equal(["hook-first", "hook-second", "hook-third", "
 
 </details>
 
+#### counts exact and wildcard context subscriptions once across owner changes
+
+Verify exact and wildcard context counts without duplicates. Replace one
+owner's selectors after the other deactivates and confirm only the new
+topic retains a subscriber.
+
+<details>
+<summary>Executable SSpec</summary>
+
+```simple
+step("subscribe exact and wildcard contexts to the same topic")
+var host = ExtensionHost.new()
+var exact = hook_demo_manifest()
+exact.name = "context-exact"
+exact.activation_events = ["doc.saved", "doc.saved"]
+var wildcard = hook_demo_manifest()
+wildcard.name = "context-wild"
+wildcard.activation_events = ["*", "doc.saved"]
+host.register_manifest(exact, "<exact>")
+host.register_manifest(wildcard, "<wild>")
+expect(host.activate(exact.name)).to_equal(true)
+expect(host.activate(wildcard.name)).to_equal(true)
+expect(host.emit_event("doc.saved", "payload")).to_equal(2)
+expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+
+step("promote a context to wildcard, deactivate one owner and replace the other")
+expect(host.subscribe(exact.name, "*")).to_equal(true)
+expect(host.subscribe(exact.name, "*")).to_equal(true)
+expect(host.emit_event("doc.saved", "payload")).to_equal(2)
+expect(host.emit_event("*", "payload")).to_equal(2)
+expect(host.deactivate(wildcard.name)).to_equal(true)
+expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+exact.activation_events = ["doc.changed"]
+host.register_manifest(exact, "<replacement>")
+expect(host.emit_event("doc.saved", "payload")).to_equal(0)
+expect(host.emit_event("doc.changed", "payload")).to_equal(1)
+```
+
+</details>
+
 #### keeps failed activation unpublished and permits retry after hook replacement
 
 - Register a command handler and a hook that refuses preparation. Invoke the command through lazy activation.

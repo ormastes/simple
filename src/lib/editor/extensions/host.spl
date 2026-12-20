@@ -74,6 +74,7 @@ class ExtensionHost:
     language_index: LanguageIndex
     debug_adapter_registry: [ExtensionDebugAdapterEntry]
     context_registry: [ExtensionContextEntry]
+    context_subscriber_counts: Dict<text, i64>
     event_log: [ExtensionEventRecord]
     event_log_next: i64
     invocation_queue: [ExtensionCommandInvocation]
@@ -230,6 +231,7 @@ impl ExtensionHost:
             language_index: LanguageIndex.new(),
             debug_adapter_registry: [],
             context_registry: [],
+            context_subscriber_counts: {},
             event_log: [],
             event_log_next: 0,
             invocation_queue: [],
@@ -570,10 +572,9 @@ impl ExtensionHost:
         d
 
     me emit_event(event: text, payload: text) -> i64:
-        var delivered = 0
-        for entry in me.context_registry:
-            if extension_context_is_subscribed(entry.context, event):
-                delivered = delivered + 1
+        var delivered = me._context_subscriber_count("*")
+        if event != "*":
+            delivered = delivered + me._context_subscriber_count(event)
         delivered = delivered + me.listeners.deliver(event, payload)
         # Event topics can come from extensions. Bound retained topic text
         # independently of delivery and keep only the size of the payload.
@@ -595,8 +596,13 @@ impl ExtensionHost:
         while i < me.context_registry.len():
             if me.context_registry[i].extension_name == extension_name:
                 var entry = me.context_registry[i]
-                entry.context = extension_context_subscribe(entry.context, event)
-                me.context_registry[i] = entry
+                val previous = entry.context
+                val updated = extension_context_subscribe(previous, event)
+                if updated.subscriptions.len() != previous.subscriptions.len():
+                    me._adjust_context_subscriptions(previous, -1)
+                    me._adjust_context_subscriptions(updated, 1)
+                    entry.context = updated
+                    me.context_registry[i] = entry
                 return true
             i = i + 1
         false
@@ -1098,6 +1104,7 @@ impl ExtensionHost:
         var ctx = extension_context_new(path, manifest.name)
         for activation_event in manifest.activation_events:
             ctx = extension_context_subscribe(ctx, activation_event)
+        me._adjust_context_subscriptions(ctx, 1)
         me.context_registry.push(ExtensionContextEntry(
             extension_name: manifest.name,
             context: ctx
@@ -1217,10 +1224,32 @@ impl ExtensionHost:
                 return context_when_eval(command.when, me.context_keys)
         true
 
+    fn _context_subscriber_count(event: text) -> i64:
+        if me.context_subscriber_counts.contains_key(event):
+            return me.context_subscriber_counts[event]
+        0
+
+    me _adjust_context_subscriber_count(event: text, delta: i64):
+        val count = me._context_subscriber_count(event) + delta
+        if count == 0:
+            me.context_subscriber_counts = me.context_subscriber_counts.remove(event)
+        else:
+            me.context_subscriber_counts[event] = count
+
+    me _adjust_context_subscriptions(ctx: ExtensionContext, delta: i64):
+        # A wildcard context contributes once, even if it also names a topic.
+        if ctx.subscriptions.contains("*"):
+            me._adjust_context_subscriber_count("*", delta)
+            return
+        for event in ctx.subscriptions:
+            me._adjust_context_subscriber_count(event, delta)
+
     me _unregister_context(name: text):
         var new_contexts: [ExtensionContextEntry] = []
         for entry in me.context_registry:
-            if entry.extension_name != name:
+            if entry.extension_name == name:
+                me._adjust_context_subscriptions(entry.context, -1)
+            else:
                 new_contexts.push(entry)
         me.context_registry = new_contexts
 
