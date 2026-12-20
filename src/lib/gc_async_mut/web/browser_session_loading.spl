@@ -1540,12 +1540,7 @@ impl BrowserSession:
         # pushState/replaceState from a load-time script moved the URL but
         # not the document: commit the load entry under its own URL, then
         # apply the queued calls as same-document entries.
-        var load_history_ops = false
-        if val Some(history_state) = self.runtime_state:
-            if self._queued_history_op_count(history_state) > 0:
-                load_history_ops = true
-                self.current_url = load.document_url
-                self.document_url = load.document_url
+        val load_history_ops = self._take_load_history_ops(load.document_url)
         if not load_history_ops and self._is_load_fragment_navigation(load.document_url):
             load_fragment_url = self.current_url
             self.current_url = load.document_url
@@ -1570,12 +1565,34 @@ impl BrowserSession:
         if load_fragment_url != "":
             self._commit_load_fragment(load_fragment_url)
         if load_history_ops:
-            if val Some(history_state) = self.runtime_state:
-                val _applied = self._apply_queued_history_ops(history_state)
+            self._replay_load_history_ops()
         self._trace_guest("finalize load done")
+
+    me _take_load_history_ops(load_url: text) -> bool:
+        """pushState/replaceState from a load-time script moved the URL (and
+        document URL) but not the document: point both back at the load URL
+        so the load entry commits under it; the queued calls replay after.
+        A real navigation after them (only the URL moved) drops them."""
+        if val Some(history_state) = self.runtime_state:
+            if self._queued_history_op_count(history_state) > 0:
+                if self.current_url == self.document_url:
+                    self.current_url = load_url
+                    self.document_url = load_url
+                    return true
+                self._clear_queued_history_ops(history_state)
+        false
+
+    me _replay_load_history_ops():
+        if val Some(history_state) = self.runtime_state:
+            val _applied = self._apply_queued_history_ops(history_state)
+            # No later call of this turn reads the marker: clear it.
+            history_state.runtime.set_host_property(
+                history_state.history_id, "__simple_prior_state", JsValue.Undefined
+            )
 
     me _finalize_stopped_load(load: BrowserLoadState):
         """Keep the document and resources completed before Stop was pressed."""
+        val load_history_ops = self._take_load_history_ops(load.document_url)
         if self.current_url != load.document_url:
             return
         self._commit_load_style_html(load.stylesheet_html())
@@ -1591,6 +1608,8 @@ impl BrowserSession:
             load.request_method, load.request_body, load.request_content_type
         )
         self._replace_warnings(load.warnings)
+        if load_history_ops:
+            self._replay_load_history_ops()
 
     me _apply_response_headers(
         headers: text, response_url: text, accept_cookies: bool = true,

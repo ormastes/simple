@@ -93,6 +93,11 @@ describe "JS History API":
             "history.pushState('n', '', '/n'); String(history.length)")).to_equal("2")
         expect(session.history.len()).to_equal(2)
 
+        step("a blocked cross-origin pushState leaves the length as it was")
+        expect(_eval_text(session, "history.pushState('x', '', 'https://evil.test/x'); 'ok'")).to_equal("ok")
+        expect(session.current_url).to_equal("https://app.test/n")
+        expect(_eval_text(session, "String(history.length)")).to_equal("2")
+
     it "reloads the current entry on history.go(0)":
         var session = _open_with_three_pushes()
         step("go(0) on an https entry issues a network reload of that entry")
@@ -174,3 +179,35 @@ describe "JS History API":
         expect(_eval_text(session, "window.marker")).to_equal("kept")
         expect(_eval_text(session, "JSON.stringify(history.state)")).to_equal("{{\"boot\":1}}")
         expect(_eval_text(session, "seen.join('|')")).to_equal("dcl:/inbox|load:/inbox")
+
+    it "keeps load-time history calls across a network script and yields to a real navigation":
+        step("inline pushState, then a network script: the load still commits the entry")
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://app.test/shell",
+            "<html><body><p>shell-body</p>" +
+            "<script>history.pushState({{ v: 1 }}, '', '/route');</script>" +
+            "<script src=\"https://app.test/app.js\"></script></body></html>"
+        ).is_ok()).to_equal(true)
+        val script_request = session.take_pending_request().unwrap()
+        expect(script_request.url).to_equal("https://app.test/app.js")
+        expect(session.commit_network_response(BrowserResponse.create(
+            script_request.id, "script", script_request.url,
+            200, "Content-Type: application/javascript",
+            "window.fromNet = location.pathname;", ""
+        )).is_ok()).to_equal(true)
+        expect(session.is_loading).to_equal(false)
+        expect(session.has_pending_requests()).to_equal(false)
+        expect(session.current_url).to_equal("https://app.test/route")
+        expect(session.history.len()).to_equal(2)
+        expect(_eval_text(session, "window.fromNet + ':' + history.length")).to_equal("/route:2")
+
+        step("replaceState then location.assign during load: the navigation wins")
+        var redirected = BrowserSession.new()
+        expect(redirected.open_html(
+            "https://app.test/start",
+            "<html><body><script>history.replaceState({{ s: 1 }}, '');</script>" +
+            "<script>location.assign('/login');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        val login_request = redirected.take_pending_request().unwrap()
+        expect(login_request.url).to_equal("https://app.test/login")
