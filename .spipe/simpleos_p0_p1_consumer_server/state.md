@@ -31,12 +31,22 @@ Complete SimpleOS P0–P1 hardware foundation, professional consumer desktop, an
 - **Final reviewer:** Planning model checkpoint between every wave.
 
 ## Wave Checklist
-- [x] Wave 1: SPipe Phase 1–4 + F02 + §5.1 + §7 + F03 + SSpec + docgen + PR
-- [ ] Wave 2: F04 + C11
+- [x] Wave 1: SPipe Phase 1–4 + F02 + §5.1 + §7 + F03 + SSpec + docgen + PR #18696 (merged `a3cc456b04f`)
+- [x] Wave 2: F04 + C11 (GPT multi-part/backup fallback, mount-by-identity, installer replug/cut-points, 13 NVFS extensions wired, 5-phase `nvfs_check` walker, resize preview & quotas)
 - [ ] Wave 3: F05 + F06 + F07 + F08/C12/S14
 - [ ] Wave 4: §5.2 + §6 + D01–D03 + D11–D16
 - [ ] Wave 5: S01 + S11–S14 + C13
 - [ ] Wave 6: Q01–Q08 qualification + QEMU regressions + honest blocked rows + report
+
+## Wave 2 Verification Receipts (seed-interpreter diagnostic on thor aarch64-unknown-linux-gnu)
+- `mount_identity_spec.spl`: 2/2 PASS
+- `usb_installer_durability_spec.spl`: 3/3 PASS
+- `nvfs_extensions_wired_spec.spl`: 2/2 PASS
+- `nvfs_check_walker_spec.spl`: 3/3 PASS
+- `volume_quota_service_spec.spl`: 2/2 PASS
+- `simpleos_p0_p1_storage_nvfs_spec.spl`: 2/2 PASS
+- Regressions: `gpt_partition_spec.spl` (8/8), `nvfs_check_test.spl` (3/3), `extension_test.spl` (5/5), `usb_installer_layout_spec.spl` (2/2)
+- `spipe-docgen`: `Complete documentation: 1/1 (100%), Stubs: 0/1 (0%)` (`doc/06_spec/03_system/os/simpleos/feature/simpleos_p0_p1_storage_nvfs_spec.md`)
 
 ## Phase Checklist
 - [x] 1-dev

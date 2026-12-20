@@ -1,0 +1,136 @@
+# Partition Resize Preview, Logical Volumes & Quotas (C11)
+#
+# Provides safe pre-flight checks for partition resizing and enforces hard
+# byte quotas on logical volumes and principals.
+
+use std.fs_driver.gpt_partition.{GptPartition}
+
+struct PartitionResizePreview:
+    part_index: u32
+    current_sectors: u64
+    requested_sectors: u64
+    min_used_sectors: u64
+    safe_to_apply: bool
+    reason: text
+
+fn preview_partition_resize(
+    part: GptPartition,
+    next_part_first_lba: u64,
+    last_usable_lba: u64,
+    used_sectors: u64,
+    requested_sectors: u64
+) -> PartitionResizePreview:
+    """Validate a proposed partition resize without touching media."""
+    val current = if part.last_lba >= part.first_lba: part.last_lba - part.first_lba + 1u64 else: 0u64
+    if requested_sectors == 0u64:
+        return PartitionResizePreview(
+            part_index: part.index, current_sectors: current, requested_sectors: requested_sectors,
+            min_used_sectors: used_sectors, safe_to_apply: false, reason: "requested-size-zero"
+        )
+    if requested_sectors < used_sectors:
+        return PartitionResizePreview(
+            part_index: part.index, current_sectors: current, requested_sectors: requested_sectors,
+            min_used_sectors: used_sectors, safe_to_apply: false, reason: "shrink-below-used-sectors"
+        )
+    val new_last_lba = part.first_lba + requested_sectors - 1u64
+    if new_last_lba > last_usable_lba:
+        return PartitionResizePreview(
+            part_index: part.index, current_sectors: current, requested_sectors: requested_sectors,
+            min_used_sectors: used_sectors, safe_to_apply: false, reason: "exceeds-last-usable-lba"
+        )
+    if next_part_first_lba > 0u64 and new_last_lba >= next_part_first_lba:
+        return PartitionResizePreview(
+            part_index: part.index, current_sectors: current, requested_sectors: requested_sectors,
+            min_used_sectors: used_sectors, safe_to_apply: false, reason: "overlaps-next-partition"
+        )
+    PartitionResizePreview(
+        part_index: part.index, current_sectors: current, requested_sectors: requested_sectors,
+        min_used_sectors: used_sectors, safe_to_apply: true, reason: "ok"
+    )
+
+struct LogicalVolume:
+    name: text
+    size_bytes: u64
+    used_bytes: u64
+    hard_quota_bytes: u64
+
+class VolumeQuotaService:
+    volumes: [LogicalVolume]
+
+    fn _find_idx(name: text) -> i64:
+        var i: i64 = 0
+        while i < self.volumes.len():
+            if self.volumes[i].name == name:
+                return i
+            i = i + 1
+        -1
+
+    me create_volume(name: text, size_bytes: u64) -> Result<bool, text>:
+        if name == "" or size_bytes == 0u64:
+            return Err("invalid-volume-spec")
+        if self._find_idx(name) >= 0:
+            return Err("volume-already-exists")
+        self.volumes.push(LogicalVolume(
+            name: name,
+            size_bytes: size_bytes,
+            used_bytes: 0u64,
+            hard_quota_bytes: size_bytes
+        ))
+        Ok(true)
+
+    me set_quota(name: text, hard_quota_bytes: u64) -> Result<bool, text>:
+        val idx = self._find_idx(name)
+        if idx < 0:
+            return Err("volume-not-found")
+        if hard_quota_bytes == 0u64:
+            return Err("invalid-quota")
+        var v = self.volumes[idx]
+        if hard_quota_bytes < v.used_bytes:
+            return Err("quota-below-used-bytes")
+        v.hard_quota_bytes = hard_quota_bytes
+        self.volumes[idx] = v
+        Ok(true)
+
+    me resize_volume(name: text, new_size_bytes: u64) -> Result<bool, text>:
+        val idx = self._find_idx(name)
+        if idx < 0:
+            return Err("volume-not-found")
+        var v = self.volumes[idx]
+        if new_size_bytes < v.used_bytes:
+            return Err("shrink-below-used-bytes")
+        v.size_bytes = new_size_bytes
+        if v.hard_quota_bytes > new_size_bytes:
+            v.hard_quota_bytes = new_size_bytes
+        self.volumes[idx] = v
+        Ok(true)
+
+    me consume_bytes(name: text, delta: u64) -> Result<u64, text>:
+        val idx = self._find_idx(name)
+        if idx < 0:
+            return Err("volume-not-found")
+        var v = self.volumes[idx]
+        val next_used = v.used_bytes + delta
+        if next_used > v.hard_quota_bytes or next_used > v.size_bytes:
+            return Err("quota-exceeded")
+        v.used_bytes = next_used
+        self.volumes[idx] = v
+        Ok(next_used)
+
+    me release_bytes(name: text, delta: u64) -> Result<u64, text>:
+        val idx = self._find_idx(name)
+        if idx < 0:
+            return Err("volume-not-found")
+        var v = self.volumes[idx]
+        v.used_bytes = if delta >= v.used_bytes: 0u64 else: v.used_bytes - delta
+        self.volumes[idx] = v
+        Ok(v.used_bytes)
+
+    fn get_volume(name: text) -> Result<LogicalVolume, text>:
+        val idx = self._find_idx(name)
+        if idx < 0:
+            return Err("volume-not-found")
+        Ok(self.volumes[idx])
+
+impl VolumeQuotaService:
+    static fn create() -> VolumeQuotaService:
+        VolumeQuotaService(volumes: [])
