@@ -20,6 +20,19 @@ spec.loader.exec_module(gate)
 run = subprocess.run
 
 
+def fixture_git(root, *args):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return run(["git", "-C", root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "-c", "core.autocrlf=false", *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+
+def commit_fixture(root):
+    fixture_git(root, "add", "-f", ".")
+    fixture_git(root, "commit", "-qm", "Synthetic queue sources")
+    return fixture_git(root, "rev-parse", "HEAD")
+
+
 class FocusedOracle(unittest.TestCase):
     def simulate_compile(self, argv, env, stdout, stderr):
         self.assertEqual(env["SIMPLE_NO_STUB_FALLBACK"], "1")
@@ -80,11 +93,12 @@ class FocusedOracle(unittest.TestCase):
     def exercise(self, case):
         self.case, self.compiled = case, []
         hello = gate.helper("hello-sanity-buildrunner")
-        matrix = gate.helper("hello-sanity-matrix")
-        host = gate.helper("check-spipe-managed-host", gate.SCRIPT.parent)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            for item in [gate.GUARD, gate.SCRIPT, gate.FIXTURE, *gate.API_INPUTS]:
+            for item in [gate.GUARD, gate.SCRIPT, gate.FIXTURE, *gate.API_INPUTS,
+                         gate.SCRIPT.with_name("git_input_verifier.py"),
+                         Path("scripts/bootstrap/hello-sanity-buildrunner.py"),
+                         Path("scripts/bootstrap/hello-sanity-matrix.py")]:
                 (root / item).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(item, root / item)
             for item in [*hello.RUNTIME_EXTERNAL_HEADERS, "src/lib/io_runtime.spl", "src/runtime/core.c",
@@ -100,16 +114,15 @@ class FocusedOracle(unittest.TestCase):
             (root / "runtime/libsimple_native_all.a").touch()
             results = root / "results"
             results.mkdir()
-            args = SimpleNamespace(case=case, results_root=results, source_commit="a" * 40,
+            fixture_git(root, "init", "-q", "--object-format=sha1")
+            args = SimpleNamespace(case=case, results_root=results, source_commit=commit_fixture(root),
                                    compiler=root / "compiler.bin", runner=root / "runner", writer=root / "writer",
                                    compiler_sha256=hello.matrix_digest(root / "compiler.bin"), template=root / "template",
                                    runtime=root / "runtime", memory_bytes=1024)
 
             def manager(argv, **kw):
-                if argv[0] == "sh":
+                if argv[0] == "sh" or "--no-replace-objects" in argv:
                     return run(argv, **kw)
-                if "rev-parse" in argv:
-                    return subprocess.CompletedProcess(argv, 0, stdout=args.source_commit)
                 if argv[0] == args.writer:
                     self.assertTrue((argv[4] / "runtime/deps/libspl_hosted_runtime.rlib").is_file())
                     self.assertFalse((argv[4] / "runtime/libsimple_native_all.a").exists())
@@ -133,11 +146,9 @@ class FocusedOracle(unittest.TestCase):
                     self.assertEqual(argv[1], "verify")
                 return subprocess.CompletedProcess(argv, 0, stdout=b"builder: verified tasks=1\n")
 
-            with contextlib.chdir(root), patch.object(gate, "helper", side_effect=[hello, matrix, host]), \
-                    patch.object(host, "verify_git_inputs") as verify_git, patch.object(subprocess, "run", manager), \
+            with contextlib.chdir(root), patch.object(subprocess, "run", manager), \
                     contextlib.redirect_stdout(io.StringIO()):
                 gate.managed(args)
-                verify_git.assert_called_once()
             self.assertEqual(tuple(self.compiled), gate.FOCUS[case])
             evidence, = results.glob("typed-queue.*")
             identity = (evidence / "identity.sdn").read_text()
@@ -164,6 +175,32 @@ class FocusedOracle(unittest.TestCase):
                             archive.writestr(name, payload)
                     with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                         gate.verify_focused(root / "bad.zip", case, stage, Path(dest))
+
+    def test_exact_git_inputs(self):
+        verifier = gate.helper("git_input_verifier", gate.SCRIPT.parent)
+        git = Path(shutil.which("git")).resolve()
+        digest = gate.helper("hello-sanity-buildrunner").matrix_digest(git)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fixture_git(root, "init", "-q", "--object-format=sha1")
+            source = root / "entry.spl"
+            source.write_bytes(b"original\n")
+            original = commit_fixture(root)
+            source.write_bytes(b"replacement\n")
+            replacement = commit_fixture(root)
+            fixture_git(root, "replace", original, replacement)
+
+            def verify(revision, name="entry.spl", **kwargs):
+                verifier.verify_git_inputs(root, revision, root, [name], git, digest, **kwargs)
+
+            with patch.dict(os.environ, GIT_DIR=str(root / "absent")):
+                verify(replacement, require_head=True)
+            with self.assertRaisesRegex(ValueError, "checkout differs"):
+                verify(original, require_head=True)
+            with self.assertRaisesRegex(ValueError, "staged source differs"):
+                verify(original)
+            with self.assertRaisesRegex(ValueError, "no tracked source"):
+                verify(replacement, "untracked.spl")
 
     def test_private_native_caches(self):
         with tempfile.TemporaryDirectory() as tmp:
