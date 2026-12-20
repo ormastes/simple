@@ -54,6 +54,18 @@ use std.nogc_sync_mut.io.metal_sffi.{metal_sffi_is_available, metal_sffi_init, m
 # provider is reported by symbol instead of a bare "incomplete ABI".
 var _gui_missing_symbols: [text] = []
 
+fn _gui_renderer_resolve_opt(lib: DynLib, name: text) -> i64:
+    val result = unsafe(capabilities: [ffi, raw_ptr]):
+        lib.sym_checked(name)
+    match result:
+        case Ok(symbol): symbol
+        case Err(_): 0
+
+fn _gui_pack_i32_pair(a: i64, b: i64) -> i64:
+    val hi = (a & 0xFFFFFFFF) << 32
+    val lo = b & 0xFFFFFFFF
+    hi | lo
+
 fn _gui_renderer_resolve(lib: DynLib, name: text) -> i64:
     val result = unsafe(capabilities: [ffi, raw_ptr]):
         lib.sym_checked(name)
@@ -138,6 +150,13 @@ class GuiRenderer:
     fp_window_free: i64
     fp_loop_window_count: i64
     fp_loop_free: i64
+    fp_set_decorations: i64 = 0
+    fp_drag: i64 = 0
+    fp_drag_resize: i64 = 0
+    fp_set_minimized: i64 = 0
+    fp_set_maximized: i64 = 0
+    fp_is_maximized: i64 = 0
+    fp_stage_blit_rect: i64 = 0
 
 struct _GuiCallLease:
     library: DynLib
@@ -214,6 +233,7 @@ fn gui_renderer_lib_candidates() -> [text]:
     out.push("build/sffi/libspl_winit.dylib")
     out.push("build/sffi/libspl_winit.so")
     out.push("build/sffi/libspl_winit.dll")
+    out.push("build/sffi/spl_winit.dll")
     out
 
 impl GuiRenderer:
@@ -324,11 +344,18 @@ impl GuiRenderer:
             return nil
         # Optional accessors, resolved after the mandatory-ABI check so an old
         # provider without them is not reported as missing a mandatory symbol.
-        val fp_scale_milli = _gui_renderer_resolve(l, "rt_winit_window_scale_factor_milli")
-        val fp_key_shifted = _gui_renderer_resolve(l, "rt_winit_event_key_shifted")
-        val fp_text_len = _gui_renderer_resolve(l, "rt_winit_event_text_len")
-        val fp_text_byte = _gui_renderer_resolve(l, "rt_winit_event_text_byte")
-        val fp_surface_window = _gui_renderer_resolve(l, "rt_winit_window_surface_window")
+        val fp_scale_milli = _gui_renderer_resolve_opt(l, "rt_winit_window_scale_factor_milli")
+        val fp_key_shifted = _gui_renderer_resolve_opt(l, "rt_winit_event_key_shifted")
+        val fp_text_len = _gui_renderer_resolve_opt(l, "rt_winit_event_text_len")
+        val fp_text_byte = _gui_renderer_resolve_opt(l, "rt_winit_event_text_byte")
+        val fp_surface_window = _gui_renderer_resolve_opt(l, "rt_winit_window_surface_window")
+        val fp_set_decorations = _gui_renderer_resolve_opt(l, "spl_winit_window_set_decorations")
+        val fp_drag = _gui_renderer_resolve_opt(l, "spl_winit_window_drag")
+        val fp_drag_resize = _gui_renderer_resolve_opt(l, "spl_winit_window_drag_resize")
+        val fp_set_minimized = _gui_renderer_resolve_opt(l, "spl_winit_window_set_minimized")
+        val fp_set_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_set_maximized")
+        val fp_is_maximized = _gui_renderer_resolve_opt(l, "spl_winit_window_is_maximized")
+        val fp_stage_blit_rect = _gui_renderer_resolve_opt(l, "spl_winit_window_stage_blit_rect")
         dbg_stage("gui", "winit_event_loop_create_start")
         # One retained mapping use keeps both native objects' destructors
         # callable even if a copied DynLib alias retires the mapping.
@@ -404,7 +431,14 @@ impl GuiRenderer:
             fp_event_free: fp_event_free,
             fp_window_free: fp_window_free,
             fp_loop_window_count: fp_loop_window_count,
-            fp_loop_free: fp_loop_free
+            fp_loop_free: fp_loop_free,
+            fp_set_decorations: fp_set_decorations,
+            fp_drag: fp_drag,
+            fp_drag_resize: fp_drag_resize,
+            fp_set_minimized: fp_set_minimized,
+            fp_set_maximized: fp_set_maximized,
+            fp_is_maximized: fp_is_maximized,
+            fp_stage_blit_rect: fp_stage_blit_rect
         )
 
     # Provenance label for honest evidence trails.
@@ -668,6 +702,139 @@ impl GuiRenderer:
         val presented = spl_wffi_call_i64(self.fp_present, [self.win, w, h], 3) == 1
         _gui_end_call(lease.?)
         presented
+
+    @unsafe(reason: "blits a sub-rectangle from a validated raw pixel buffer into window staging", capabilities: [ffi, raw_ptr])
+    me stage_blit_rect(dst_x: i64, dst_y: i64, src_w: i64, src_h: i64, rect_x: i64, rect_y: i64, rect_w: i64, rect_h: i64, pixels_ptr: i64) -> bool:
+        if self.win == 0 or self.fp_stage_blit_rect == 0 or pixels_ptr == 0 or src_w <= 0 or src_h <= 0 or rect_w <= 0 or rect_h <= 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val dst_xy = _gui_pack_i32_pair(dst_x, dst_y)
+        val src_wh = _gui_pack_i32_pair(src_w, src_h)
+        val rect_xy = _gui_pack_i32_pair(rect_x, rect_y)
+        val rect_wh = _gui_pack_i32_pair(rect_w, rect_h)
+        val ok = spl_wffi_call_i64(self.fp_stage_blit_rect, [self.win, dst_xy, src_wh, rect_xy, rect_wh, pixels_ptr], 6) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "toggles OS window decorations on the live winit handle", capabilities: [ffi, raw_ptr])
+    me set_decorations(decorated: bool) -> bool:
+        if self.win == 0 or self.fp_set_decorations == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val arg: i64 = if decorated: 1 else: 0
+        val ok = spl_wffi_call_i64(self.fp_set_decorations, [self.win, arg], 2) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "initiates native OS window drag move on the live winit handle", capabilities: [ffi, raw_ptr])
+    me drag_window() -> bool:
+        if self.win == 0 or self.fp_drag == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ok = spl_wffi_call_i64(self.fp_drag, [self.win], 1) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "initiates native OS window edge/corner drag resize on the live winit handle", capabilities: [ffi, raw_ptr])
+    me drag_resize_window(direction: i64) -> bool:
+        if self.win == 0 or self.fp_drag_resize == 0 or direction < 1 or direction > 8:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val ok = spl_wffi_call_i64(self.fp_drag_resize, [self.win, direction], 2) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "minimizes or restores the native OS window handle", capabilities: [ffi, raw_ptr])
+    me set_minimized(minimized: bool) -> bool:
+        if self.win == 0 or self.fp_set_minimized == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val arg: i64 = if minimized: 1 else: 0
+        val ok = spl_wffi_call_i64(self.fp_set_minimized, [self.win, arg], 2) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "maximizes or restores the native OS window handle", capabilities: [ffi, raw_ptr])
+    me set_maximized(maximized: bool) -> bool:
+        if self.win == 0 or self.fp_set_maximized == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val arg: i64 = if maximized: 1 else: 0
+        val ok = spl_wffi_call_i64(self.fp_set_maximized, [self.win, arg], 2) == 1
+        _gui_end_call(lease.?)
+        ok
+
+    @unsafe(reason: "reads native OS window maximized state", capabilities: [ffi, raw_ptr])
+    fn is_maximized() -> bool:
+        if self.win == 0 or self.fp_is_maximized == 0:
+            return false
+        val lease = _gui_begin_call(self)
+        if lease.is_none():
+            return false
+        val res = spl_wffi_call_i64(self.fp_is_maximized, [self.win], 1) == 1
+        _gui_end_call(lease.?)
+        res
+
+    fn scale_pointer_to_surface(ev_x: f64, ev_y: f64, surf_w: i64, surf_h: i64) -> [i64]:
+        if surf_w <= 0 or surf_h <= 0:
+            return [0, 0]
+        var real_w: i64 = self.width
+        var real_h: i64 = self.height
+        if self.win > 0:
+            val sz = self.inner_size()
+            if sz.len() >= 2 and sz[0] > 0 and sz[1] > 0:
+                real_w = sz[0]
+                real_h = sz[1]
+        if real_w <= 0 or real_h <= 0:
+            real_w = surf_w
+            real_h = surf_h
+        val sx = ((ev_x * surf_w.to_f64()) / real_w.to_f64() + 0.5) as i64
+        val sy = ((ev_y * surf_h.to_f64()) / real_h.to_f64() + 0.5) as i64
+        val cx = if sx < 0: 0 elif sx >= surf_w: surf_w - 1 else: sx
+        val cy = if sy < 0: 0 elif sy >= surf_h: surf_h - 1 else: sy
+        [cx, cy]
+
+    fn hit_test_resize_edge(px: i64, py: i64, surf_w: i64, surf_h: i64, border: i64) -> i64:
+        if border <= 0 or surf_w <= 0 or surf_h <= 0:
+            return 0
+        if px < 0 or py < 0 or px >= surf_w or py >= surf_h:
+            return 0
+        # Top-right CSD window controls (- [] x) must never be stolen by edge resize.
+        if py >= 0 and py <= 36 and px >= surf_w - 132 and px <= surf_w:
+            return 0
+        val on_left = px < border
+        val on_right = px >= surf_w - border
+        val on_top = py < border
+        val on_bottom = py >= surf_h - border
+        if on_top and on_right:
+            return 5
+        if on_top and on_left:
+            return 6
+        if on_bottom and on_right:
+            return 7
+        if on_bottom and on_left:
+            return 8
+        if on_top:
+            return 1
+        if on_bottom:
+            return 2
+        if on_right:
+            return 3
+        if on_left:
+            return 4
+        0
 
     # A busy call or a retained alias refuses teardown. A failed native free
     # leaves the session quarantined and its mapping pin held for safety.
