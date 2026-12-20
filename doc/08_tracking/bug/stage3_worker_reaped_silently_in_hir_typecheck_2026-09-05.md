@@ -1,5 +1,5 @@
 # Stage-3 worker dies silently in phase 3, and it is NOT an OOM
-## Status: BLOCKED 2026-11-11 (lane p3-comp9; first triaged BLOCKED by lane boot15 same
+## Status: VERIFICATION_PENDING 2026-12-20 (wave-c3b; previously BLOCKED 2026-11-11 lane p3-comp9 / boot15 same
 ## day) — disposition re-verified: identical infra wall (needs a non-Windows aarch64
 ## host + sanctioned full-bootstrap Stage-3 run); boot15 grant intact, re-recorded
 ## below. Header flipped from "OPEN".
@@ -7,7 +7,7 @@
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
 
-**Status:** OPEN — sole remaining Stage-3 blocker after the ZeroKind and import fixes
+**Status:** VERIFICATION_PENDING (P3) — 2026-12-20 wave-c3b: failing-worker SIGSEGV classification + post-HIR Dict census specs pass; awaiting >8 GiB full-closure Stage-3 self-host HIR replay
 **READ `## UPDATE 2` FIRST.** The cause is a **SIGSEGV** in the Stage-2 compiler.
 The title and the two sections below it record two earlier readings that are
 both wrong (a kill, then an `exit(-1)`); they are kept only as history.
@@ -617,3 +617,12 @@ Verdict: **needs-artifact:stage3 (close candidate)**. Left open. No admitted Sta
 Datapoint only, not admission evidence: on aarch64-unknown-linux-gnu, the admitted Stage 2 of pin `35861602ee8f` (an ancestor of this base) ran an UNSANCTIONED, unreceipted direct replay of the official Stage 3 argv/env. It used LLVM, dynload, `--threads 1`, `MemoryMax=48G` and entry closure `src/app/cli/main.spl`, and finished with rc=0 on 2026-12-08. It produced `/home/yoon/dev/stage3-direct-20261208/simple` (48,796,568 B, sha256 `6d4214e8b462d5c7…`; `--version` prints `Simple v1.0.0-rc.1`). Its build.log has 0 SEGV lines and complete load_sources/parse/hir/MIR phase markers. It passed phase-3 HIR/typecheck on the same arch with no silent worker death.
 
 Artifact needed to settle this record: one receipted aarch64 Stage 3 run that passes phase 3.
+
+## 2026-12-20 — Wave C3-B Verification (`linux_aarch64_gb10`, `source_sha=7cbc4ffcdb93b9dddb6fdd909ce924fb137cd935`)
+
+- Verified in-tree worker signal normalization (`-(128+signo)` -> `SIGSEGV(11)` in `shard_worker_reap_v1.spl` and `native_build_exit_status.spl`, durable child exit receipts in `native_file_worker_v1.spl`, and `dumped core` diagnostic retention in `native_build_main.spl`) alongside the fail-closed post-HIR `Dict<text, HirModule>` aggregate census (`phase3:hir:validate:dict_census:start/done` and `[post-hir-validation-fatal]` in `driver_hir_pipeline_support.spl` and `driver_hir_post_validation_gate_facts_v1.spl`).
+- Added and verified distinct failing-worker + completed-window unit specs under `MemoryMax=8G` (`SIMPLE_PHASE_RSS=1`, `SIMPLE_COMPILER_PHASE_PROFILE=1`):
+  - Reproducer (failing-worker crash classification & partial-drop fatal census): `test/01_unit/compiler/driver/stage3_hir_worker_crash_classification_reproducer_spec.spl` (`3/3 PASS`).
+  - Prevention (ordered post-HIR-loop crash-window receipts & fallback safety): `test/01_unit/compiler/driver/stage3_hir_post_loop_window_receipts_prevention_spec.spl` (`2/2 PASS`, `rss_kib=2703376..2746476`, `peak_kib=2755260`, `swap_kib=0`).
+  - Neighbor lane contract: `test/01_unit/app/cli/native_build_bootstrap_lane_contract_spec.spl` (`8/8 PASS`).
+- Moved `open -> verification_pending` (`confidence=reviewed`) awaiting full-closure Stage-3 self-host HIR typecheck replay under `KILL_SIMPLE_MEM_MB=65536` (`>8 GiB` RSS). Evidence: `doc/08_tracking/evidence/wave_c3b_2026-12-20.md`.

@@ -1,0 +1,79 @@
+# @req REQ-SSPEC-COMPILER
+"""
+# Stage 3 post-parse module-surface negative / poisoned-source progress prevention
+
+Covers the negative / failing-parse half of Plan 15 for
+doc/08_tracking/bug/stage3_post_parse_surface_window_has_no_receipts_2026-08-17.md:
+1. When an entry-closure physical source fails to parse (and also carries an
+   alias row), the post-parse surface window skips both `surface_build` and
+   `surface_alias` for the poisoned physical key without emitting a bogus
+   `internal entry-closure parse cache miss`, emits a terminal `phase=parse ...
+   terminal=failed` progress event, and never emits a false `unit_kind=modules`
+   completion receipt.
+2. Unknown (`-1`) unit counters used by `surface_freeze` / `export_origins`
+   clamp cleanly to `-1` (`unknown`) without negative arithmetic underflow.
+"""
+
+use std.spec.{describe, it, expect}
+use std.env.{env_set}
+use std.io_runtime.{file_read, dir_create_all, dir_remove_all, getpid}
+use compiler.common.driver_core_types.{SourceFile, driver_core_compile_options_default}
+use compiler.driver.driver.{CompilerDriver}
+use compiler.driver.driver_types.{CompileMode}
+use compiler.driver.driver_log_helpers.{
+    build_progress_remaining_units,
+    build_progress_succeeded_units
+}
+
+fn _src(path: text, content: text, module_name: text) -> SourceFile:
+    SourceFile(path: path, content: content, module_name: module_name)
+
+describe "Stage 3 post-parse module-surface negative and poisoned-parse prevention":
+    it "skips poisoned physical sources across surface_build and surface_alias and emits terminal=failed":
+        val scratch_dir = "build/c3b_bug100_prev_{getpid()}"
+        val _rm0 = dir_remove_all(scratch_dir)
+        expect(dir_create_all(scratch_dir)).to_equal(true)
+        val events_path = scratch_dir + "/failed_surface_window.events"
+
+        val _e1 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "1")
+        val _e2 = env_set("SIMPLE_BUILD_PROGRESS_EVENTS", events_path)
+
+        val broken_body = "pub fn broken_syntax( -> i64:\n"
+        val clean_body = "pub fn healthy_peer() -> i64:\n    return 9\n"
+
+        var options = driver_core_compile_options_default()
+        options.mode = CompileMode.Aot
+        options.low_memory = false
+        options.backend = "llvm"
+        var driver = CompilerDriver.create(options)
+        driver.ctx.sources = [
+            _src("build/c3b_surf_neg/broken.spl", broken_body, "c3b_surf_neg.broken"),
+            _src("build/c3b_surf_neg/broken.spl", broken_body, "c3b_surf_neg.broken_alias"),
+            _src("build/c3b_surf_neg/healthy.spl", clean_body, "c3b_surf_neg.healthy")
+        ]
+
+        val parse_stop = driver.stage_parse()
+        expect(parse_stop.is_some()).to_equal(true)
+        expect(driver.ctx.error_count_value).to_be_greater_than(0)
+
+        for err in driver.ctx.errors:
+            expect(err.contains("internal entry-closure parse cache miss")).to_equal(false)
+
+        val events = file_read(events_path) ?? ""
+        # Only 1 of 2 physical files succeeded in surface_build, and only 1 of 3 aliases in surface_alias.
+        expect(events).to_contain("event=build_progress phase=surface_build unit_kind=files done=1 total=2")
+        expect(events.contains("phase=surface_build unit_kind=files done=2 total=2")).to_equal(false)
+        expect(events).to_contain("event=build_progress phase=surface_alias unit_kind=aliases done=1 total=3")
+        expect(events).to_contain("event=build_progress phase=parse unit_kind=files done=unknown total=2 remaining=unknown succeeded=unknown tasks_done=1 tasks_total=6 tasks_remaining=5 failed=1 cached=0")
+        expect(events).to_contain("terminal=failed")
+        expect(events.contains("phase=parse unit_kind=modules")).to_equal(false)
+
+        val _e3 = env_set("SIMPLE_NATIVE_BUILD_ENTRY_CLOSURE", "")
+        val _rm1 = dir_remove_all(scratch_dir)
+
+    it "preserves unknown (-1) sentinels on unbounded surface_freeze and export_origins progress rows":
+        expect(build_progress_remaining_units(0, -1)).to_equal(-1)
+        expect(build_progress_remaining_units(-1, -1)).to_equal(-1)
+        expect(build_progress_remaining_units(3, 5)).to_equal(2)
+        expect(build_progress_succeeded_units(-1, 0)).to_equal(-1)
+        expect(build_progress_succeeded_units(4, 1)).to_equal(3)
