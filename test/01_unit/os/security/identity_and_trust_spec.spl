@@ -1,0 +1,51 @@
+# @cover src/os/security/identity_service.spl
+# @cover src/os/security/trust_root_store.spl
+use std.spec.{describe, it, expect}
+use os.security.identity_service.{IdentityService}
+use os.security.trust_root_store.{TrustRootCert, TrustRootStore}
+
+describe "OS identity service and credential refs (F05)":
+    it "bootstraps first admin, manages users/groups/sessions, and never exports raw secrets":
+        var ids = IdentityService.create()
+        expect(ids.bootstrap_first_admin("admin", "s1", "strongpass1").is_ok()).to_equal(true)
+        expect(ids.bootstrap_first_admin("admin2", "s2", "strongpass2").is_err()).to_equal(true)
+        expect(ids.create_user("alice", "/home/alice", "sa", "alicepass", false).is_ok()).to_equal(true)
+        expect(ids.create_group("ops").is_ok()).to_equal(true)
+        expect(ids.add_user_to_group("ops", "alice").is_ok()).to_equal(true)
+        expect(ids.user_in_group("alice", "ops")).to_equal(true)
+
+        val sess = ids.login("seat0", "alice", "alicepass").unwrap()
+        expect(ids.lock_session(sess.session_id)).to_equal(true)
+        expect(ids.active_session_for_seat("seat0").is_none()).to_equal(true)
+        expect(ids.unlock_session(sess.session_id, "wrong").is_err()).to_equal(true)
+        expect(ids.unlock_session(sess.session_id, "alicepass").is_ok()).to_equal(true)
+        expect(ids.active_session_for_seat("seat0").is_some()).to_equal(true)
+
+        val cred = ids.issue_credential_ref("svc-db", "db:read", "top-secret-pw").unwrap()
+        expect(ids.verify_credential_ref("svc-db", cred.ref_id).is_ok()).to_equal(true)
+        expect(ids.verify_credential_ref("svc-web", cred.ref_id).is_err()).to_equal(true)
+        val exported = ids.export_accounts_sdn()
+        expect(exported.contains("top-secret-pw")).to_equal(false)
+        expect(exported.contains("alicepass")).to_equal(false)
+
+        expect(ids.revoke_user("alice")).to_equal(true)
+        expect(ids.login("seat0", "alice", "alicepass").is_err()).to_equal(true)
+
+describe "managed OS trust-root store (F06)":
+    it "fails closed without trusted clock and enforces rotation/revocation/expiry":
+        var store = TrustRootStore.create()
+        val r1 = TrustRootCert(
+            cert_id: "root-1", subject: "CN=SimpleOS Root 1", fingerprint_sha256: "aa11",
+            not_before_unix: 100u64, not_after_unix: 500u64, pinned: true, revoked: false
+        )
+        val r2 = TrustRootCert(
+            cert_id: "root-2", subject: "CN=SimpleOS Root 2", fingerprint_sha256: "bb22",
+            not_before_unix: 200u64, not_after_unix: 900u64, pinned: true, revoked: false
+        )
+        expect(store.add_root(r1).is_ok()).to_equal(true)
+        expect(store.verify_trusted("root-1", 300u64, false).is_err()).to_equal(true)
+        expect(store.verify_trusted("root-1", 300u64, true).is_ok()).to_equal(true)
+        expect(store.verify_trusted("root-1", 600u64, true).is_err()).to_equal(true)
+        expect(store.rotate_root("root-1", r2).is_ok()).to_equal(true)
+        expect(store.verify_trusted("root-1", 300u64, true).is_err()).to_equal(true)
+        expect(store.verify_trusted("root-2", 300u64, true).is_ok()).to_equal(true)
