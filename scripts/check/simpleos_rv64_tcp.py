@@ -1,7 +1,8 @@
-"""Check two independent TCP connections through each VirtIO MMIO transport."""
+"""Check repeated fragmented TCP requests through both VirtIO MMIO transports."""
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -34,14 +35,21 @@ def check(legacy, log):
             expected = b"MMIO v1" if legacy == "true" else b"MMIO v2"
             if expected not in log.read_bytes():
                 raise RuntimeError("wrong transport")
-            for _ in range(2):
+            for _ in range(12):
                 data = secrets.token_hex(12).encode()
                 with socket.create_connection(addr, timeout=4) as client:
-                    client.sendall(data + b"\n")
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    client.sendall(data[:7])
+                    if select.select([client], [], [], 0.05)[0]:
+                        raise RuntimeError("guest replied before the request terminator")
+                    client.sendall(data[7:] + b"\r")
+                    if select.select([client], [], [], 0.02)[0]:
+                        raise RuntimeError("guest replied before the final LF")
+                    client.sendall(b"\n")
                     with client.makefile("rb") as reply:
                         if reply.read(len(data)) != data:
                             raise RuntimeError("incorrect echo")
-            print(f"PASS legacy={legacy}, two TCP echoes")
+            print(f"PASS legacy={legacy}, 12 fragmented TCP echoes")
         finally:
             vm.kill()
 
