@@ -1,0 +1,40 @@
+# @req REQ-TESTRUNNER-PHASE2-4KINDS
+use std.spec.*
+use std.nogc_sync_mut.test_runner.sdoctest.extractor.{extract_blocks_from_content}
+use std.nogc_sync_mut.test_runner.sdoctest.types.{SdoctestBlock}
+use app.test_runner.nogc_sync_mut.sdoctest.identity.{select_reviewed_example}
+
+fn reviewed_queue(content: text) -> Result<SdoctestBlock, text>:
+    val blocks = extract_blocks_from_content(content: content, file_path: "guide.md")
+    select_reviewed_example(blocks, "guide.md", "example-queue", "4f98beff78e38a35911afb4c7f03b72d1a19268c10344bd7255f38d83bf22b32")
+
+fn queue_fence() -> text:
+    "```simple:tag=example-queue\nprint \"queue\"\n```\n"
+
+describe "Reviewed SDoctest example identity":
+    it "retains identity when the fence moves past an untagged block":
+        val original = reviewed_queue(queue_fence()).unwrap()
+        val moved = reviewed_queue("```simple\nprint 0\n```\n" + queue_fence()).unwrap()
+        expect(moved.line_number).to_be_greater_than(original.line_number)
+        expect(moved.code).to_equal(original.code)
+
+    it "drops only the closing line's CR when the extractor splits on LF":
+        val windows = queue_fence().replace("\n", "\r\n")
+        expect(reviewed_queue(windows).is_ok()).to_equal(true)
+        expect(reviewed_queue(windows.replace("\"queue\"", "\"queue\" ")).unwrap_err()).to_contain("digest mismatch")
+        expect(reviewed_queue(windows.replace("\"queue\"", "\"queue\"\r")).unwrap_err()).to_contain("digest mismatch")
+
+    it "rejects missing and duplicate identities even for unchanged source":
+        val fence = queue_fence()
+        expect(reviewed_queue(fence).is_ok()).to_equal(true)
+        expect(reviewed_queue("").unwrap_err()).to_contain("missing example")
+        expect(reviewed_queue(fence.replace(":tag=example-queue", "")).unwrap_err()).to_contain("missing example")
+        expect(reviewed_queue(fence + fence).unwrap_err()).to_contain("duplicate example")
+        expect(reviewed_queue(fence.replace("simple:", "simple:tag=example-queue,")).unwrap_err()).to_contain("duplicate example")
+
+    it "rejects changed source and exceptions that could waive execution":
+        val fence = queue_fence()
+        expect(reviewed_queue(fence).is_ok()).to_equal(true)
+        expect(reviewed_queue(fence.replace("print", "pass #")).unwrap_err()).to_contain("digest mismatch")
+        for modifier in ["skip", "should_fail", "fail_as_success", "ignore_output", "init=extra", "tag=example-other"]:
+            expect(reviewed_queue(fence.replace("simple:", "simple:{modifier},")).unwrap_err()).to_contain("standalone")

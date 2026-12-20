@@ -1,0 +1,153 @@
+#!/bin/sh
+# Offline publisher/consumer fixture. No network, compiler build or release.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+. "$repo/scripts/lib/host.shs"
+resolver="$repo/scripts/check/resolve-whole-test-cli.shs"
+fixture=$(mktemp -d "${TMPDIR:-/tmp}/whole-test-resolution.XXXXXXXX")
+trap 'rm -rf "$fixture"' EXIT
+cd "$fixture"
+export RUNNER_TEMP="$fixture" GITHUB_OUTPUT="$fixture/output" GITHUB_RUN_ID=1
+export GITHUB_REPOSITORY=fixture/simple GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export RC_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+export PATH="$fixture/bin:$PATH" COMPILER_PHASE_FLOOR=3
+tag=rc-1.0.0-rc.1
+pkg=simple-bootstrap-1.0.0-rc.1-linux-x86_64
+manifest=phase-ladder-release.sdn
+mkdir -p bin scripts/bootstrap "$pkg/bin" "$pkg/lib" bin/release/x86_64-unknown-linux-gnu
+cat > bin/gh <<'EOF'
+#!/bin/sh
+set -eu
+case "$1:$2" in
+    api:*/releases*) jq -r "$4" releases.json | tr -d '\r' ;;
+    api:*/commits/rc-1.0.0-rc.1) echo "${TAG_SHA:-$RC_SHA}" ;;
+    release:download)
+        [ "$3" = rc-1.0.0-rc.1 ] && [ "$6" = -D ] || exit 1
+        dest=$7
+        shift 7
+        while [ "$#" -gt 0 ]; do
+            [ "$1" = -p ] || exit 1
+            cp "$2" "$dest/"
+            shift 2
+        done ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > bin/git <<'EOF'
+#!/bin/sh
+[ "$*" = "rev-parse HEAD" ] || exit 1
+echo "$GITHUB_SHA"
+EOF
+cat > scripts/bootstrap/build-phase3-phase4.shs <<'EOF'
+#!/bin/sh
+set -eu
+[ "$1" = --phase=p4 ] && [ "$2" = "--p3b-bin=$SIMPLE_ASSET_ROOT/bin/simple-runtime" ] || exit 1
+out=${3#--build-root=}/p4-from-p3b/bin
+mkdir -p "$out"
+mkdir -p "$out/../essentials"
+cp "$SIMPLE_ASSET_ROOT"/bin/simple_*_runner "$out/../essentials/"
+cp "$SIMPLE_ASSET_ROOT/bin/simple-runtime" "$out/simple"
+echo '# new build' >> "$out/simple"
+EOF
+cat > "$pkg/bin/simple-runtime" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$RUNNER_TEMP/invocations"
+case "$*" in
+    --version) echo "Simple v1.0.0" ;;
+    "test --help") exec "$SIMPLE_ASSET_ROOT/bin/simple_test_runner" --help ;;
+    *) exit 1 ;;
+esac
+EOF
+printf '%s\n' '#!/bin/sh' '[ "$1" = --help ]' > "$pkg/bin/simple_test_runner"
+cp "$pkg/bin/simple_test_runner" "$pkg/bin/simple_build_runner"
+chmod +x bin/gh bin/git "$pkg/bin/simple-runtime"
+cp "$pkg/bin/simple-runtime" bin/release/x86_64-unknown-linux-gnu/simple
+echo data > "$pkg/lib/asset"
+cat > releases.json <<EOF
+[{"tag_name":"$tag","draft":false,"assets":[{"name":"$manifest"},{"name":"$pkg.spk"},{"name":"$pkg.spk.sha256"}]}]
+EOF
+
+write_checksum() {
+    digest=$(host_sha256_file "$pkg.spk")
+    printf '%s  %s\n' "$digest" "$pkg.spk" > "$pkg.spk.sha256"
+}
+
+publish() {
+    phase=$1
+    echo "${2:-$phase}" > "$pkg/PHASE"
+    handoff="handoffs-$phase/ladder-linux-x86_64-r4/linux-x86_64-p$phase"
+    attempt=receipts/bootstrap-ladder-receipts-linux-x86_64-r4
+    mkdir -p "$handoff" "$attempt"
+    cp "$pkg/bin/simple-runtime" "$handoff/simple"
+    echo "$phase" > "$handoff/PHASE"
+    cat > "$attempt/attempt.sdn" <<EOF
+schema: phase-ladder-attempt-v1
+source_revision: $RC_SHA
+platform: linux-x86_64
+exit_status: 0
+EOF
+    tar -czf "$pkg.spk" "$pkg"
+    write_checksum
+    sh "$repo/scripts/release/phase-ladder-release-manifest.shs" "$tag" "$RC_SHA" linux-x86_64 \
+        "handoffs-$phase" receipts . failures.txt "$manifest" >/dev/null
+}
+
+reject() {
+    : > invocations
+    if sh "$resolver" "$1" > "$1.log" 2>&1 || [ -s invocations ] || [ -e "$1/runtime.tar.gz" ]; then
+        echo "FAIL: $1 admitted or invoked an unqualified CLI" >&2
+        exit 1
+    fi
+    grep -Fq "$2" "$1.log" || { cat "$1.log" >&2; exit 1; }
+}
+
+publish 4
+COMPILER_PHASE_FLOOR=4 sh "$resolver" historical-p4
+grep -Fxq "compiler_source_commit=$GITHUB_SHA" output
+grep -Fxq "producer_source_commit=$RC_SHA" output
+tar -xzf historical-p4/runtime.tar.gz -C historical-p4
+grep -Fq '# new build' historical-p4/bin/simple
+: > output
+original_candidate=$GITHUB_SHA
+GITHUB_SHA=$RC_SHA
+sh "$resolver" p4
+grep -Fxq "compiler_source_commit=$RC_SHA" output
+grep -Fxq "producer_source_commit=$RC_SHA" output
+grep -Fxq "  source_commit: \"$GITHUB_SHA\"" p4/resolution-receipt.sdn
+runtime_digest=$(host_sha256_file p4/runtime.tar.gz)
+grep -Fxq "runtime_digest=$runtime_digest" output
+tar -xzf p4/runtime.tar.gz -C p4
+cmp "$pkg/bin/simple-runtime" p4/bin/simple
+cmp "$pkg/lib/asset" p4/lib/asset
+test -x p4/bin/simple_test_runner && test -x p4/bin/simple_build_runner
+TAG_SHA=$original_candidate reject wrong-tag 'Source mismatch'
+cp "$manifest" original
+sed 's/    status: qualified/    status: failed/' original > "$manifest"
+reject unqualified 'No qualified'
+sed "/^    source_revision:/s/$RC_SHA/$original_candidate/" original > "$manifest"
+reject wrong-row 'No qualified'
+sed '/^    highest_phase: 4$/p' original > "$manifest"
+reject duplicate-phase 'No qualified'
+cp original "$manifest"
+echo invalid >> "$pkg.spk.sha256"
+reject bad-sidecar 'Publisher checksum mismatch'
+write_checksum
+echo changed >> "$pkg.spk"
+reject bad-package 'FAILED'
+publish 4 "P4"
+reject malformed-phase 'Package phase mismatch'
+mv "$pkg/bin/simple_test_runner" saved-runner
+publish 4
+reject missing-tool 'Missing qualified sibling simple_test_runner'
+mv saved-runner "$pkg/bin/simple_test_runner"
+GITHUB_SHA=$original_candidate
+publish 3
+COMPILER_PHASE_FLOOR=4 reject below-floor 'No qualified'
+: > output
+sh "$resolver" p3
+grep -Fxq "producer_phase=3" output
+grep -Fxq "compiler_source_commit=$GITHUB_SHA" output
+grep -Fxq "producer_source_commit=$RC_SHA" output
+tar -xzf p3/runtime.tar.gz -C p3
+grep -Fq '# new build' p3/bin/simple
+echo "PASS: RC manifest, artifact integrity, phase floor and compiler source attribution"

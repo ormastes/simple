@@ -20,6 +20,7 @@ the typed boundary (gotcha 1: wrap at the edge).
 """
 
 use nvme_ct.*
+use nvme_cq_guard.{nvme_cq_drained}
 use nvme_shared.*
 use nvme_memcpy.*
 use nand_onfi.*
@@ -94,7 +95,7 @@ impl NvmeEmu:
 
     # Pop the oldest completion (cid=-1 / SC_INTERNAL when the CQ is empty).
     me host_reap() -> Completion:
-        if me.cq_head >= me.cq_cid.length():
+        if nvme_cq_drained(me.cq_head, me.cq_cid.length()):
             return completion_make(Cid(value: -1), SC_INTERNAL, 0)
         val i = me.cq_head
         val cid = me.cq_cid.get(i)
@@ -176,6 +177,11 @@ fn nvme_device_selftest() -> i64:
     var emu: NvmeEmu = nvme_emu_new()
     fails = fails + expect_eq(emu.free_ppns(), NUM_PAGES, "fresh emu free_ppns == NUM_PAGES")
     fails = fails + expect_eq(emu.host_completions(), 0, "no completions initially")
+    val empty = emu.host_reap()
+    fails = fails + expect_eq(empty.cid.value, -1, "empty CQ sentinel CID")
+    fails = fails + expect_eq(empty.status, SC_INTERNAL, "empty CQ sentinel status")
+    fails = fails + expect_eq(emu.host_completions(), 0, "empty reap leaves head unchanged")
+    fails = fails + expect_eq(bool_i64(nvme_cq_drained(2, 1)), 1, "past-end head stays drained")
 
     # ---- LBA A: lands ppn0 -> NAND channel 0. prp 0..3 in shared mem. ----
     var wa: [i64] = []
