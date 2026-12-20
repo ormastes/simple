@@ -275,12 +275,19 @@ static int v2_service_probe(const char *expected_service) {
     assert_v2_rejected("/sys/fs/cgroup/../cgroup", attempt, identities[0]);
     assert_v2_rejected(mount_path, attempt, identities[0]); /* actual cgroup2 mount root */
     assert_v2_rejected("/tmp", attempt, identities[0]); /* wrong filesystem/ancestor */
-    char sibling[4096], symlink_path[4096], temp_dir[] = "/tmp/simple-v2-link-XXXXXX";
+    char sibling[4096], symlink_path[4096], temp_dir[4096];
     assert(snprintf(sibling, sizeof(sibling), "%s-sibling", delegated_path) < (int)sizeof(sibling));
     assert_v2_rejected(sibling, attempt, identities[0]);
     char missing[4096];
     assert(snprintf(missing, sizeof(missing), "%s/missing", delegated_path) < (int)sizeof(missing));
     assert_v2_rejected(missing, attempt, identities[0]); /* missing path */
+    const char *scratch = getenv("TMPDIR");
+    char *scratch_path = realpath(scratch && scratch[0] ? scratch : "/tmp", NULL);
+    assert(scratch_path);
+    int temp_len = snprintf(temp_dir, sizeof(temp_dir), "%s%ssimple-v2-link-XXXXXX",
+        scratch_path, strcmp(scratch_path, "/") == 0 ? "" : "/");
+    free(scratch_path);
+    assert(temp_len >= 0 && (size_t)temp_len < sizeof(temp_dir));
     char *created = mkdtemp(temp_dir); assert(created);
     assert(snprintf(symlink_path, sizeof(symlink_path), "%s/linked", created) < (int)sizeof(symlink_path));
     assert(symlink(delegated_path, symlink_path) == 0);
