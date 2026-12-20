@@ -4,7 +4,8 @@
 use std.nogc_sync_mut.io_runtime.{dir_exists}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
-use std.nogc_sync_mut.io.path_identity.{path_final_existing, path_entry_present,
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
+use std.nogc_sync_mut.io.path_identity.{HostFinalPath, path_final_existing, path_entry_present,
     path_identity_contains, path_identity_same}
 use compiler.driver.scv.core.{scv_worktree_path_safe}
 use compiler.driver.scv.compile_source_inventory.{CompileSourceEventV1,
@@ -104,6 +105,100 @@ fn compiler_alias_present_v1(base: text, relative: text) -> bool?:
         case Ok(value): Some(value)
         case Err(_): None
 
+fn _compiler_alias_trim_eol_v1(raw: text) -> text:
+    var trimmed = raw
+    while trimmed.ends_with("\n") or trimmed.ends_with("\r"):
+        trimmed = trimmed.substring(0, trimmed.byte_len() - 1)
+    trimmed
+
+fn _compiler_alias_symlink_target_v1(base: text, entry_path: text) -> Result<text?, text>:
+    val alias = base + "/" + entry_path
+    if not host_is_windows_host():
+        val (rl_out, _rl_err, rl_code) = process_run_bounded("readlink",
+            ["--", alias], 10000, 65536)
+        if rl_code != 0:
+            return Ok(None)
+        val target = _compiler_alias_trim_eol_v1(rl_out)
+        if target == "":
+            return Ok(None)
+        return Ok(Some(target))
+    val (_diff_out, _diff_err, diff_code) = process_run_bounded("git",
+        ["-C", base, "--no-optional-locks", "diff-files", "--quiet", "--", ":(literal)" + entry_path],
+        30000, 65536)
+    if diff_code != 0:
+        return Err("windows-dangling-link-modified")
+    val (blob_out, _blob_err, blob_code) = process_run_bounded("git",
+        ["-C", base, "--no-optional-locks", "cat-file", "blob", ":" + entry_path],
+        30000, 65536)
+    if blob_code != 0:
+        return Err("windows-dangling-link-blob-unreadable")
+    Ok(Some(_compiler_alias_trim_eol_v1(blob_out)))
+
+# In sparse or split checkouts, a tracked mode-120000 alias (e.g.
+# src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp} -> ../../examples/10_tooling/trace32_tools/*)
+# can dangle legitimately when its in-checkout target subtree is omitted.
+# Skip ONLY when the live symlink target resolves strictly inside the checkout,
+# outside reserved directories, and an observed prefix component is proven
+# absent. Formerly admitted alias children are still deleted via the
+# authenticated untracked/alias membership blob on warm transition.
+fn _compiler_alias_absent_in_checkout_target_v1(
+    base: text, checkout: HostFinalPath, entry_path: text, raw_target: text
+) -> Result<bool, text>:
+    if raw_target == "" or raw_target.contains("\0") or raw_target.contains("\r") or
+            raw_target.contains("\n") or raw_target.contains("\\"):
+        return Err("owner: invalid symlink target '{raw_target}' for alias '{entry_path}'")
+    if raw_target.starts_with("/") or raw_target.contains(":"):
+        return Err("path_identity_contains: alias '{entry_path}' target '{raw_target}' outside checkout '{checkout.path}'")
+    var stack: [text] = []
+    val entry_parts = entry_path.split("/")
+    var idx = 0
+    while idx + 1 < entry_parts.len():
+        stack.push(entry_parts[idx])
+        idx = idx + 1
+    var saw_segment = false
+    for seg in raw_target.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        saw_segment = true
+        if seg == "..":
+            if stack.len() == 0:
+                return Err("path_identity_contains: alias '{entry_path}' target '{raw_target}' outside checkout '{checkout.path}'")
+            stack = stack.slice(0, stack.len() - 1)
+        else:
+            stack.push(seg)
+    if not saw_segment:
+        return Err("owner: invalid symlink target '{raw_target}' for alias '{entry_path}'")
+    if stack.len() == 0:
+        return Err("owner: alias '{entry_path}' points to checkout root '{checkout.path}'")
+    val target_rel = stack.join("/")
+    if _compiler_alias_reserved_owner_v1(target_rel):
+        return Err("owner: alias '{entry_path}' resolves into reserved path '{target_rel}'")
+    if not scv_worktree_path_safe(target_rel):
+        return Err("owner: unsafe target '{target_rel}' for alias '{entry_path}'")
+    var prefix_rel = ""
+    for comp in stack:
+        prefix_rel = if prefix_rel == "": comp else: prefix_rel + "/" + comp
+        val comp_present = match compiler_alias_present_checked_v1(base, prefix_rel):
+            case Ok(flag): flag
+            case Err(err): return Err(err)
+        if not comp_present:
+            return Ok(true)
+        val comp_owner = match path_final_existing(base + "/" + prefix_rel):
+            case Ok(value): value
+            case Err(err):
+                return Err("owner: nested dangling component '{prefix_rel}' for alias '{entry_path}': {err}")
+        if not path_identity_contains(checkout, comp_owner):
+            return Err("path_identity_contains: alias '{entry_path}' component '{prefix_rel}' ('{comp_owner.path}') outside checkout '{checkout.path}'")
+        if path_identity_same(checkout, comp_owner):
+            return Err("owner: alias '{entry_path}' component '{prefix_rel}' points to checkout root '{checkout.path}'")
+        val comp_phys = compile_source_inventory_plain_checkout_v1(comp_owner.path)
+        if not comp_phys.starts_with(base + "/"):
+            return Err("owner: plain_checkout '{comp_owner.path}' normalized '{comp_phys}' outside base '{base}/'")
+        val comp_owner_rel = comp_phys[base.len() + 1:]
+        if _compiler_alias_reserved_owner_v1(comp_owner_rel):
+            return Err("owner: alias '{entry_path}' resolves into reserved path '{comp_owner_rel}'")
+    Ok(false)
+
 pub fn compiler_inventory_aliases_checked_v1(root: text, scopes: [text]) -> Result<CompilerInventoryAliasesV1, text>:
     val checkout = match path_final_existing(root):
         case Ok(value): value
@@ -128,11 +223,31 @@ pub fn compiler_inventory_aliases_checked_v1(root: text, scopes: [text]) -> Resu
             case Err(err): return Err(err)
         if not present: continue
         # Existing non-directory links are outside this directory adapter.
-        # An unresolved tracked link remains fail-closed: it might name a
-        # formerly admitted directory, so guessing file-kind loses authority.
+        # In sparse/split checkouts, a tracked link whose target subtree is
+        # proven absent inside the checkout is skipped (while membership
+        # reconciliation removes any formerly admitted logical rows); escaping,
+        # root, reserved, or indeterminate links remain fail-closed.
+        var skip_absent_alias = false
         val owner = match path_final_existing(alias):
             case Ok(value): value
-            case Err(err): return Err("owner: path_final_existing failed for alias '{alias}': {err}")
+            case Err(err):
+                if not entry.link:
+                    return Err("owner: path_final_existing failed for alias '{alias}': {err}")
+                val raw_target = match _compiler_alias_symlink_target_v1(base, entry.path):
+                    case Ok(Some(target)): target
+                    case Ok(None):
+                        return Err("owner: path_final_existing failed for alias '{alias}': {err}")
+                    case Err(link_err):
+                        return Err("owner: path_final_existing failed for alias '{alias}': {err} ({link_err})")
+                match _compiler_alias_absent_in_checkout_target_v1(base, checkout, entry.path, raw_target):
+                    case Ok(true):
+                        skip_absent_alias = true
+                        checkout
+                    case Ok(false):
+                        return Err("owner: path_final_existing failed for alias '{alias}': {err}")
+                    case Err(reason):
+                        return Err(reason)
+        if skip_absent_alias: continue
         if not dir_exists(alias): continue
         if not path_identity_contains(checkout, owner):
             return Err("path_identity_contains: alias '{entry.path}' owner '{owner.path}' outside checkout '{checkout.path}'")

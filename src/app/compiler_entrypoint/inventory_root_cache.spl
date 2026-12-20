@@ -1,0 +1,498 @@
+# Scope-keyed cursor coverage and persistent per-root cold digest cache for SCV.
+#
+# Preserves the full SCV source-inventory authority contract while eliminating
+# the 53k-file repository-wide cold-init wall for single-entry and narrow-root
+# builds (bug native_build_cold_init_admission_wall_386s_2026-11-07):
+#   1. Sub-scope prefix tracking (`compile-events/scopes/ptr-<sha256>.scopes`)
+#      records the exact normalized source sub-scopes admitted in a CURRENT
+#      pointer. Narrow cold-init scans only requested roots + manifest
+#      candidates, and any subsequent wider warm request lazily cold-scans
+#      only the newly uncovered sub-scopes before merging monotonically.
+#   2. Persistent per-root cold digest cache (`compile-events/root-cache/*.v1`)
+#      is partitioned by top-level root bucket (`src/<dir>`, `test/<dir>`,
+#      `examples/10_tooling`), bound to the compiler binary SHA-256 and body
+#      SHA-256 seal, and verifies live file `byte_count` + `sha256(content)` on
+#      every hit before reusing the 4 expensive canonicalized facet digests.
+
+use std.common.crypto.sha256.{sha256_text}
+use std.io_runtime.{dir_list_or_empty, dir_create_all}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, is_dir}
+use std.nogc_sync_mut.io.file_ops.{
+    file_exists, file_delete, file_is_regular_no_follow, file_size,
+    file_atomic_write, file_read_regular_no_follow_bounded, file_modified_time
+}
+use app.compiler_entrypoint.inventory_families.{compiler_inventory_family_v1}
+use app.compiler_entrypoint.inventory_cold_checkpoint.{cold_checkpoint_producer_v1}
+use compiler.driver.scv.compile_source_inventory.{
+    CompileSourceEventV1,
+    compile_source_inventory_digest_valid_v1,
+    compile_source_inventory_path_valid_v1
+}
+
+val COMPILER_INVENTORY_SCOPES_PTR_HEADER_V1: text = "simple-compile-covered-scopes-v1"
+val COLD_ROOT_CACHE_HEADER_V1: text = "simple-scv-root-cold-cache-v1"
+val COLD_ROOT_CACHE_MAX_BYTES_V1: i64 = 16 * 1024 * 1024
+val COLD_ROOT_CACHE_MAX_BUCKET_ROWS_V1: i64 = 25000
+
+@allow(primitive_api) # reason: diagnostic counters for root-scoped cold-init verification specs
+pub struct CompilerInventoryRootCacheStatsV1:
+    scanned_files: i64
+    cache_hits: i64
+    cache_misses: i64
+    buckets_loaded: i64
+    buckets_written: i64
+
+pub struct CompilerInventoryRootCacheSessionV1:
+    cache_root: text
+    producer: text
+    buckets: Dict<text, Dict<text, CompileSourceEventV1>>
+    dirty_buckets: Dict<text, bool>
+
+var _root_cache_scanned_files_v1: i64 = 0
+var _root_cache_hits_v1: i64 = 0
+var _root_cache_misses_v1: i64 = 0
+var _root_cache_buckets_loaded_v1: i64 = 0
+var _root_cache_buckets_written_v1: i64 = 0
+
+pub fn compiler_inventory_root_cache_reset_stats_v1():
+    _root_cache_scanned_files_v1 = 0
+    _root_cache_hits_v1 = 0
+    _root_cache_misses_v1 = 0
+    _root_cache_buckets_loaded_v1 = 0
+    _root_cache_buckets_written_v1 = 0
+
+pub fn compiler_inventory_root_cache_stats_v1() -> CompilerInventoryRootCacheStatsV1:
+    CompilerInventoryRootCacheStatsV1(
+        scanned_files: _root_cache_scanned_files_v1,
+        cache_hits: _root_cache_hits_v1,
+        cache_misses: _root_cache_misses_v1,
+        buckets_loaded: _root_cache_buckets_loaded_v1,
+        buckets_written: _root_cache_buckets_written_v1)
+
+pub fn compiler_inventory_root_cache_record_scan_v1(hit: bool):
+    _root_cache_scanned_files_v1 = _root_cache_scanned_files_v1 + 1
+    if hit:
+        _root_cache_hits_v1 = _root_cache_hits_v1 + 1
+    else:
+        _root_cache_misses_v1 = _root_cache_misses_v1 + 1
+
+pub fn compiler_inventory_subscope_valid_v1(scope: text) -> bool:
+    compiler_inventory_family_v1(scope) != ""
+
+pub fn compiler_inventory_subscope_covers_v1(cover: text, target: text) -> bool:
+    cover != "" and (target == cover or target.starts_with(cover + "/"))
+
+pub fn compiler_inventory_subscope_selected_v1(path: text, scopes: [text]) -> bool:
+    if compiler_inventory_family_v1(path) == "":
+        return false
+    for scope in scopes:
+        if compiler_inventory_subscope_covers_v1(scope, path):
+            return true
+    false
+
+pub fn compiler_inventory_subscopes_simplify_v1(scopes: [text]) -> [text]:
+    var unique: [text] = []
+    var seen: Dict<text, bool> = {}
+    for scope in scopes:
+        if compiler_inventory_subscope_valid_v1(scope) and not seen.has(scope):
+            seen[scope] = true
+            unique.push(scope)
+    unique.sort()
+    var kept: [text] = []
+    for candidate in unique:
+        var covered = false
+        for existing in kept:
+            if compiler_inventory_subscope_covers_v1(existing, candidate):
+                covered = true
+                break
+        if not covered:
+            kept.push(candidate)
+    kept
+
+pub fn compiler_inventory_subscopes_uncovered_v1(
+    covered: [text], requested: [text]
+) -> [text]:
+    val simplified_req = compiler_inventory_subscopes_simplify_v1(requested)
+    var out: [text] = []
+    for req in simplified_req:
+        var is_cov = false
+        for cov in covered:
+            if compiler_inventory_subscope_covers_v1(cov, req):
+                is_cov = true
+                break
+        if not is_cov:
+            out.push(req)
+    out
+
+pub fn compiler_inventory_subscopes_subtract_covered_by_v1(
+    scopes: [text], covering: [text]
+) -> [text]:
+    val simplified = compiler_inventory_subscopes_simplify_v1(scopes)
+    var out: [text] = []
+    for scope in simplified:
+        var subsumed = false
+        for cov in covering:
+            if compiler_inventory_subscope_covers_v1(cov, scope):
+                subsumed = true
+                break
+        if not subsumed:
+            out.push(scope)
+    out
+
+pub fn compiler_inventory_subscopes_has_family_v1(scopes: [text], family: text) -> bool:
+    for scope in scopes:
+        if compiler_inventory_family_v1(scope) == family:
+            return true
+    false
+
+pub fn compiler_inventory_subscopes_families_v1(scopes: [text]) -> [text]:
+    var families: [text] = []
+    for fam in ["src", "test", "examples/10_tooling"]:
+        if compiler_inventory_subscopes_has_family_v1(scopes, fam):
+            families.push(fam)
+    families
+
+# If a narrow selector descends through a directory symlink/stub (e.g.
+# `src/app/t32_cli/mod.spl` under mode-120000 `src/app/t32_cli`), widen that
+# selector to the alias ancestor so `git ls-files --stage -- :(literal)<anc>`
+# discovers the tracked alias entry.
+pub fn compiler_inventory_widen_alias_ancestors_v1(root: text, scopes: [text]) -> [text]:
+    var out: [text] = []
+    for scope in scopes:
+        if not compiler_inventory_subscope_valid_v1(scope):
+            continue
+        val parts = scope.split("/")
+        var chosen = scope
+        var prefix = ""
+        var idx = 0
+        while idx + 1 < parts.len():
+            prefix = if prefix == "": parts[idx] else: prefix + "/" + parts[idx]
+            if compiler_inventory_subscope_valid_v1(prefix):
+                val full = root + "/" + prefix
+                if (is_dir(full) or file_exists(full)) and not dir_is_real_no_follow(full):
+                    chosen = prefix
+                    break
+            idx = idx + 1
+        out.push(chosen)
+    compiler_inventory_subscopes_simplify_v1(out)
+
+fn _compiler_inventory_scopes_dir_v1(cache_root: text) -> text:
+    "{cache_root}/compile-events/scopes"
+
+fn compiler_inventory_scopes_pointer_path_v1(cache_root: text, pointer_digest: text) -> text:
+    "{_compiler_inventory_scopes_dir_v1(cache_root)}/ptr-{pointer_digest}.scopes"
+
+pub fn compiler_inventory_scopes_pointer_encode_v1(
+    pointer_digest: text, inventory_digest: text, scopes: [text]
+) -> text:
+    val clean = compiler_inventory_subscopes_simplify_v1(scopes)
+    ([COMPILER_INVENTORY_SCOPES_PTR_HEADER_V1,
+        "pointer={pointer_digest}",
+        "inventory={inventory_digest}",
+        "count={clean.len()}"] + clean).join("\n")
+
+pub fn compiler_inventory_scopes_pointer_read_v1(
+    cache_root: text, pointer_content: text, inventory_digest: text
+) -> Result<[text]?, text>:
+    if pointer_content == "" or not compile_source_inventory_digest_valid_v1(inventory_digest):
+        return Ok(None)
+    val pointer_digest = sha256_text(pointer_content)
+    val path = compiler_inventory_scopes_pointer_path_v1(cache_root, pointer_digest)
+    if not file_exists(path) and not file_is_regular_no_follow(path):
+        return Ok(None)
+    if not file_is_regular_no_follow(path):
+        return Err("scope-coverage-sidecar-invalid")
+    val size = file_size(path)
+    if size <= 0 or size > 1024 * 1024:
+        return Err("scope-coverage-sidecar-invalid")
+    val content = match file_read_regular_no_follow_bounded(path, size):
+        case Err(_): return Err("scope-coverage-sidecar-invalid")
+        case Ok(value): value
+    val rows = content.split("\n")
+    if rows.len() < 4 or rows[0] != COMPILER_INVENTORY_SCOPES_PTR_HEADER_V1 or
+            rows[1] != "pointer={pointer_digest}" or
+            rows[2] != "inventory={inventory_digest}" or
+            not rows[3].starts_with("count="):
+        return Err("scope-coverage-sidecar-invalid")
+    val count = rows[3].substring(6).to_int() ?? -1
+    if count <= 0 or rows.len() != count + 4:
+        return Err("scope-coverage-sidecar-invalid")
+    var scopes: [text] = []
+    var idx = 4
+    while idx < rows.len():
+        if not compiler_inventory_subscope_valid_v1(rows[idx]):
+            return Err("scope-coverage-sidecar-invalid")
+        scopes.push(rows[idx])
+        idx = idx + 1
+    if compiler_inventory_scopes_pointer_encode_v1(pointer_digest, inventory_digest, scopes) != content:
+        return Err("scope-coverage-sidecar-invalid")
+    Ok(Some(scopes))
+
+pub fn compiler_inventory_scopes_pointer_write_v1(
+    cache_root: text, pointer_content: text, inventory_digest: text, scopes: [text]
+):
+    if pointer_content == "" or not compile_source_inventory_digest_valid_v1(inventory_digest):
+        return
+    val clean = compiler_inventory_subscopes_simplify_v1(scopes)
+    if clean.len() == 0:
+        return
+    val pointer_digest = sha256_text(pointer_content)
+    val content = compiler_inventory_scopes_pointer_encode_v1(
+        pointer_digest, inventory_digest, clean)
+    val dir = _compiler_inventory_scopes_dir_v1(cache_root)
+    val path = compiler_inventory_scopes_pointer_path_v1(cache_root, pointer_digest)
+    if file_is_regular_no_follow(path):
+        match file_read_regular_no_follow_bounded(path, 1024 * 1024):
+            case Ok(existing):
+                if existing == content:
+                    return
+            case Err(_):
+                pass
+    if dir_create_all(dir) and dir_is_real_no_follow(dir):
+        val _written = file_atomic_write(path, content)
+
+pub fn compiler_inventory_scopes_gc_v1(
+    cache_root: text, pointer_content: text, now_s: i64, min_age_s: i64
+) -> i64:
+    if min_age_s <= 0:
+        return 0
+    val referenced = if pointer_content != "":
+        "ptr-" + sha256_text(pointer_content) + ".scopes"
+    else:
+        ""
+    val dir = _compiler_inventory_scopes_dir_v1(cache_root)
+    var removed: i64 = 0
+    for name in dir_list_or_empty(dir):
+        if not name.ends_with(".scopes") or (referenced != "" and name == referenced):
+            continue
+        val path = "{dir}/{name}"
+        val modified = file_modified_time(path)
+        if modified > 0 and now_s - modified >= min_age_s and file_delete(path):
+            removed = removed + 1
+    removed
+
+pub fn compiler_inventory_root_cache_dir_v1(cache_root: text) -> text:
+    "{cache_root}/compile-events/root-cache"
+
+fn _sanitize_bucket_segment_v1(seg: text) -> text:
+    var chars: [text] = []
+    var i: i64 = 0
+    val limit = if seg.byte_len() > 24: 24 else: seg.byte_len()
+    while i < limit:
+        val b = seg.byte_at(i)
+        val ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or
+            (b >= 48 and b <= 57) or b == 95 or b == 45
+        if ok:
+            chars.push(seg.substring(i, i + 1))
+        else:
+            chars.push("_")
+        i = i + 1
+    chars.join("")
+
+pub fn compiler_inventory_root_bucket_v1(identity: text) -> text:
+    if identity.starts_with("examples/10_tooling/"):
+        return "examples__10_tooling"
+    val parts = identity.split("/")
+    if parts.len() < 2:
+        return ""
+    val fam = parts[0]
+    if fam != "src" and fam != "test":
+        return ""
+    if parts.len() == 2:
+        return "{fam}___root"
+    val seg = parts[1]
+    val tag = sha256_text("{fam}/{seg}").substring(0, 12)
+    "{fam}__{_sanitize_bucket_segment_v1(seg)}_{tag}"
+
+fn _root_cache_header_v1(producer: text) -> text:
+    "{COLD_ROOT_CACHE_HEADER_V1}\nproducer={sha256_text(producer)}\n"
+
+fn _root_cache_event_valid_v1(event: CompileSourceEventV1) -> bool:
+    event.operation == "create" and
+        compile_source_inventory_path_valid_v1(event.source_identity) and
+        compile_source_inventory_digest_valid_v1(event.content_digest) and
+        compile_source_inventory_digest_valid_v1(event.semantic_digest) and
+        compile_source_inventory_digest_valid_v1(event.export_digest) and
+        compile_source_inventory_digest_valid_v1(event.initializer_digest) and
+        compile_source_inventory_digest_valid_v1(event.provider_digest) and
+        event.byte_count >= 0
+
+fn _root_cache_row_encode_v1(event: CompileSourceEventV1) -> text:
+    "{event.source_identity}\t{event.content_digest}\t{event.semantic_digest}\t" +
+        "{event.export_digest}\t{event.initializer_digest}\t{event.provider_digest}\t" +
+        "{event.byte_count}"
+
+pub fn compiler_inventory_root_cache_read_bucket_v1(
+    cache_root: text, producer: text, bucket: text
+) -> Dict<text, CompileSourceEventV1>:
+    var loaded: Dict<text, CompileSourceEventV1> = {}
+    if cache_root == "" or producer == "" or bucket == "":
+        return loaded
+    val path = "{compiler_inventory_root_cache_dir_v1(cache_root)}/{bucket}.v1"
+    if not file_is_regular_no_follow(path):
+        return loaded
+    val size = file_size(path)
+    if size <= 0 or size > COLD_ROOT_CACHE_MAX_BYTES_V1:
+        return loaded
+    val content = match file_read_regular_no_follow_bounded(path, size):
+        case Err(_): return loaded
+        case Ok(value): value
+    val header = _root_cache_header_v1(producer)
+    if not content.starts_with(header):
+        if content.starts_with("{COLD_ROOT_CACHE_HEADER_V1}\nproducer="):
+            val _deleted = file_delete(path)
+        return loaded
+    val rest = content.substring(header.byte_len())
+    if not rest.starts_with("sha256=") or rest.byte_len() < 72:
+        return loaded
+    val expected_seal = rest.substring(7, 71)
+    if not compile_source_inventory_digest_valid_v1(expected_seal) or
+            rest.substring(71, 72) != "\n":
+        return loaded
+    val body = rest.substring(72)
+    if sha256_text(body) != expected_seal:
+        return loaded
+    val lines = body.split("\n")
+    if lines.len() < 2 or not lines[0].starts_with("count="):
+        return loaded
+    val count = lines[0].substring(6).to_int() ?? -1
+    if count <= 0 or count != lines.len() - 1:
+        return loaded
+    var parsed: [CompileSourceEventV1] = []
+    var idx: i64 = 1
+    while idx < lines.len():
+        val fields = lines[idx].split("\t")
+        if fields.len() != 7:
+            return loaded
+        val byte_count = fields[6].to_int() ?? -1
+        val ev = CompileSourceEventV1(
+            "git", "create", fields[0], fields[1], fields[2], fields[3],
+            fields[4], fields[5], byte_count)
+        if not _root_cache_event_valid_v1(ev):
+            return loaded
+        parsed.push(ev)
+        idx = idx + 1
+    _root_cache_buckets_loaded_v1 = _root_cache_buckets_loaded_v1 + 1
+    for ev in parsed:
+        loaded[ev.source_identity] = ev
+    loaded
+
+pub fn compiler_inventory_root_cache_write_bucket_v1(
+    cache_root: text, producer: text, bucket: text,
+    entries: Dict<text, CompileSourceEventV1>
+) -> bool:
+    if cache_root == "" or producer == "" or bucket == "":
+        return false
+    var keys = entries.keys()
+    keys.sort()
+    var rows: [text] = []
+    for key in keys:
+        if rows.len() >= COLD_ROOT_CACHE_MAX_BUCKET_ROWS_V1:
+            break
+        val ev: CompileSourceEventV1 = entries[key]
+        if _root_cache_event_valid_v1(ev):
+            rows.push(_root_cache_row_encode_v1(ev))
+    if rows.len() == 0:
+        return false
+    val body = "count={rows.len()}\n" + rows.join("\n")
+    if body.byte_len() > COLD_ROOT_CACHE_MAX_BYTES_V1 - 256:
+        return false
+    val dir = compiler_inventory_root_cache_dir_v1(cache_root)
+    if not dir_create_all(dir) or not dir_is_real_no_follow(dir):
+        return false
+    val seal = sha256_text(body)
+    val payload = "{_root_cache_header_v1(producer)}sha256={seal}\n{body}"
+    val ok = file_atomic_write("{dir}/{bucket}.v1", payload)
+    if ok:
+        _root_cache_buckets_written_v1 = _root_cache_buckets_written_v1 + 1
+    ok
+
+pub fn compiler_inventory_root_cache_session_open_v1(
+    cache_root: text
+) -> CompilerInventoryRootCacheSessionV1:
+    val producer = if cache_root != "": cold_checkpoint_producer_v1() else: ""
+    CompilerInventoryRootCacheSessionV1(
+        cache_root: cache_root,
+        producer: producer,
+        buckets: {},
+        dirty_buckets: {})
+
+pub fn compiler_inventory_root_cache_session_bucket_v1(
+    mut session: CompilerInventoryRootCacheSessionV1, identity: text
+) -> (CompilerInventoryRootCacheSessionV1, text, Dict<text, CompileSourceEventV1>?):
+    if session.cache_root == "" or session.producer == "":
+        return (session, "", None)
+    val bucket = compiler_inventory_root_bucket_v1(identity)
+    if bucket == "":
+        return (session, "", None)
+    if not session.buckets.has(bucket):
+        val loaded = compiler_inventory_root_cache_read_bucket_v1(
+            session.cache_root, session.producer, bucket)
+        var next_buckets = session.buckets
+        next_buckets[bucket] = loaded
+        session.buckets = next_buckets
+    val bucket_map: Dict<text, CompileSourceEventV1> = session.buckets[bucket]
+    (session, bucket, Some(bucket_map))
+
+pub fn compiler_inventory_root_cache_session_put_v1(
+    mut session: CompilerInventoryRootCacheSessionV1,
+    bucket: text, event: CompileSourceEventV1
+) -> CompilerInventoryRootCacheSessionV1:
+    if session.cache_root == "" or session.producer == "" or bucket == "":
+        return session
+    val create_ev = if event.operation == "create":
+        event
+    else:
+        CompileSourceEventV1(
+            "git", "create", event.source_identity, event.content_digest,
+            event.semantic_digest, event.export_digest,
+            event.initializer_digest, event.provider_digest, event.byte_count)
+    if not _root_cache_event_valid_v1(create_ev):
+        return session
+    var bucket_map: Dict<text, CompileSourceEventV1> = if session.buckets.has(bucket):
+        session.buckets[bucket]
+    else:
+        {}
+    if bucket_map.has(create_ev.source_identity):
+        val prior: CompileSourceEventV1 = bucket_map[create_ev.source_identity]
+        if prior.content_digest == create_ev.content_digest and
+                prior.byte_count == create_ev.byte_count:
+            return session
+    bucket_map[create_ev.source_identity] = create_ev
+    var next_buckets = session.buckets
+    next_buckets[bucket] = bucket_map
+    session.buckets = next_buckets
+    var next_dirty = session.dirty_buckets
+    next_dirty[bucket] = true
+    session.dirty_buckets = next_dirty
+    session
+
+pub fn compiler_inventory_root_cache_session_flush_v1(
+    session: CompilerInventoryRootCacheSessionV1
+):
+    if session.cache_root == "" or session.producer == "":
+        return
+    for bucket in session.dirty_buckets.keys():
+        if session.buckets.has(bucket):
+            val entries: Dict<text, CompileSourceEventV1> = session.buckets[bucket]
+            val _ok = compiler_inventory_root_cache_write_bucket_v1(
+                session.cache_root, session.producer, bucket, entries)
+
+export COMPILER_INVENTORY_SCOPES_PTR_HEADER_V1, COLD_ROOT_CACHE_HEADER_V1
+export CompilerInventoryRootCacheStatsV1, CompilerInventoryRootCacheSessionV1
+export compiler_inventory_root_cache_reset_stats_v1, compiler_inventory_root_cache_stats_v1
+export compiler_inventory_root_cache_record_scan_v1
+export compiler_inventory_subscope_valid_v1, compiler_inventory_subscope_covers_v1
+export compiler_inventory_subscope_selected_v1, compiler_inventory_subscopes_simplify_v1
+export compiler_inventory_subscopes_uncovered_v1, compiler_inventory_subscopes_subtract_covered_by_v1
+export compiler_inventory_subscopes_has_family_v1, compiler_inventory_subscopes_families_v1
+export compiler_inventory_widen_alias_ancestors_v1
+export compiler_inventory_scopes_pointer_encode_v1
+export compiler_inventory_scopes_pointer_read_v1, compiler_inventory_scopes_pointer_write_v1
+export compiler_inventory_scopes_gc_v1
+export compiler_inventory_root_cache_dir_v1, compiler_inventory_root_bucket_v1
+export compiler_inventory_root_cache_read_bucket_v1, compiler_inventory_root_cache_write_bucket_v1
+export compiler_inventory_root_cache_session_open_v1
+export compiler_inventory_root_cache_session_bucket_v1
+export compiler_inventory_root_cache_session_put_v1
+export compiler_inventory_root_cache_session_flush_v1
