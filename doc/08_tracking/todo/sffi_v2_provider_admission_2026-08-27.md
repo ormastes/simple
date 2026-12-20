@@ -1,7 +1,7 @@
 # TODO: admit SFFI providers with artifact-bound evidence
 
 **Date:** 2026-08-27  
-**Status:** BLOCKED — external provider evidence is not available  
+**Status:** OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 170, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED — external provider evidence is not available  
 **Owner:** SFFI v2 integration owner
 
 ## Remaining work

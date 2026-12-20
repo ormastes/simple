@@ -1,6 +1,6 @@
 # Distributed build: signed local evidence and GitHub integration
 
-Status: BLOCKED
+Status: OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 361, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED
 
 The build workflow and pre-push/PR hook scripts remain dirty work in other lanes. Draft signing and admission modules do not qualify skipping a GitHub build. Current protected checks and candidate-tree scope must be read from live policy before any workflow edit; a local signature alone is a claim by its signer, not proof of mandatory execution. `src/app/build/distribution_acceptance_v1.spl` now rejects incomplete, mixed-candidate or fallback product rows as a pure copied-observation check; its focused spec is authored but has no self-hosted Simple PASS. It does not authenticate downloaded bytes, provenance or CI observations. A bounded `GateReceipt` wire codec and CI fallback adapter are now drafted in separate new files; they have focused unrun specs and Astra static review, but still lack the protected collector and live workflow integration.
 

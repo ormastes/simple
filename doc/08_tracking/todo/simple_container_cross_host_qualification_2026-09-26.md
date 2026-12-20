@@ -1,6 +1,6 @@
 # Simple Container cross-host qualification
 
-Status: BLOCKED pending the selected no-admin policy, source-matched Simple runtime, and accessible Windows Server, Linux, FreeBSD, and macOS fixtures.
+Status: OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 365, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED pending the selected no-admin policy, source-matched Simple runtime, and accessible Windows Server, Linux, FreeBSD, and macOS fixtures.
 
 The shared `RuntimeIdentityV1`/`RuntimeOperationV1` lifecycle contract and SDN capability receipt must be used by the SimpleOS and hosted providers. The provider owns native mutable state; copied capability data is descriptive, never authorization. A workload result needs a real process/task exit, exact attempt identity, bounded output, cleanup, and fresh absence evidence. A host probe alone cannot pass this TODO.
 

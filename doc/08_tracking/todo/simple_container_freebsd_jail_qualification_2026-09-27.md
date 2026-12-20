@@ -1,6 +1,6 @@
 # Qualify the FreeBSD jail-backed Simple Container provider
 
-Status: BLOCKED. Priority: P1. Owner: FreeBSD container integration.
+Status: OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 374, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED. Priority: P1. Owner: FreeBSD container integration.
 
 The shared `ContainerHostCapabilityV1`, `RuntimeIdentityV1`, and
 `RuntimeOperationV1` contracts exist, but there is no FreeBSD jail-backed

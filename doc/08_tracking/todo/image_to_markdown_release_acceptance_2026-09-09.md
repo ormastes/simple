@@ -1,6 +1,6 @@
 # Image-to-Markdown release acceptance
 
-**Status:** Blocked. Source, design, deterministic fixtures, and executable
+**Status:** OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 326, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: Blocked. Source, design, deterministic fixtures, and executable
 acceptance scenarios are present, but this feature is not release-admitted.
 
 Remaining acceptance work:

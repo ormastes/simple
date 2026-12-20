@@ -1,6 +1,6 @@
 # Qualify the Linux rootless Simple Container provider
 
-Status: BLOCKED. Priority: P1. Owner: Linux container integration.
+Status: OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 368, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED. Priority: P1. Owner: Linux container integration.
 
 The shared host capability contract and Linux Podman probe adapter exist in
 `src/lib/common/contracts/container/host_capability_v1.spl` and

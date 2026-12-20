@@ -1,6 +1,6 @@
 # Publish an isolated distributed-build review PR
 
-Status: BLOCKED. Priority: P1. Owner: distributed-build merge owner.
+Status: OPEN — reopened 2026-12-19/20 per canonical TODO DB unblock-wave (row 372, 0c09dc4b75b; no missing physical hardware; software/policy/verification work remains). Was: BLOCKED. Priority: P1. Owner: distributed-build merge owner.
 
 The current checkout is detached and contains a large mixed staged worktree.
 Do not commit or push that combined state as the distributed-build PR. Prepare
