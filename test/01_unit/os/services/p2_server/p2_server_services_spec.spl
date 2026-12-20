@@ -1,0 +1,228 @@
+use os.services.extension_job_journal.{JobEffect}
+use os.services.web.reverse_proxy_service.{
+    BackendHealth, HttpMethodKind, ReverseProxyService
+}
+use os.services.storage.pooled_volume_service.{
+    PoolHealthState, MemberState, PooledVolumeService
+}
+use os.services.storage.replication_protocol.{
+    ConsistencyLevel, ReplicationStep, ExtentTransferRecord, ResumeToken,
+    ReplicationProtocolService
+}
+use os.services.storage.object_file_gateway.{
+    NFS_SMB_SUBSET_OPS, ObjectFileGateway
+}
+use os.services.cluster.ha_quorum_service.{
+    MemberRole, FencingProof, HaQuorumService
+}
+use os.services.server.enterprise_ops_service.{
+    EnterpriseOpsService
+}
+
+describe "SimpleOS P2 Server & Storage Roles (S21-S28)":
+    it "S21 reverse proxy drains, reloads certs, shares GUI/TUI revision, and never duplicates a submitted write":
+        var proxy = ReverseProxyService.new()
+        expect(proxy.register_backend("b1", "10.0.1.1:8080", 1u64, 1u64).is_ok()).to_equal(true)
+        expect(proxy.register_backend("b2", "10.0.1.2:8080", 1u64, 1u64).is_ok()).to_equal(true)
+        expect(proxy.upsert_route("api", "api.local", "/v1", ["b1", "b2"], 2u64, 1000u64).is_ok()).to_equal(true)
+
+        # Cert reload rejects expired certs without replacing active cert
+        expect(proxy.reload_certificate("c-old", "fp-old", 100u64, 200u64).is_err()).to_equal(true)
+        expect(proxy.reload_certificate("c-1", "fp-1", 5000u64, 200u64).unwrap()).to_equal(1u64)
+
+        # Idempotent read retries onto healthy backend b2 when b1 fails
+        val read_res = proxy.dispatch_request("api", "req-r1", "client-a", HttpMethodKind.ReadIdempotent, "dig-r1", "b1", 10000u64)
+        expect(read_res.completed).to_equal(true)
+        expect(read_res.backend_id).to_equal("b2")
+        expect(read_res.attempts).to_equal(2u64)
+
+        # Restore b1, then inject backend failure after write submit -> NO auto-retry / NO duplicate
+        expect(proxy.set_backend_health("b1", BackendHealth.Healthy).is_ok()).to_equal(true)
+        expect(proxy.begin_drain("b2").is_ok()).to_equal(true)
+        val write_res = proxy.dispatch_request("api", "req-w1", "client-a", HttpMethodKind.WriteNonIdempotent, "dig-w1", "b1", 10000u64)
+        expect(write_res.completed).to_equal(false)
+        expect(write_res.unknown_outcome).to_equal(true)
+        expect(write_res.duplicated_write).to_equal(false)
+        expect(write_res.attempts).to_equal(1u64)
+        expect(proxy.can_auto_retry_job(write_res.job_id)).to_equal(false)
+        expect(proxy.reconcile_write(write_res.job_id, JobEffect.Confirmed, "tx-1")).to_equal(true)
+
+        # GUI and TUI observe the exact same active route revision and cert generation
+        val gui = proxy.gui_route_view()
+        val tui = proxy.tui_route_view()
+        expect(gui.active_route_revision).to_equal(tui.active_route_revision)
+        expect(gui.cert_generation).to_equal(tui.cert_generation)
+        expect(gui.cert_id).to_equal("c-1")
+
+    it "S22 pooled volumes enforce failure domains, metadata headroom, intent log, disjoint writable grants, and reboot-safe rebuild":
+        var pool = PooledVolumeService.new("pool-main", 1000u64, 200u64).unwrap()
+        expect(pool.add_mirror_member("m1", "uuid-1", "rack-a", 1000u64).is_ok()).to_equal(true)
+        expect(pool.add_mirror_member("m2-bad", "uuid-2", "rack-a", 1000u64).is_err()).to_equal(true)
+        expect(pool.add_mirror_member("m2", "uuid-2", "rack-b", 1000u64).is_ok()).to_equal(true)
+        expect(pool.create_thin_volume("data", 2000u64, 1500u64).is_ok()).to_equal(true)
+
+        # Overlapping writable grants rejected; disjoint accepted
+        val g1 = pool.acquire_extent_grant("data", "w1", 0u64, 100u64, true).unwrap()
+        expect(pool.acquire_extent_grant("data", "w2", 50u64, 100u64, true).is_err()).to_equal(true)
+        expect(pool.acquire_extent_grant("data", "w2", 100u64, 100u64, true).is_ok()).to_equal(true)
+        expect(pool.acquire_extent_grant("data", "r1", 0u64, 100u64, false).is_ok()).to_equal(true)
+        expect(pool.release_extent_grant(g1).is_ok()).to_equal(true)
+
+        # Dirty-region intent log must persist before ack; data cannot consume metadata headroom
+        val failed_intent = pool.write_with_intent("data", 0u64, 100u64, 10u64, false)
+        expect(failed_intent.ok).to_equal(false)
+        val ok_write = pool.write_with_intent("data", 0u64, 800u64, 20u64, true)
+        expect(ok_write.ok).to_equal(true)
+        expect(ok_write.intent_persisted_before_ack).to_equal(true)
+        val full_data = pool.write_with_intent("data", 800u64, 10u64, 0u64, true)
+        expect(full_data.ok).to_equal(false)
+        expect(full_data.error_id).to_equal("thin_pool_data_full_metadata_headroom_preserved")
+        expect(pool.allocate_emergency_metadata("data", 50u64).is_ok()).to_equal(true)
+        expect(pool.resize_volume("data", 400u64).is_err()).to_equal(true)
+
+        # Remove member under load, interrupt rebuild with reboot, verify not Healthy until flushed + scrubbed
+        expect(pool.remove_member_under_load("m2").is_ok()).to_equal(true)
+        expect(pool.is_healthy()).to_equal(false)
+        val rjob = pool.begin_member_rebuild("m3", "uuid-3", "rack-c", 1000u64, "reb-1").unwrap()
+        pool.simulate_reboot_mid_rebuild()
+        expect(pool.is_healthy()).to_equal(false)
+        expect(pool.get_member("m3").unwrap().state == MemberState.StaleAfterReboot).to_equal(true)
+        expect(pool.complete_rebuild_and_verify("m3", rjob, true).is_err()).to_equal(true)
+        expect(pool.flush_dirty_regions()).to_equal(1u64)
+        expect(pool.complete_rebuild_and_verify("m3", rjob, false).is_err()).to_equal(true)
+        expect(pool.complete_rebuild_and_verify("m3", rjob, true).is_ok()).to_equal(true)
+        expect(pool.is_healthy()).to_equal(true)
+
+    it "S23 replication executes 6-step protocol, checks resume tuple, keeps base pin on lost ack, and verifies clone restore":
+        var repl = ReplicationProtocolService.new(10000u64, "nvfs-v1", 10u64)
+        expect(repl.prepare("t-bad", "ds1", 9u64, 11u64, "nvfs-v1", ConsistencyLevel.CrashConsistent, 200u64, false).is_err()).to_equal(true)
+        expect(repl.prepare("t1", "ds1", 10u64, 11u64, "nvfs-v1", ConsistencyLevel.AppConsistent, 200u64, true).is_ok()).to_equal(true)
+        expect(repl.is_base_pinned("ds1", 10u64)).to_equal(true)
+        expect(repl.stage("t1", 200u64).is_ok()).to_equal(true)
+
+        val e1 = ExtentTransferRecord(dataset_id: "ds1", base_generation: 10u64, target_generation: 11u64, record_seq: 1u64, offset_bytes: 0u64, length_bytes: 100u64, checksum_tag: "cs1")
+        expect(repl.transfer_extent("t1", e1).unwrap()).to_equal(100u64)
+
+        # Resume must match (dataset_id, base_generation, target_generation, verified_offset)
+        val tok = repl.issue_resume_token("t1").unwrap()
+        expect(repl.resume_transfer("t1", tok).unwrap()).to_equal(100u64)
+        val bad_tok = ResumeToken(dataset_id: "ds1", base_generation: 10u64, target_generation: 11u64, verified_offset: 50u64)
+        expect(repl.resume_transfer("t1", bad_tok).is_err()).to_equal(true)
+
+        # Transfer mismatched repeat rejected; second extent completes coverage
+        val e1_bad = ExtentTransferRecord(dataset_id: "ds1", base_generation: 10u64, target_generation: 11u64, record_seq: 1u64, offset_bytes: 0u64, length_bytes: 100u64, checksum_tag: "tampered")
+        expect(repl.transfer_extent("t1", e1_bad).is_err()).to_equal(true)
+        val e2 = ExtentTransferRecord(dataset_id: "ds1", base_generation: 10u64, target_generation: 11u64, record_seq: 2u64, offset_bytes: 100u64, length_bytes: 100u64, checksum_tag: "cs2")
+        expect(repl.transfer_extent("t1", e2).unwrap()).to_equal(200u64)
+        expect(repl.validate("t1", true, true).is_ok()).to_equal(true)
+
+        # Lost ack keeps source retention cursor and base pin untouched until status query
+        val st_pending = repl.commit("t1", "rcpt-11", true).unwrap()
+        expect(st_pending == ReplicationStep.CommitAckPending).to_equal(true)
+        expect(repl.get_session("t1").unwrap().source_retention_cursor).to_equal(10u64)
+        expect(repl.is_base_pinned("ds1", 10u64)).to_equal(true)
+
+        val st_confirmed = repl.query_commit_status("t1").unwrap()
+        expect(st_confirmed == ReplicationStep.Committed).to_equal(true)
+        expect(repl.get_session("t1").unwrap().source_retention_cursor).to_equal(11u64)
+
+        # Independent clone restore drill required before releasing base pin
+        val bad_clone = repl.restore_and_verify_clone("t1", "ds1", true, true, true, true)
+        expect(bad_clone.ok).to_equal(false)
+        val drill = repl.restore_and_verify_clone("t1", "ds1-restore-clone", true, true, true, true)
+        expect(drill.ok).to_equal(true)
+        expect(drill.base_pin_released).to_equal(true)
+        expect(repl.is_base_pinned("ds1", 10u64)).to_equal(false)
+
+    it "S24 object/file gateway enforces conditional writes, versioning, quotas, rename conflicts, cleanup, and revocation":
+        var gw = ObjectFileGateway.new()
+        expect(gw.supported_file_ops().len()).to_equal(NFS_SMB_SUBSET_OPS.len())
+        expect(gw.set_tenant_quota("t1", 500u64).is_ok()).to_equal(true)
+
+        val w1 = gw.put_object_conditional("t1", "alice", "docs/a.txt", 100u64, "d1", true, 0u64)
+        expect(w1.ok).to_equal(true)
+        expect(gw.put_object_conditional("t1", "alice", "docs/a.txt", 100u64, "d2", true, 0u64).ok).to_equal(false)
+        val w2 = gw.put_object_conditional("t1", "alice", "docs/a.txt", 120u64, "d2", false, w1.version_id)
+        expect(w2.ok).to_equal(true)
+        expect(gw.get_object_version("t1", "alice", "docs/a.txt", w1.version_id).unwrap().payload_digest).to_equal("d1")
+
+        # Concurrent rename conflict rejected on stale version
+        expect(gw.rename_object("t1", "alice", "docs/a.txt", "docs/b.txt", w1.version_id).is_err()).to_equal(true)
+        expect(gw.rename_object("t1", "alice", "docs/a.txt", "docs/b.txt", w2.version_id).is_ok()).to_equal(true)
+
+        # Failed multipart upload cleanup reclaims staged quota bytes
+        expect(gw.begin_multipart("t1", "alice", "up-1", "big.bin").is_ok()).to_equal(true)
+        expect(gw.upload_part("up-1", "alice", 1u64, 200u64, "p1").unwrap()).to_equal(200u64)
+        gw.mark_upload_failed("up-1")
+        expect(gw.cleanup_failed_uploads()).to_equal(1u64)
+        expect(gw.get_tenant_quota("t1").unwrap().staged_bytes).to_equal(0u64)
+        expect(gw.active_failed_upload_count()).to_equal(0u64)
+
+        # Immediate principal revocation blocks subsequent ops
+        gw.revoke_principal("alice")
+        expect(gw.list_objects("t1", "alice", "docs/").is_err()).to_equal(true)
+        expect(gw.put_object_conditional("t1", "alice", "docs/c.txt", 10u64, "d3", true, 0u64).ok).to_equal(false)
+
+    it "S25 HA quorum prevents partition dual writers, requires fencing proof, and forces read-only rejoin resync":
+        var ha = HaQuorumService.new_three_voter("cluster-1", "n1", "n2", "n3", 1u64).unwrap()
+        expect(ha.write_with_epoch("n1", 1u64, "tx-1").accepted).to_equal(true)
+
+        # Partition: n1 isolated in group 2; n2+n3 form majority in group 1
+        expect(ha.set_partition_group("n1", 2u64).is_ok()).to_equal(true)
+        expect(ha.write_with_epoch("n1", 1u64, "tx-split").accepted).to_equal(false)
+
+        # Promotion refused without verified fencing proof
+        val bad_fence = FencingProof(fenced_node_id: "n1", fenced_epoch: 1u64, witness_token: "", storage_target_revoked: false, verified: false)
+        expect(ha.promote_leader("n2", bad_fence, "prom-bad").promoted).to_equal(false)
+
+        # Valid fencing proof promotes n2 with strictly greater epoch
+        val good_fence = FencingProof(fenced_node_id: "n1", fenced_epoch: 1u64, witness_token: "fence-ok-1", storage_target_revoked: true, verified: true)
+        val prom = ha.promote_leader("n2", good_fence, "prom-ok")
+        expect(prom.promoted).to_equal(true)
+        expect(prom.new_epoch).to_equal(2u64)
+        expect(ha.write_with_epoch("n2", 1u64, "tx-stale").accepted).to_equal(false)
+        expect(ha.write_with_epoch("n2", 2u64, "tx-2").accepted).to_equal(true)
+
+        # Returning member rejoins ReadOnlySyncing and must resync before eligibility
+        expect(ha.rejoin_member_readonly("n1", 1u64).unwrap() == MemberRole.ReadOnlySyncing).to_equal(true)
+        expect(ha.resync_member("n1", 1u64).is_err()).to_equal(true)
+        expect(ha.resync_member("n1", 2u64).unwrap() == MemberRole.Follower).to_equal(true)
+
+    it "S26-S28 enterprise ops reconcile leases, isolate BMC outage, reject stale targets, manage certs, and redact audits":
+        var ops = EnterpriseOpsService.new("10.50.0")
+        val ep1 = ops.allocate_endpoint_lease("wk-1", 2u64, "veth1").unwrap()
+        val ep2 = ops.allocate_endpoint_lease("wk-2", 1u64, "veth2").unwrap()
+        expect(ep1.ip_address != ep2.ip_address).to_equal(true)
+        expect(ops.allocate_endpoint_lease("wk-1", 1u64, "veth1-old").is_err()).to_equal(true)
+        expect(ops.allocate_mount_lease("wk-1", 2u64, "vol-a", "/data", false).is_ok()).to_equal(true)
+        val rec = ops.reconcile_leases_after_controller_loss()
+        expect(rec.adopted_endpoints).to_equal(2u64)
+        expect(rec.duplicate_ips_found).to_equal(0u64)
+        expect(rec.duplicate_mounts_found).to_equal(0u64)
+
+        ops.register_bmc_node("srv-1", "10.90.0.1", 5u64, 90, 220u64)
+        expect(ops.execute_redfish_op("srv-1", 4u64, "chassis.status", "rf-stale").is_err()).to_equal(true)
+        expect(ops.execute_redfish_op("srv-1", 5u64, "bios.wipe", "rf-bad").is_err()).to_equal(true)
+        expect(ops.execute_redfish_op("srv-1", 5u64, "chassis.status", "rf-ok").is_ok()).to_equal(true)
+        expect(ops.export_snmp_summary("srv-1").unwrap().contains("temp_c=90")).to_equal(true)
+        expect(ops.simulate_mgmt_network_loss("srv-1").unwrap()).to_equal(true)
+
+        ops.federate_identity("u-ops", "corp.example", ["admins", "storage"])
+        expect(ops.check_group_access("u-ops", "storage", "super-secret-token")).to_equal(true)
+        expect(ops.remove_from_group("u-ops", "storage").is_ok()).to_equal(true)
+        expect(ops.check_group_access("u-ops", "storage", "secret-2")).to_equal(false)
+
+        ops.set_directory_outage(true, true)
+        expect(ops.check_group_access("u-ops", "local-recovery", "pw-xyz")).to_equal(true)
+        expect(ops.check_group_access("u-ops", "admins", "pw-xyz")).to_equal(false)
+
+        # Audit log redacts sensitive tokens/passwords
+        val last_audit = ops.audit_log[ops.audit_log.len() - 1]
+        expect(last_audit.detail_redacted).to_equal("[REDACTED_SENSITIVE_FIELDS]")
+
+        expect(ops.issue_service_cert("svc-tls", "api.corp", 1000u64)).to_equal(1u64)
+        expect(ops.validate_service_cert("svc-tls", 1500u64).is_err()).to_equal(true)
+        expect(ops.renew_service_cert("svc-tls", 5000u64).unwrap()).to_equal(2u64)
+        expect(ops.validate_service_cert("svc-tls", 1500u64).is_ok()).to_equal(true)
+        expect(ops.revoke_service_cert("svc-tls").is_ok()).to_equal(true)
+        expect(ops.validate_service_cert("svc-tls", 1500u64).is_err()).to_equal(true)

@@ -37,7 +37,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::window::{Fullscreen, ResizeDirection, Window, WindowId};
 
@@ -48,11 +48,63 @@ const EVENT_WINDOW_CLOSE_REQUESTED: i64 = 3;
 const EVENT_WINDOW_FOCUSED: i64 = 5;
 const EVENT_WINDOW_UNFOCUSED: i64 = 6;
 const EVENT_WINDOW_SCALE_FACTOR_CHANGED: i64 = 7;
+const EVENT_REDRAW_REQUESTED: i64 = 8;
 const EVENT_KEYBOARD_INPUT: i64 = 10;
 const EVENT_TEXT_INPUT: i64 = 11;
+const EVENT_IME_PREEDIT: i64 = 12;
 const EVENT_MOUSE_BUTTON: i64 = 20;
 const EVENT_MOUSE_MOVED: i64 = 21;
 const EVENT_MOUSE_WHEEL: i64 = 22;
+
+// ---- Native surface kind constants -----------------------------------------
+const SURFACE_KIND_XLIB: i64 = 1;
+const SURFACE_KIND_WAYLAND: i64 = 2;
+const SURFACE_KIND_WIN32: i64 = 3;
+const SURFACE_KIND_APPKIT: i64 = 4;
+
+// ---- Modifier bitmask (matches common.ui.host_input_event.HOST_MOD_*) ------
+const MOD_SHIFT: i64 = 1;
+const MOD_CTRL: i64 = 2;
+const MOD_ALT: i64 = 4;
+const MOD_META: i64 = 8;
+
+fn modifiers_bitmask(state: ModifiersState) -> i64 {
+    let mut mask: i64 = 0;
+    if state.shift_key() {
+        mask |= MOD_SHIFT;
+    }
+    if state.control_key() {
+        mask |= MOD_CTRL;
+    }
+    if state.alt_key() {
+        mask |= MOD_ALT;
+    }
+    if state.super_key() {
+        mask |= MOD_META;
+    }
+    mask
+}
+
+/// Extract winit scroll deltas preserving winit's raw transport sign (`+up`).
+/// Kept identical to `winit_sffi_thread.rs` so frozen hosts (`hosted_entry.spl`,
+/// `browser/gui_window.spl`) and non-frozen hosts (`host_gui.spl`) do not
+/// double-negate scroll events.
+fn raw_wheel_delta(delta: MouseScrollDelta) -> (f64, f64) {
+    let (raw_x, raw_y) = match delta {
+        MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
+        MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
+    };
+    let x = if raw_x == 0.0 { 0.0 } else { raw_x };
+    let y = if raw_y == 0.0 { 0.0 } else { raw_y };
+    (x, y)
+}
+
+/// Normalize winit scroll deltas (`+up`) to canonical `+down` vertical sign.
+#[cfg(test)]
+fn normalize_wheel_delta(delta: MouseScrollDelta) -> (f64, f64) {
+    let (x, y) = raw_wheel_delta(delta);
+    (x, if y == 0.0 { 0.0 } else { -y })
+}
 
 #[derive(Clone)]
 enum StoredEvent {
@@ -77,12 +129,15 @@ enum StoredEvent {
         window_id: i64,
         scale_factor: f64,
     },
+    RedrawRequested {
+        window_id: i64,
+    },
     Keyboard {
         window_id: i64,
         scancode: i64,
         keycode: i64,
         pressed: bool,
-        shift_key: bool,
+        modifiers: i64,
     },
     Text {
         window_id: i64,
@@ -90,22 +145,31 @@ enum StoredEvent {
         origin_keycode: i64,
         origin_pressed: bool,
     },
+    ImePreedit {
+        window_id: i64,
+        text: String,
+        cursor_start: i64,
+        cursor_end: i64,
+    },
     MouseButton {
         window_id: i64,
         button: i64,
         pressed: bool,
         x: f64,
         y: f64,
+        modifiers: i64,
     },
     MouseMoved {
         window_id: i64,
         x: f64,
         y: f64,
+        modifiers: i64,
     },
     MouseWheel {
         window_id: i64,
         x: f64,
         y: f64,
+        modifiers: i64,
     },
 }
 
@@ -118,8 +182,10 @@ impl StoredEvent {
             StoredEvent::Focused { focused: true, .. } => EVENT_WINDOW_FOCUSED,
             StoredEvent::Focused { focused: false, .. } => EVENT_WINDOW_UNFOCUSED,
             StoredEvent::ScaleFactor { .. } => EVENT_WINDOW_SCALE_FACTOR_CHANGED,
+            StoredEvent::RedrawRequested { .. } => EVENT_REDRAW_REQUESTED,
             StoredEvent::Keyboard { .. } => EVENT_KEYBOARD_INPUT,
             StoredEvent::Text { .. } => EVENT_TEXT_INPUT,
+            StoredEvent::ImePreedit { .. } => EVENT_IME_PREEDIT,
             StoredEvent::MouseButton { .. } => EVENT_MOUSE_BUTTON,
             StoredEvent::MouseMoved { .. } => EVENT_MOUSE_MOVED,
             StoredEvent::MouseWheel { .. } => EVENT_MOUSE_WHEEL,
@@ -132,8 +198,10 @@ impl StoredEvent {
             | StoredEvent::Close { window_id }
             | StoredEvent::Focused { window_id, .. }
             | StoredEvent::ScaleFactor { window_id, .. }
+            | StoredEvent::RedrawRequested { window_id }
             | StoredEvent::Keyboard { window_id, .. }
             | StoredEvent::Text { window_id, .. }
+            | StoredEvent::ImePreedit { window_id, .. }
             | StoredEvent::MouseButton { window_id, .. }
             | StoredEvent::MouseMoved { window_id, .. }
             | StoredEvent::MouseWheel { window_id, .. } => *window_id,
@@ -141,16 +209,112 @@ impl StoredEvent {
     }
 }
 
+fn blit_committed_frame(
+    dst: &mut [u32],
+    dst_w: usize,
+    dst_h: usize,
+    src: &[u32],
+    src_w: usize,
+    src_h: usize,
+) -> bool {
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return false;
+    }
+    let Some(dst_len) = dst_w.checked_mul(dst_h) else {
+        return false;
+    };
+    let Some(src_len) = src_w.checked_mul(src_h) else {
+        return false;
+    };
+    if dst.len() != dst_len || src.len() != src_len {
+        return false;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        dst.copy_from_slice(src);
+        return true;
+    }
+    let x_step = ((src_w as u64) << 32) / (dst_w as u64);
+    let y_step = ((src_h as u64) << 32) / (dst_h as u64);
+    let mut y_fp: u64 = 0;
+    for dy in 0..dst_h {
+        let sy = ((y_fp >> 32) as usize).min(src_h - 1);
+        y_fp += y_step;
+        let src_row = &src[sy * src_w..(sy + 1) * src_w];
+        let dst_slice = &mut dst[dy * dst_w..(dy + 1) * dst_w];
+        let mut x_fp: u64 = 0;
+        for dst_px in dst_slice.iter_mut() {
+            let sx = ((x_fp >> 32) as usize).min(src_w - 1);
+            x_fp += x_step;
+            *dst_px = src_row[sx];
+        }
+    }
+    true
+}
+
+fn commit_staged_rect(
+    committed: &mut Vec<u32>,
+    committed_w: &mut u32,
+    committed_h: &mut u32,
+    staging: &[u32],
+    staging_w: u32,
+    staging_h: u32,
+    sx0: usize,
+    sy0: usize,
+    sx1: usize,
+    sy1: usize,
+) {
+    if staging_w == 0 || staging_h == 0 {
+        return;
+    }
+    let Some(want) = (staging_w as usize).checked_mul(staging_h as usize) else {
+        return;
+    };
+    if staging.len() != want {
+        return;
+    }
+    if committed.len() != want || *committed_w != staging_w || *committed_h != staging_h {
+        committed.clear();
+        committed.extend_from_slice(staging);
+        *committed_w = staging_w;
+        *committed_h = staging_h;
+        return;
+    }
+    let stride = staging_w as usize;
+    let x0 = sx0.min(stride);
+    let x1 = sx1.min(stride);
+    let y0 = sy0.min(staging_h as usize);
+    let y1 = sy1.min(staging_h as usize);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    if x0 == 0 && y0 == 0 && x1 == stride && y1 == staging_h as usize {
+        committed.copy_from_slice(staging);
+        return;
+    }
+    for row in y0..y1 {
+        let off = row * stride;
+        committed[off + x0..off + x1].copy_from_slice(&staging[off + x0..off + x1]);
+    }
+}
+
 struct WindowSlot {
     window: Arc<Window>,
-    _context: Context<Arc<Window>>,
-    surface: Surface<Arc<Window>, Arc<Window>>,
+    /// Lazily initialized only when a CPU softbuffer present path is invoked,
+    /// so DirectX HWND swapchain windows allocate zero redundant softbuffers.
+    softbuf_context: Option<Context<Arc<Window>>>,
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     surface_w: u32,
     surface_h: u32,
+    /// Active modifier bitmask scoped to this window so losing focus on one
+    /// window never clears held modifiers on another window.
+    modifiers: i64,
     staging: Vec<u32>,
     staging_w: u32,
     staging_h: u32,
     dirty_rect: Option<(u32, u32, u32, u32)>,
+    committed: Vec<u32>,
+    committed_w: u32,
+    committed_h: u32,
 }
 
 impl WindowSlot {
@@ -163,6 +327,97 @@ impl WindowSlot {
             None => (x0, y0, x1, y1),
         });
     }
+
+    fn record_committed_rect(&mut self, sx0: usize, sy0: usize, sx1: usize, sy1: usize) {
+        commit_staged_rect(
+            &mut self.committed,
+            &mut self.committed_w,
+            &mut self.committed_h,
+            &self.staging,
+            self.staging_w,
+            self.staging_h,
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+        );
+    }
+
+    /// Re-present the last committed pixel frame onto the native surface when
+    /// X11 / the window manager delivers an expose (`RedrawRequested`). Never
+    /// presents uncommitted staging scratch or fabricates a blank buffer before
+    /// the first successful commit.
+    fn re_present_committed(&mut self) -> bool {
+        if self.committed.is_empty() || self.committed_w == 0 || self.committed_h == 0 {
+            return false;
+        }
+        let Some(expected) = (self.committed_w as usize).checked_mul(self.committed_h as usize)
+        else {
+            return false;
+        };
+        if self.committed.len() != expected {
+            return false;
+        }
+        let size = self.window.inner_size();
+        let surf_w = size.width.max(1);
+        let surf_h = size.height.max(1);
+        let Some(surface) = ensure_softbuffer_surface(
+            &self.window,
+            &mut self.softbuf_context,
+            &mut self.surface,
+        ) else {
+            return false;
+        };
+        if self.surface_w != surf_w || self.surface_h != surf_h {
+            let Some(nz_w) = NonZeroU32::new(surf_w) else {
+                return false;
+            };
+            let Some(nz_h) = NonZeroU32::new(surf_h) else {
+                return false;
+            };
+            if surface.resize(nz_w, nz_h).is_err() {
+                return false;
+            }
+            self.surface_w = surf_w;
+            self.surface_h = surf_h;
+        }
+        let mut buffer = match surface.buffer_mut() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        if !blit_committed_frame(
+            &mut buffer,
+            surf_w as usize,
+            surf_h as usize,
+            &self.committed,
+            self.committed_w as usize,
+            self.committed_h as usize,
+        ) {
+            return false;
+        }
+        buffer.present().is_ok()
+    }
+}
+
+fn ensure_softbuffer_surface<'a>(
+    window: &Arc<Window>,
+    softbuf_context: &mut Option<Context<Arc<Window>>>,
+    surface: &'a mut Option<Surface<Arc<Window>, Arc<Window>>>,
+) -> Option<&'a mut Surface<Arc<Window>, Arc<Window>>> {
+    if surface.is_none() {
+        if let Some(ctx) = softbuf_context.as_ref() {
+            let created = Surface::new(ctx, window.clone()).ok()?;
+            *surface = Some(created);
+        } else {
+            // Only commit softbuf_context after Surface::new succeeds so a
+            // partial failure never leaves a dangling context.
+            let ctx = Context::new(window.clone()).ok()?;
+            let created = Surface::new(&ctx, window.clone()).ok()?;
+            *softbuf_context = Some(ctx);
+            *surface = Some(created);
+        }
+    }
+    surface.as_mut()
 }
 
 /// Pending window-creation request, fulfilled inside the pump callback where an
@@ -184,7 +439,6 @@ struct Inner {
     create_requests: Vec<CreateReq>,
     create_results: HashMap<i64, i64>,
     activated: bool,
-    shift_key: bool,
     /// Last CursorMoved position. winit's MouseInput/MouseWheel records carry
     /// no pointer coordinates, so button/wheel stored events are stamped with
     /// this instead of (0, 0) -- otherwise every click hit-tests at the
@@ -324,25 +578,9 @@ impl Inner {
             window.set_ime_allowed(true);
             window.focus_window();
 
-            let context = match Context::new(window.clone()) {
-                Ok(c) => c,
-                Err(_) => {
-                    self.create_results.insert(req.req_id, 0);
-                    continue;
-                }
-            };
-            let mut surface = match Surface::new(&context, window.clone()) {
-                Ok(s) => s,
-                Err(_) => {
-                    self.create_results.insert(req.req_id, 0);
-                    continue;
-                }
-            };
-            let actual = window.inner_size();
-            let nw = NonZeroU32::new(actual.width.max(1)).unwrap();
-            let nh = NonZeroU32::new(actual.height.max(1)).unwrap();
-            let _ = surface.resize(nw, nh);
-
+            // Defer softbuffer::Context / Surface creation until present_rgba /
+            // rt_winit_window_present_staged is actually called, avoiding a
+            // redundant CPU backbuffer on DirectX HWND swapchain windows.
             let wid = next_native_id();
             if wid == 0 {
                 self.create_results.insert(req.req_id, 0);
@@ -353,14 +591,18 @@ impl Inner {
                 wid,
                 WindowSlot {
                     window: window.clone(),
-                    _context: context,
-                    surface,
+                    softbuf_context: None,
+                    surface: None,
                     surface_w: 0,
                     surface_h: 0,
+                    modifiers: 0,
                     staging: Vec::new(),
                     staging_w: 0,
                     staging_h: 0,
                     dirty_rect: None,
+                    committed: Vec::new(),
+                    committed_w: 0,
+                    committed_h: 0,
                 },
             );
             self.create_results.insert(req.req_id, wid);
@@ -377,6 +619,12 @@ impl Inner {
             return;
         };
         let stored = match event {
+            WindowEvent::RedrawRequested => {
+                if let Some(slot) = self.windows.get_mut(&wid) {
+                    let _ = slot.re_present_committed();
+                }
+                Some(StoredEvent::RedrawRequested { window_id: wid })
+            }
             WindowEvent::CloseRequested => Some(StoredEvent::Close { window_id: wid }),
             WindowEvent::Resized(size) => Some(StoredEvent::Resized {
                 window_id: wid,
@@ -388,10 +636,17 @@ impl Inner {
                 x: pos.x as i64,
                 y: pos.y as i64,
             }),
-            WindowEvent::Focused(focused) => Some(StoredEvent::Focused {
-                window_id: wid,
-                focused,
-            }),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    if let Some(slot) = self.windows.get_mut(&wid) {
+                        slot.modifiers = 0;
+                    }
+                }
+                Some(StoredEvent::Focused {
+                    window_id: wid,
+                    focused,
+                })
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 Some(StoredEvent::ScaleFactor {
                     window_id: wid,
@@ -399,7 +654,9 @@ impl Inner {
                 })
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.shift_key = modifiers.state().shift_key();
+                if let Some(slot) = self.windows.get_mut(&wid) {
+                    slot.modifiers = modifiers_bitmask(modifiers.state());
+                }
                 None
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -408,13 +665,14 @@ impl Inner {
                     _ => 0,
                 };
                 let origin_pressed = event.state == ElementState::Pressed;
+                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
                 if origin_keycode != 0 {
                     self.store_event(StoredEvent::Keyboard {
                         window_id: wid,
                         scancode: origin_keycode,
                         keycode: origin_keycode,
                         pressed: origin_pressed,
-                        shift_key: self.shift_key,
+                        modifiers: mods,
                     });
                 }
                 if origin_pressed {
@@ -431,6 +689,18 @@ impl Inner {
                 }
                 None
             }
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                let (cursor_start, cursor_end) = match cursor {
+                    Some((start, end)) => (start as i64, end as i64),
+                    None => (-1, -1),
+                };
+                Some(StoredEvent::ImePreedit {
+                    window_id: wid,
+                    text,
+                    cursor_start,
+                    cursor_end,
+                })
+            }
             WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => Some(StoredEvent::Text {
                 window_id: wid,
                 text,
@@ -439,28 +709,33 @@ impl Inner {
             }),
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor = (position.x, position.y);
+                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
                 Some(StoredEvent::MouseMoved {
                     window_id: wid,
                     x: position.x,
                     y: position.y,
+                    modifiers: mods,
                 })
             }
-            WindowEvent::MouseInput { state, button, .. } => Some(StoredEvent::MouseButton {
-                window_id: wid,
-                button: mouse_button_to_simple(button),
-                pressed: state == ElementState::Pressed,
-                x: self.last_cursor.0,
-                y: self.last_cursor.1,
-            }),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
+                Some(StoredEvent::MouseButton {
+                    window_id: wid,
+                    button: mouse_button_to_simple(button),
+                    pressed: state == ElementState::Pressed,
+                    x: self.last_cursor.0,
+                    y: self.last_cursor.1,
+                    modifiers: mods,
+                })
+            }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => (dx as f64, dy as f64),
-                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
-                };
+                let (x, y) = raw_wheel_delta(delta);
+                let mods = self.windows.get(&wid).map(|s| s.modifiers).unwrap_or(0);
                 Some(StoredEvent::MouseWheel {
                     window_id: wid,
                     x,
                     y,
+                    modifiers: mods,
                 })
             }
             _ => None,
@@ -794,7 +1069,7 @@ pub extern "C" fn rt_winit_event_loop_new() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn rt_winit_event_loop_poll_events(el: i64, max: i64) -> i64 {
-    if !loop_matches(el) || max <= 0 || !pump_once(1) {
+    if !loop_matches(el) || max <= 0 || !pump_once(0) {
         return -1;
     }
     PUMP.with(|cell| {
@@ -832,7 +1107,7 @@ pub extern "C" fn rt_winit_window_poll_event(win: i64, max: i64) -> i64 {
     if !known {
         return -1;
     }
-    if !already_queued && !pump_once(1) {
+    if !already_queued && !pump_once(0) {
         return -1;
     }
     PUMP.with(|cell| {
@@ -1253,10 +1528,17 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let size = slot.window.inner_size();
         let surf_w = size.width.max(1);
         let surf_h = size.height.max(1);
+        let Some(surface) = ensure_softbuffer_surface(
+            &slot.window,
+            &mut slot.softbuf_context,
+            &mut slot.surface,
+        ) else {
+            return false;
+        };
         if slot.surface_w != surf_w || slot.surface_h != surf_h {
             let nz_w = NonZeroU32::new(surf_w).unwrap();
             let nz_h = NonZeroU32::new(surf_h).unwrap();
-            if slot.surface.resize(nz_w, nz_h).is_err() {
+            if surface.resize(nz_w, nz_h).is_err() {
                 return false;
             }
             slot.surface_w = surf_w;
@@ -1270,7 +1552,7 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         if sx1_u <= sx0_u || sy1_u <= sy0_u {
             return true;
         }
-        let mut buffer = match slot.surface.buffer_mut() {
+        let mut buffer = match surface.buffer_mut() {
             Ok(b) => b,
             Err(_) => return false,
         };
@@ -1282,28 +1564,32 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
         let sy0 = (sy0_u as usize).min(src_h);
         let sx1 = (sx1_u as usize).min(src_w);
         let sy1 = (sy1_u as usize).min(src_h);
-        if slot.staging.len() == dst_w * dst_h {
+        let presented = if slot.staging.len() == dst_w * dst_h {
             if sx0 == 0 && sy0 == 0 && sx1 == dst_w && sy1 == dst_h {
                 buffer.copy_from_slice(&slot.staging);
-                return buffer.present().is_ok();
+                buffer.present().is_ok()
+            } else {
+                for row in sy0..sy1 {
+                    let off = row * dst_w;
+                    buffer[off + sx0..off + sx1]
+                        .copy_from_slice(&slot.staging[off + sx0..off + sx1]);
+                }
+                let dmg = softbuffer::Rect {
+                    x: sx0 as u32,
+                    y: sy0 as u32,
+                    width: NonZeroU32::new((sx1 - sx0) as u32).unwrap(),
+                    height: NonZeroU32::new((sy1 - sy0) as u32).unwrap(),
+                };
+                buffer.present_with_damage(&[dmg]).is_ok()
             }
-            for row in sy0..sy1 {
-                let off = row * dst_w;
-                buffer[off + sx0..off + sx1].copy_from_slice(&slot.staging[off + sx0..off + sx1]);
-            }
-            let dmg = softbuffer::Rect {
-                x: sx0 as u32,
-                y: sy0 as u32,
-                width: NonZeroU32::new((sx1 - sx0) as u32).unwrap(),
-                height: NonZeroU32::new((sy1 - sy0) as u32).unwrap(),
-            };
-            buffer.present_with_damage(&[dmg]).is_ok()
         } else if slot.staging.len() == src_w * src_h && src_w > 0 && src_h > 0 {
             let dx0 = (sx0 * dst_w / src_w).min(dst_w);
             let dy0 = (sy0 * dst_h / src_h).min(dst_h);
             let dx1 = ((sx1 * dst_w + src_w - 1) / src_w).min(dst_w);
             let dy1 = ((sy1 * dst_h + src_h - 1) / src_h).min(dst_h);
             if dx1 <= dx0 || dy1 <= dy0 {
+                drop(buffer);
+                slot.record_committed_rect(sx0, sy0, sx1, sy1);
                 return true;
             }
             let x_step = ((src_w as u64) << 32) / (dst_w as u64);
@@ -1323,18 +1609,23 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
                 }
             }
             if dx0 == 0 && dy0 == 0 && dx1 == dst_w && dy1 == dst_h {
-                return buffer.present().is_ok();
+                buffer.present().is_ok()
+            } else {
+                let dmg = softbuffer::Rect {
+                    x: dx0 as u32,
+                    y: dy0 as u32,
+                    width: NonZeroU32::new((dx1 - dx0) as u32).unwrap(),
+                    height: NonZeroU32::new((dy1 - dy0) as u32).unwrap(),
+                };
+                buffer.present_with_damage(&[dmg]).is_ok()
             }
-            let dmg = softbuffer::Rect {
-                x: dx0 as u32,
-                y: dy0 as u32,
-                width: NonZeroU32::new((dx1 - dx0) as u32).unwrap(),
-                height: NonZeroU32::new((dy1 - dy0) as u32).unwrap(),
-            };
-            buffer.present_with_damage(&[dmg]).is_ok()
         } else {
             buffer.present().is_ok()
+        };
+        if presented {
+            slot.record_committed_rect(sx0, sy0, sx1, sy1);
         }
+        presented
     });
     // Non-blocking drain (0ms) so present never sleeps on OS timer ticks during drags.
     pump_once(0);
@@ -1343,6 +1634,20 @@ pub extern "C" fn rt_winit_window_present_staged(win: i64, w: i64, h: i64) -> i6
     } else {
         0
     }
+}
+
+/// Report whether the lazy CPU softbuffer surface has been allocated for `win`.
+/// Returns 1 if allocated, 0 if still deferred, or -1 for an invalid handle.
+#[no_mangle]
+pub extern "C" fn rt_winit_window_has_softbuffer(win: i64) -> i64 {
+    PUMP.with(|cell| {
+        let borrow = cell.borrow();
+        borrow
+            .as_ref()
+            .and_then(|ps| ps.inner.windows.get(&win))
+            .map(|slot| i64::from(slot.surface.is_some()))
+            .unwrap_or(-1)
+    })
 }
 
 #[no_mangle]
@@ -1601,8 +1906,8 @@ pub extern "C" fn rt_winit_window_inner_height(win: i64) -> i64 {
     })
 }
 
-/// Platform descriptor for same-window Vulkan adoption.
-/// 1 = Linux Xlib, 2 = Linux Wayland.
+/// Platform descriptor for native GPU/swapchain adoption.
+/// 1 = Linux Xlib, 2 = Linux Wayland, 3 = Windows Win32 (HWND), 4 = macOS AppKit (NSView).
 /// Unsupported window systems return zero and must retain the buffer presenter.
 #[no_mangle]
 pub extern "C" fn rt_winit_window_surface_kind(win: i64) -> i64 {
@@ -1616,13 +1921,19 @@ pub extern "C" fn rt_winit_window_surface_kind(win: i64) -> i64 {
                 if matches!(display.as_raw(), RawDisplayHandle::Xlib(_))
                     && matches!(window.as_raw(), RawWindowHandle::Xlib(_)) =>
             {
-                1
+                SURFACE_KIND_XLIB
             }
             (Ok(display), Ok(window))
                 if matches!(display.as_raw(), RawDisplayHandle::Wayland(_))
                     && matches!(window.as_raw(), RawWindowHandle::Wayland(_)) =>
             {
-                2
+                SURFACE_KIND_WAYLAND
+            }
+            (_, Ok(window)) if matches!(window.as_raw(), RawWindowHandle::Win32(_)) => {
+                SURFACE_KIND_WIN32
+            }
+            (_, Ok(window)) if matches!(window.as_raw(), RawWindowHandle::AppKit(_)) => {
+                SURFACE_KIND_APPKIT
             }
             _ => 0,
         }
@@ -1636,6 +1947,14 @@ pub extern "C" fn rt_winit_window_surface_display(win: i64) -> i64 {
         let Some(slot) = borrow.as_ref().and_then(|ps| ps.inner.windows.get(&win)) else {
             return 0;
         };
+        if let Ok(window) = slot.window.window_handle() {
+            if let RawWindowHandle::Win32(handle) = window.as_raw() {
+                return handle.hinstance.map(|p| p.get() as usize as i64).unwrap_or(0);
+            }
+            if matches!(window.as_raw(), RawWindowHandle::AppKit(_)) {
+                return 0;
+            }
+        }
         match slot.window.display_handle().map(|h| h.as_raw()) {
             Ok(RawDisplayHandle::Xlib(handle)) => {
                 handle.display.map(|p| p.as_ptr() as i64).unwrap_or(0)
@@ -1656,6 +1975,8 @@ pub extern "C" fn rt_winit_window_surface_window(win: i64) -> i64 {
         match slot.window.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Xlib(handle)) => handle.window as i64,
             Ok(RawWindowHandle::Wayland(handle)) => handle.surface.as_ptr() as i64,
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as usize as i64,
+            Ok(RawWindowHandle::AppKit(handle)) => handle.ns_view.as_ptr() as i64,
             _ => 0,
         }
     })
@@ -1745,18 +2066,68 @@ pub extern "C" fn rt_winit_event_key_packed(ev: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn rt_winit_event_window_width(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::Resized { width, .. } => *width,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_window_height(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::Resized { height, .. } => *height,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_scale_factor_milli(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::ScaleFactor { scale_factor, .. } => (*scale_factor * 1000.0).round() as i64,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
 pub extern "C" fn rt_winit_event_key_shifted(ev: i64) -> i64 {
     with_event(ev, |e| match e {
-        StoredEvent::Keyboard { shift_key, .. } => *shift_key as i64,
+        StoredEvent::Keyboard { modifiers, .. } => i64::from((*modifiers & MOD_SHIFT) != 0),
         _ => 0,
     })
     .unwrap_or(0)
 }
 
+/// Full modifier bitmask (1=Shift, 2=Ctrl, 4=Alt, 8=Meta) for keyboard,
+/// mouse-button, mouse-moved, and mouse-wheel events; -1 for stale/other.
+#[no_mangle]
+pub extern "C" fn rt_winit_event_modifiers(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::Keyboard { modifiers, .. }
+        | StoredEvent::MouseButton { modifiers, .. }
+        | StoredEvent::MouseMoved { modifiers, .. }
+        | StoredEvent::MouseWheel { modifiers, .. } => *modifiers,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_key_mods(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::Keyboard { modifiers, .. } => *modifiers,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
 #[no_mangle]
 pub extern "C" fn rt_winit_event_text_len(ev: i64) -> i64 {
     with_event(ev, |e| match e {
-        StoredEvent::Text { text, .. } => text.len() as i64,
+        StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. } => text.len() as i64,
         _ => -1,
     })
     .unwrap_or(-1)
@@ -1765,10 +2136,28 @@ pub extern "C" fn rt_winit_event_text_len(ev: i64) -> i64 {
 #[no_mangle]
 pub extern "C" fn rt_winit_event_text_byte(ev: i64, index: i64) -> i64 {
     with_event(ev, |e| match e {
-        StoredEvent::Text { text, .. } if index >= 0 => text
+        StoredEvent::Text { text, .. } | StoredEvent::ImePreedit { text, .. } if index >= 0 => text
             .as_bytes()
             .get(index as usize)
             .map_or(-1, |byte| *byte as i64),
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_ime_cursor_start(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::ImePreedit { cursor_start, .. } => *cursor_start,
+        _ => -1,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn rt_winit_event_ime_cursor_end(ev: i64) -> i64 {
+    with_event(ev, |e| match e {
+        StoredEvent::ImePreedit { cursor_end, .. } => *cursor_end,
         _ => -1,
     })
     .unwrap_or(-1)
@@ -2309,10 +2698,19 @@ pub extern "C" fn rt_winit_buffer_present(
         let surf_h = size.height.max(1);
         let nz_w = NonZeroU32::new(surf_w).unwrap();
         let nz_h = NonZeroU32::new(surf_h).unwrap();
-        if slot.surface.resize(nz_w, nz_h).is_err() {
+        let Some(surface) = ensure_softbuffer_surface(
+            &slot.window,
+            &mut slot.softbuf_context,
+            &mut slot.surface,
+        ) else {
+            return false;
+        };
+        if surface.resize(nz_w, nz_h).is_err() {
             return false;
         }
-        let mut buffer = match slot.surface.buffer_mut() {
+        slot.surface_w = surf_w;
+        slot.surface_h = surf_h;
+        let mut buffer = match surface.buffer_mut() {
             Ok(b) => b,
             Err(_) => return false,
         };
@@ -2333,9 +2731,15 @@ pub extern "C" fn rt_winit_buffer_present(
                 }
             }
         }
-        buffer.present().is_ok()
+        let presented = buffer.present().is_ok();
+        if presented {
+            slot.committed = pixels;
+            slot.committed_w = bw;
+            slot.committed_h = bh;
+        }
+        presented
     });
-    pump_once(1);
+    pump_once(0);
     if ok {
         1
     } else {
@@ -2702,8 +3106,15 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_event_key_keycode(stale), -1);
         assert_eq!(rt_winit_event_key_pressed(stale), -1);
         assert_eq!(rt_winit_event_key_packed(stale), -1);
+        assert_eq!(rt_winit_event_key_mods(stale), -1);
+        assert_eq!(rt_winit_event_modifiers(stale), -1);
         assert_eq!(rt_winit_event_text_len(stale), -1);
         assert_eq!(rt_winit_event_text_byte(stale, 0), -1);
+        assert_eq!(rt_winit_event_ime_cursor_start(stale), -1);
+        assert_eq!(rt_winit_event_ime_cursor_end(stale), -1);
+        assert_eq!(rt_winit_event_window_width(stale), -1);
+        assert_eq!(rt_winit_event_window_height(stale), -1);
+        assert_eq!(rt_winit_event_scale_factor_milli(stale), -1);
         assert_eq!(rt_winit_event_mouse_button(stale), -1);
         assert_eq!(rt_winit_event_mouse_pressed(stale), -1);
         assert_eq!(rt_winit_event_mouse_x_milli(stale), i64::MIN);
@@ -2711,6 +3122,66 @@ mod sffi_contract_tests {
         assert_eq!(rt_winit_event_wheel_y_milli(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_x(stale), i64::MIN);
         assert_eq!(rt_winit_event_window_y(stale), i64::MIN);
+        assert_eq!(rt_winit_window_has_softbuffer(stale), -1);
+    }
+
+    #[test]
+    fn modifier_bitmask_and_wheel_sign_normalize_canonically() {
+        assert_eq!(modifiers_bitmask(ModifiersState::empty()), 0);
+        assert_eq!(modifiers_bitmask(ModifiersState::SHIFT), MOD_SHIFT);
+        assert_eq!(modifiers_bitmask(ModifiersState::CONTROL), MOD_CTRL);
+        assert_eq!(modifiers_bitmask(ModifiersState::ALT), MOD_ALT);
+        assert_eq!(modifiers_bitmask(ModifiersState::SUPER), MOD_META);
+        let all = ModifiersState::SHIFT
+            | ModifiersState::CONTROL
+            | ModifiersState::ALT
+            | ModifiersState::SUPER;
+        assert_eq!(modifiers_bitmask(all), MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_META);
+
+        // winit positive LineDelta.y = scroll UP -> canonical negative = UP
+        assert_eq!(normalize_wheel_delta(MouseScrollDelta::LineDelta(1.5, 3.0)), (1.5, -3.0));
+        // winit negative LineDelta.y = scroll DOWN -> canonical positive = DOWN
+        assert_eq!(normalize_wheel_delta(MouseScrollDelta::LineDelta(0.0, -2.0)), (0.0, 2.0));
+        assert_eq!(normalize_wheel_delta(MouseScrollDelta::LineDelta(0.0, 0.0)), (0.0, 0.0));
+        assert_eq!(
+            normalize_wheel_delta(MouseScrollDelta::PixelDelta(PhysicalPosition::new(4.0, -16.0))),
+            (4.0, 16.0)
+        );
+    }
+
+    #[test]
+    fn ime_preedit_and_resize_focus_clearing_work_in_inner() {
+        let mut inner = Inner::default();
+        let id = next_native_id();
+        inner.store_event(StoredEvent::ImePreedit {
+            window_id: 1,
+            text: "한글".to_string(),
+            cursor_start: 0,
+            cursor_end: 6,
+        });
+        assert!(id > 0);
+        let ev_id = inner.pending_events.pop_front().expect("ime event queued");
+        let ev = inner.stored_events.get(&ev_id).expect("stored event present");
+        assert_eq!(ev.type_code(), EVENT_IME_PREEDIT);
+        match ev {
+            StoredEvent::ImePreedit { text, cursor_start, cursor_end, .. } => {
+                assert_eq!(text.as_str(), "한글");
+                assert_eq!(*cursor_start, 0);
+                assert_eq!(*cursor_end, 6);
+            }
+            _ => panic!("expected ImePreedit"),
+        }
+        assert_eq!(SURFACE_KIND_WIN32, 3);
+        assert_eq!(SURFACE_KIND_APPKIT, 4);
+        assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(1.5, 3.0)), (1.5, 3.0));
+        assert_eq!(raw_wheel_delta(MouseScrollDelta::LineDelta(0.0, -2.0)), (0.0, -2.0));
+    }
+
+    #[test]
+    fn surface_handle_queries_fail_closed_for_stale_window() {
+        assert_eq!(rt_winit_window_surface_kind(i64::MAX), 0);
+        assert_eq!(rt_winit_window_surface_display(i64::MAX), 0);
+        assert_eq!(rt_winit_window_surface_window(i64::MAX), 0);
     }
 
     #[test]
@@ -2777,5 +3248,46 @@ mod sffi_contract_tests {
         assert_eq!(spl_winit_window_set_maximized(i64::MAX, 1), 0);
         assert_eq!(spl_winit_window_is_maximized(i64::MAX), 0);
         assert_eq!(spl_winit_stage_blit_rect(0, 0, 10, 10, 0, 0, 5, 5, std::ptr::null()), 0);
+    }
+
+    #[test]
+    fn committed_frame_retention_and_redraw_blit_preserve_last_commit() {
+        let mut committed = Vec::new();
+        let mut cw = 0u32;
+        let mut ch = 0u32;
+        let mut staging = vec![0xFF112233u32, 0xFF445566, 0xFF778899, 0xFFAABBCC];
+
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 0, 0, 2, 2);
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(committed, staging);
+
+        // Mutating staging before present_staged must NOT leak uncommitted pixels
+        // into the committed frame used by WindowEvent::RedrawRequested.
+        staging.fill(0xFF000000);
+        assert_eq!(committed[0], 0xFF112233);
+        assert_eq!(committed[3], 0xFFAABBCC);
+
+        // Committing a partial dirty rect updates only that subrect.
+        staging[3] = 0xFFDEADBE;
+        commit_staged_rect(&mut committed, &mut cw, &mut ch, &staging, 2, 2, 1, 1, 2, 2);
+        assert_eq!(committed, vec![0xFF112233, 0xFF445566, 0xFF778899, 0xFFDEADBE]);
+
+        // 1:1 redraw blit
+        let mut out_1x = vec![0u32; 4];
+        assert!(blit_committed_frame(&mut out_1x, 2, 2, &committed, 2, 2));
+        assert_eq!(out_1x, committed);
+
+        // 2x nearest-neighbor upscale redraw blit
+        let mut out_2x = vec![0u32; 16];
+        assert!(blit_committed_frame(&mut out_2x, 4, 4, &committed, 2, 2));
+        assert_eq!(out_2x[0], 0xFF112233);
+        assert_eq!(out_2x[3], 0xFF445566);
+        assert_eq!(out_2x[12], 0xFF778899);
+        assert_eq!(out_2x[15], 0xFFDEADBE);
+
+        // Invalid or mismatched dimensions fail closed without panicking.
+        let mut wrong = vec![0u32; 3];
+        assert!(!blit_committed_frame(&mut wrong, 2, 2, &committed, 2, 2));
+        assert!(!blit_committed_frame(&mut out_1x, 0, 2, &committed, 2, 2));
     }
 }

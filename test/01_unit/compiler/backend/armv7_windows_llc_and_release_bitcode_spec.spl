@@ -1,0 +1,206 @@
+"""Regression spec for Windows ARMv7 llc triple normalization, ARMNT COFF magic, and release ThinLTO bitcode persistence."""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_opt, env_set, env_remove_process, file_write}
+use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
+use std.common.encoding.utf8.{text_byte_len}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_write_bytes}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove_all}
+use compiler.hir.hir_types.{HirModule, SymbolTable}
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.llvm_target.{LlvmTargetConfig}
+use compiler.backend.llvm_backend_tools.{
+    llvm_llc_effective_triple_v1, llvm_llc_object_argv_v1,
+    llvm_staged_object_magic_recognized_v1
+}
+use compiler.driver.scv.compile_source_inventory_core.{
+    CompileSourceInventoryEntryV1, CompileSourceInventoryV1,
+    compile_source_inventory_digest_v1
+}
+use compiler.driver.cache.package_tldr_metadata.{ConfigVariantKeyV1}
+use compiler.driver.cache.package_module_index_builder.{
+    PackageModuleIndexBuildAuthorityV1
+}
+use compiler.driver.cache.cold_hir_semantic_seed_v1.{
+    cold_hir_typed_receipt_from_admitted_entry_v1
+}
+use compiler.driver.cache.cold_hir_compiled_payload_file_v1.{
+    ColdHirCompiledPayloadFileV1
+}
+use compiler.driver.cache.cold_hir_compiled_package_outputs_v1.{
+    ColdHirCompiledPackageArtifactV1, cold_hir_package_outputs_from_driver_v1
+}
+use compiler.driver.cache.binary_object_cas.{binary_object_cas_verify_bitcode_v1}
+use compiler.driver.cache.cold_hir_native_object_persistence_v1.{
+    cold_hir_native_object_persist_v1
+}
+use compiler.driver.cache.native_object_identity_codec_v1.{
+    NativeObjectScopeV1, NativeObjectActionV1,
+    native_object_scope_encode_v1, native_object_action_encode_v1,
+    native_object_scope_digest_v1
+}
+use compiler.driver.cache.native_object_publication_decision_v1.{
+    native_object_identity_decide_v1, native_object_prepare_result_v1
+}
+use compiler.driver.smf.runtime_std_native_sections_v1.{
+    RUNTIME_STD_MIR_FIELD_SET_V1
+}
+
+describe "armv7 Windows llc triple and ARMNT COFF magic":
+    it "maps Windows ARMv7 triples to thumbv7 for llc while keeping other triples unchanged":
+        expect(llvm_llc_effective_triple_v1("armv7-w64-windows-gnu")).to_equal("thumbv7-w64-windows-gnu")
+        expect(llvm_llc_effective_triple_v1("armv7-w64-mingw32")).to_equal("thumbv7-w64-mingw32")
+        expect(llvm_llc_effective_triple_v1("armv7a-pc-windows-msvc")).to_equal("thumbv7-pc-windows-msvc")
+        expect(llvm_llc_effective_triple_v1("x86_64-w64-windows-gnu")).to_equal("x86_64-w64-windows-gnu")
+        expect(llvm_llc_effective_triple_v1("aarch64-pc-windows-msvc")).to_equal("aarch64-pc-windows-msvc")
+        expect(llvm_llc_effective_triple_v1("armv7-unknown-linux-gnueabihf")).to_equal("armv7-unknown-linux-gnueabihf")
+
+    it "passes thumbv7-w64-windows-gnu to llc while LlvmTargetTriple.to_text stays armv7-w64-windows-gnu":
+        val old = env_get_opt("SIMPLE_NATIVE_BUILD_TARGET")
+        val _ = env_set("SIMPLE_NATIVE_BUILD_TARGET", "armv7-w64-mingw32")
+        val cfg = LlvmTargetConfig.for_target_with_mode(CodegenTarget.Arm, None, false)
+        if val prev = old:
+            val _ = env_set("SIMPLE_NATIVE_BUILD_TARGET", prev)
+        else:
+            val _ = env_remove_process("SIMPLE_NATIVE_BUILD_TARGET")
+        expect(cfg.triple.to_text()).to_equal("armv7-w64-windows-gnu")
+        val argv = llvm_llc_object_argv_v1(cfg, OptimizationLevel.None_, false, true, "out.o", "in.ll")
+        expect(argv.join(" ")).to_contain("-mtriple=thumbv7-w64-windows-gnu")
+
+    it "recognizes ARMNT COFF (0x01C4) and LTO bitcode in staged object checks":
+        val armnt_coff: [u8] = [0xC4u8, 0x01u8, 0x02u8, 0x00u8]
+        val raw_bc: [u8] = [0x42u8, 0x43u8, 0xC0u8, 0xDEu8]
+        val wrap_bc: [u8] = [0xDEu8, 0xC0u8, 0x17u8, 0x0Bu8]
+        val bogus: [u8] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+        expect(llvm_staged_object_magic_recognized_v1(armnt_coff, "")).to_equal(true)
+        expect(llvm_staged_object_magic_recognized_v1(raw_bc, "")).to_equal(false)
+        expect(llvm_staged_object_magic_recognized_v1(raw_bc, "thin")).to_equal(true)
+        expect(llvm_staged_object_magic_recognized_v1(wrap_bc, "full")).to_equal(true)
+        expect(llvm_staged_object_magic_recognized_v1(bogus, "thin")).to_equal(false)
+
+describe "cold HIR ThinLTO bitcode persistence":
+    it "persists LLVM bitcode under LTO=thin and rejects it without LTO":
+        val root = secure_temp_dir("build", "w6-cold-bc-").unwrap()
+        val obj_path = "{root}/release.o"
+        val bc_bytes: [u8] = [0x42u8, 0x43u8, 0xC0u8, 0xDEu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        val digest = sha256_u8_hex(bc_bytes)
+        expect(file_write_bytes(obj_path, bc_bytes)).to_equal(true)
+        val receipt = "native-capsule-result-v1\nrel-cap-1\n{obj_path}\n8\n{digest}\n"
+        expect(file_write(obj_path + ".capsule-receipt", receipt)).to_equal(true)
+
+        val old_lto = env_get_opt("SIMPLE_NATIVE_BUILD_LTO")
+        val _ = env_remove_process("SIMPLE_NATIVE_BUILD_LTO")
+        val rejected = cold_hir_native_object_persist_v1(root, "mod.rel", obj_path, "rel-cap-1")
+        expect(rejected.is_err()).to_equal(true)
+        expect(rejected.unwrap_err()).to_equal("cold-object-format-invalid:mod.rel")
+
+        val _ = env_set("SIMPLE_NATIVE_BUILD_LTO", "thin")
+        val persisted = cold_hir_native_object_persist_v1(root, "mod.rel", obj_path, "rel-cap-1")
+        if val prev = old_lto:
+            val _ = env_set("SIMPLE_NATIVE_BUILD_LTO", prev)
+        else:
+            val _ = env_remove_process("SIMPLE_NATIVE_BUILD_LTO")
+
+        expect(persisted.is_ok()).to_equal(true)
+        val artifact = persisted.unwrap()
+        expect(artifact.object_format).to_equal("bitcode")
+        expect(artifact.object_digest).to_equal(digest)
+        expect(binary_object_cas_verify_bitcode_v1(root, digest)).to_equal(true)
+        val _ = dir_remove_all(root)
+
+    it "accepts ARMNT COFF (0x01C4) in native_object_prepare_result_v1":
+        val scope = NativeObjectScopeV1(
+            compiler_executable_digest: sha256_text("compiler"),
+            compiler_semantics_manifest_digest: sha256_text("semantics"),
+            runtime_contract_manifest_digest: sha256_text("runtime"),
+            backend_provider_manifest_digest: sha256_text("provider"),
+            toolchain_manifest_digest: sha256_text("toolchain"),
+            target_contract_digest: sha256_text("target"),
+            isa_tuning_manifest_digest: sha256_text("isa"),
+            codegen_options_manifest_digest: sha256_text("options"),
+            pass_pipeline_manifest_digest: sha256_text("passes"),
+            object_format: "coff", object_semantics_schema: 1,
+            required_capabilities_manifest_digest: sha256_text("capabilities"))
+        val action = NativeObjectActionV1(
+            scope_digest: native_object_scope_digest_v1(scope),
+            module_id: "demo.armv7",
+            frozen_source_digest: sha256_text("source"),
+            mir_digest: sha256_text("mir"), storage_digest: sha256_text("storage"),
+            module_witness_digest: sha256_text("witness"),
+            observed_inputs_manifest_digest: sha256_text("observed"))
+        val identity = native_object_identity_decide_v1(
+            "/tmp/w6-armnt-coff",
+            Some(native_object_scope_encode_v1(scope)),
+            Some(native_object_action_encode_v1(action)), "nonce", "unit")
+        val armnt_coff: [u8] = [0xC4u8, 0x01u8, 0x02u8, 0x00u8, 0x00u8]
+        val prepared = native_object_prepare_result_v1(
+            identity, armnt_coff, "coff", sha256_text("receipt"))
+        expect(prepared.is_ok()).to_equal(true)
+        expect(prepared.ok().unwrap().object_format).to_equal("coff")
+
+    it "accepts ThinLTO bitcode object artifacts in cold_hir_package_outputs_from_driver_v1":
+        val root = secure_temp_dir("build", "w6-cold-out-").unwrap()
+        val obj_path = "{root}/rel.o"
+        val bc_bytes: [u8] = [0x42u8, 0x43u8, 0xC0u8, 0xDEu8, 0x10u8, 0x20u8, 0x30u8, 0x40u8]
+        val bc_digest = sha256_u8_hex(bc_bytes)
+        expect(file_write_bytes(obj_path, bc_bytes)).to_equal(true)
+        val cap_receipt = "native-capsule-result-v1\nrel-cap-2\n{obj_path}\n8\n{bc_digest}\n"
+        expect(file_write(obj_path + ".capsule-receipt", cap_receipt)).to_equal(true)
+        val old_lto = env_get_opt("SIMPLE_NATIVE_BUILD_LTO")
+        val _ = env_set("SIMPLE_NATIVE_BUILD_LTO", "thin")
+        val obj_res = cold_hir_native_object_persist_v1(root, "mod.rel", obj_path, "rel-cap-2")
+        if val prev = old_lto:
+            val _ = env_set("SIMPLE_NATIVE_BUILD_LTO", prev)
+        else:
+            val _ = env_remove_process("SIMPLE_NATIVE_BUILD_LTO")
+        expect(obj_res.is_ok()).to_equal(true)
+        val obj_art = obj_res.unwrap()
+
+        val empty_sha = sha256_text("")
+        val src_content = "fn rel_main() -> i64: 0\n"
+        val src_sha = sha256_text(src_content)
+        val entry = CompileSourceInventoryEntryV1(
+            "mod_rel.spl", src_sha, empty_sha, empty_sha, empty_sha, empty_sha,
+            text_byte_len(src_content))
+        val inventory = CompileSourceInventoryV1(1, 1, [entry])
+        val inv_digest = compile_source_inventory_digest_v1(inventory)
+        val variant = ConfigVariantKeyV1(
+            "armv7-w64-windows-gnu", "llvm", [], "release", "c", [], [])
+        val authority = PackageModuleIndexBuildAuthorityV1(
+            sha256_text("producer"), "gen-1", "rev-1", "commit-1", "tree-1",
+            inv_digest, variant, "")
+        val hir_mod = HirModule(
+            name: "mod.rel", path: "/frozen/mod_rel.spl", imports: [],
+            exports: [], domain_blocks: [], symbols: SymbolTable.new(),
+            functions: {}, gpu_function_targets: {},
+            gpu_function_backend_orders: {}, classes: {}, structs: {}, enums: {},
+            bitfields: {}, traits: {}, impls: [], constants: {},
+            static_asserts: [], aop_advices: [], di_bindings: [], arch_rules: [],
+            mock_decls: [], types: [], extend_enums: [])
+        val receipt = cold_hir_typed_receipt_from_admitted_entry_v1(
+            hir_mod, "/frozen", "mod_rel.spl", src_content, inv_digest, entry).unwrap()
+
+        val facet_path = "{root}/empty.facet"
+        expect(file_write(facet_path, "")).to_equal(true)
+        val empty_file = ColdHirCompiledPayloadFileV1(facet_path, empty_sha, 0)
+        val mir_content = "simple-runtime-std-mir-body-v1\n" +
+            "field-set=" + sha256_text(RUNTIME_STD_MIR_FIELD_SET_V1) + "\n" +
+            "module7:mod.rel\n" +
+            "source11:mod_rel.spl64:{src_sha}\n"
+        val mir_path = "{root}/mod.rel.mir"
+        expect(file_write(mir_path, mir_content)).to_equal(true)
+        val mir_file = ColdHirCompiledPayloadFileV1(
+            mir_path, sha256_text(mir_content), text_byte_len(mir_content))
+        val action_content = "action|{obj_art.capsule_receipt_digest}|compile-native|mod.rel|{obj_art.object_digest}"
+        val action_path = "{root}/mod.rel.action"
+        expect(file_write(action_path, action_content)).to_equal(true)
+        val action_file = ColdHirCompiledPayloadFileV1(
+            action_path, sha256_text(action_content), text_byte_len(action_content))
+        val pkg_art = ColdHirCompiledPackageArtifactV1(
+            "mod.rel", "pkg.rel", empty_file, empty_file, empty_file,
+            empty_file, mir_file, action_file, "")
+        val outputs = cold_hir_package_outputs_from_driver_v1(
+            [receipt], [obj_art], inventory, authority, [pkg_art])
+        expect(outputs.is_ok()).to_equal(true)
+        expect(outputs.unwrap().len()).to_equal(1)
+        val _ = dir_remove_all(root)

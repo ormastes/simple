@@ -1,0 +1,470 @@
+#![allow(primitive_api)] # SimpleOS P3 unified VM contract, native VMM, and IOMMU/mediated passthrough service (S33-S34)
+
+# SimpleOS P3 Native Hypervisor & Passthrough Service (S33-S34, §7.2)
+#
+# Unified typed VM contract shared by the hosted QEMU adapter and native VMM
+# provider with explicit capability probing, memory quota, vCPU/guest image/
+# serial/timer lifecycle, leak-free teardown accounting (pinned pages/IRQs/
+# pending I/O == 0), IOMMU group passthrough, and mediated GPU/NIC profiles
+# rejecting unsafe topologies. Reuses DurableJobJournal and HardwareDataPathBroker.
+
+use os.services.extension_job_journal.{
+    DurableJobJournal, JobKey, JobPrecondition, HardwareDataPathBroker
+}
+
+enum VmProviderKind:
+    HostedQemu
+    NativeVmm
+
+enum VmLifecycleState:
+    Created
+    Running
+    Paused
+    Stopped
+    Destroyed
+    Quarantined
+
+enum AcceleratorProfileKind:
+    DirectPassthrough
+    MediatedGpu
+    MediatedNic
+
+struct VmCapabilities:
+    provider: VmProviderKind
+    arch: text
+    accel_mode: text
+    hardware_virt: bool
+    stage2_paging: bool
+    timer_virtualization: bool
+    serial_console: bool
+    virtual_block: bool
+    virtual_net: bool
+    smp: bool
+    iommu_passthrough: bool
+    mediated_gpu: bool
+    mediated_nic: bool
+    live_migration: bool
+
+struct VmCreateSpec:
+    vm_id: text
+    owner_id: text
+    provider: VmProviderKind
+    memory_quota_mb: u64
+    vcpu_count: u32
+    guest_image_ref: text
+    guest_image_bytes: u64
+    cpu_model: text
+    firmware: text
+    page_size_bytes: u64
+    serial_enabled: bool
+    network_id: text
+    storage_generation: u64
+
+struct IommuGroupDescriptor:
+    group_id: text
+    device_ids: [text]
+    isolated: bool
+    dma_revocation_verified: bool
+    reset_boundary_verified: bool
+    assigned_vm_id: text
+    quarantined: bool
+
+struct MediatedProfile:
+    profile_id: text
+    kind: AcceleratorProfileKind
+    parent_group_id: text
+    memory_limit_mb: u64
+    bandwidth_mbps: u32
+    assigned_vm_id: text
+
+struct VmInstance:
+    spec: VmCreateSpec
+    state: VmLifecycleState
+    pinned_pages: u64
+    irq_bindings: u64
+    pending_io: u64
+    timer_exits: u64
+    serial_output: text
+    attached_groups: [text]
+    attached_profiles: [text]
+    generation: u64
+    grant_session_id: text
+    job_id: u64
+
+struct TeardownReceipt:
+    vm_id: text
+    reclaimed: bool
+    quarantined: bool
+    pinned_pages_remaining: u64
+    irq_bindings_remaining: u64
+    pending_io_remaining: u64
+    reason: text
+
+fn _provider_matches(a: VmProviderKind, b: VmProviderKind) -> bool:
+    match a:
+        case VmProviderKind.HostedQemu:
+            match b:
+                case VmProviderKind.HostedQemu: true
+                case _: false
+        case VmProviderKind.NativeVmm:
+            match b:
+                case VmProviderKind.NativeVmm: true
+                case _: false
+
+fn _is_destroyed(state: VmLifecycleState) -> bool:
+    match state:
+        case VmLifecycleState.Destroyed: true
+        case _: false
+
+fn _is_running(state: VmLifecycleState) -> bool:
+    match state:
+        case VmLifecycleState.Running: true
+        case _: false
+
+class NativeHypervisorService:
+    host_memory_total_mb: u64
+    host_memory_used_mb: u64
+    capabilities: [VmCapabilities]
+    vms: [VmInstance]
+    iommu_groups: [IommuGroupDescriptor]
+    mediated_profiles: [MediatedProfile]
+    journal: DurableJobJournal
+    broker: HardwareDataPathBroker
+
+impl NativeHypervisorService:
+    static fn new(host_memory_total_mb: u64) -> NativeHypervisorService:
+        NativeHypervisorService(
+            host_memory_total_mb: host_memory_total_mb,
+            host_memory_used_mb: 0u64,
+            capabilities: [],
+            vms: [],
+            iommu_groups: [],
+            mediated_profiles: [],
+            journal: DurableJobJournal.new(),
+            broker: HardwareDataPathBroker.new()
+        )
+
+    me register_capabilities(caps: VmCapabilities):
+        var i: i64 = 0
+        while i < self.capabilities.len().to_i64():
+            if _provider_matches(self.capabilities[i].provider, caps.provider):
+                self.capabilities[i] = caps
+                return
+            i = i + 1
+        self.capabilities.push(caps)
+
+    fn probe_capabilities(provider: VmProviderKind) -> Result<VmCapabilities, text>:
+        var i: i64 = 0
+        while i < self.capabilities.len().to_i64():
+            if _provider_matches(self.capabilities[i].provider, provider):
+                return Ok(self.capabilities[i])
+            i = i + 1
+        Err("provider_capabilities_unavailable")
+
+    fn _find_vm_idx(vm_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.vms.len().to_i64():
+            if self.vms[i].spec.vm_id == vm_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _find_group_idx(group_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.iommu_groups.len().to_i64():
+            if self.iommu_groups[i].group_id == group_id:
+                return i
+            i = i + 1
+        -1
+
+    me register_iommu_group(group: IommuGroupDescriptor) -> Result<bool, text>:
+        if group.group_id == "" or group.device_ids.len() == 0:
+            return Err("invalid_iommu_group")
+        if self._find_group_idx(group.group_id) >= 0:
+            return Err("iommu_group_already_registered")
+        self.iommu_groups.push(group)
+        Ok(true)
+
+    me create_vm(spec: VmCreateSpec) -> Result<VmInstance, text>:
+        if spec.vm_id == "" or spec.owner_id == "":
+            return Err("invalid_vm_identity")
+        if self._find_vm_idx(spec.vm_id) >= 0:
+            return Err("vm_already_exists")
+        if spec.vcpu_count == 0u32 or spec.memory_quota_mb == 0u64:
+            return Err("invalid_vm_resources")
+        if spec.page_size_bytes == 0u64:
+            return Err("invalid_page_size")
+        val caps_res = self.probe_capabilities(spec.provider)
+        if caps_res.is_err():
+            return Err("provider_not_available")
+        val max_bytes = spec.memory_quota_mb * 1024u64 * 1024u64
+        if spec.guest_image_bytes > max_bytes:
+            return Err("guest_image_exceeds_memory_quota")
+        if self.host_memory_used_mb + spec.memory_quota_mb > self.host_memory_total_mb:
+            return Err("host_memory_quota_exceeded")
+        val caps = caps_res.unwrap()
+        val session_id = "vm:" + spec.vm_id
+        val grant = self.broker.reserve(
+            session_id,
+            caps.stage2_paging or caps.iommu_passthrough,
+            not caps.iommu_passthrough,
+            max_bytes,
+            max_bytes,
+            spec.vcpu_count.to_u64() * 4u64,
+            spec.vcpu_count.to_u64() * 8u64
+        )
+        if not grant.ok:
+            return Err(grant.reason)
+        val key = JobKey(
+            target_id: spec.vm_id,
+            owner_id: spec.owner_id,
+            operation_id: "virt.create",
+            request_id: "create:" + spec.vm_id
+        )
+        val pre = JobPrecondition(
+            resource_id: spec.vm_id,
+            generation: 1u64,
+            data_revision: spec.storage_generation,
+            policy_revision: 1u64
+        )
+        val sub = self.journal.submit(
+            key, spec.guest_image_ref, pre, "virt.hypervisor", "pkg:virt.native",
+            30000u64, 1u64, spec.storage_generation, 1u64
+        )
+        if not sub.accepted:
+            return Err(sub.error_id)
+        val page_count = (spec.guest_image_bytes + spec.page_size_bytes - 1u64) / spec.page_size_bytes
+        val vm = VmInstance(
+            spec: spec,
+            state: VmLifecycleState.Created,
+            pinned_pages: page_count,
+            irq_bindings: 0u64,
+            pending_io: 0u64,
+            timer_exits: 0u64,
+            serial_output: "",
+            attached_groups: [],
+            attached_profiles: [],
+            generation: 1u64,
+            grant_session_id: session_id,
+            job_id: sub.job_id
+        )
+        self.host_memory_used_mb = self.host_memory_used_mb + spec.memory_quota_mb
+        self.vms.push(vm)
+        self.journal.mark_committed(sub.job_id, "vm:" + spec.vm_id, 1u64)
+        Ok(vm)
+
+    me boot_serial_guest(vm_id: text, banner: text) -> Result<VmInstance, text>:
+        val idx = self._find_vm_idx(vm_id)
+        if idx < 0:
+            return Err("vm_not_found")
+        var vm = self.vms[idx]
+        match vm.state:
+            case VmLifecycleState.Created:
+                pass_do_nothing
+            case VmLifecycleState.Stopped:
+                pass_do_nothing
+            case VmLifecycleState.Paused:
+                pass_do_nothing
+            case _:
+                return Err("vm_not_bootable_from_current_state")
+        vm.state = VmLifecycleState.Running
+        vm.irq_bindings = vm.spec.vcpu_count.to_u64() + 1u64
+        if vm.spec.serial_enabled:
+            vm.serial_output = vm.serial_output + banner
+        self.vms[idx] = vm
+        Ok(vm)
+
+    me record_pending_io(vm_id: text, delta: u64) -> Result<u64, text>:
+        val idx = self._find_vm_idx(vm_id)
+        if idx < 0:
+            return Err("vm_not_found")
+        var vm = self.vms[idx]
+        vm.pending_io = vm.pending_io + delta
+        self.vms[idx] = vm
+        Ok(vm.pending_io)
+
+    me handle_timer_exit(vm_id: text) -> Result<u64, text>:
+        val idx = self._find_vm_idx(vm_id)
+        if idx < 0:
+            return Err("vm_not_found")
+        var vm = self.vms[idx]
+        if not _is_running(vm.state):
+            return Err("vm_not_running")
+        vm.timer_exits = vm.timer_exits + 1u64
+        self.vms[idx] = vm
+        Ok(vm.timer_exits)
+
+    me attach_passthrough_group(vm_id: text, group_id: text) -> Result<bool, text>:
+        val vidx = self._find_vm_idx(vm_id)
+        if vidx < 0:
+            return Err("vm_not_found")
+        val gidx = self._find_group_idx(group_id)
+        if gidx < 0:
+            return Err("iommu_group_not_found")
+        var vm = self.vms[vidx]
+        val caps_res = self.probe_capabilities(vm.spec.provider)
+        if caps_res.is_err() or not caps_res.unwrap().iommu_passthrough:
+            return Err("provider_lacks_iommu_passthrough")
+        var grp = self.iommu_groups[gidx]
+        if grp.quarantined:
+            return Err("iommu_group_quarantined")
+        if not grp.isolated:
+            return Err("unsafe_topology_unisolated_iommu_group")
+        if not grp.dma_revocation_verified:
+            return Err("unsafe_topology_dma_revocation_unverified")
+        if not grp.reset_boundary_verified:
+            return Err("unsafe_topology_reset_boundary_unverified")
+        if grp.assigned_vm_id != "" and grp.assigned_vm_id != vm_id:
+            return Err("iommu_group_already_assigned")
+        grp.assigned_vm_id = vm_id
+        self.iommu_groups[gidx] = grp
+        vm.attached_groups.push(group_id)
+        vm.irq_bindings = vm.irq_bindings + 1u64
+        self.vms[vidx] = vm
+        Ok(true)
+
+    me attach_mediated_profile(vm_id: text, profile: MediatedProfile) -> Result<bool, text>:
+        val vidx = self._find_vm_idx(vm_id)
+        if vidx < 0:
+            return Err("vm_not_found")
+        val gidx = self._find_group_idx(profile.parent_group_id)
+        if gidx < 0:
+            return Err("parent_iommu_group_not_found")
+        val grp = self.iommu_groups[gidx]
+        if grp.quarantined or not grp.isolated:
+            return Err("unsafe_parent_group_for_mediated_profile")
+        if profile.memory_limit_mb == 0u64 or profile.bandwidth_mbps == 0u32:
+            return Err("invalid_mediated_profile_limits")
+        var vm = self.vms[vidx]
+        if profile.memory_limit_mb > vm.spec.memory_quota_mb:
+            return Err("mediated_memory_limit_exceeds_vm_quota")
+        val caps = self.probe_capabilities(vm.spec.provider).unwrap()
+        match profile.kind:
+            case AcceleratorProfileKind.MediatedGpu:
+                if not caps.mediated_gpu:
+                    return Err("provider_lacks_mediated_gpu")
+            case AcceleratorProfileKind.MediatedNic:
+                if not caps.mediated_nic:
+                    return Err("provider_lacks_mediated_nic")
+            case AcceleratorProfileKind.DirectPassthrough:
+                return Err("use_attach_passthrough_group_for_direct")
+        var stored = profile
+        stored.assigned_vm_id = vm_id
+        self.mediated_profiles.push(stored)
+        vm.attached_profiles.push(profile.profile_id)
+        self.vms[vidx] = vm
+        Ok(true)
+
+    me _teardown_internal(
+        vm_id: text,
+        dma_stopped: bool,
+        iommu_invalidated: bool,
+        from_death: bool
+    ) -> Result<TeardownReceipt, text>:
+        val vidx = self._find_vm_idx(vm_id)
+        if vidx < 0:
+            return Err("vm_not_found")
+        var vm = self.vms[vidx]
+        val qres = self.broker.quiesce_and_fence(vm.grant_session_id, dma_stopped, iommu_invalidated)
+        if not qres.reclaimed:
+            vm.state = VmLifecycleState.Quarantined
+            var gi: i64 = 0
+            while gi < self.iommu_groups.len().to_i64():
+                if self.iommu_groups[gi].assigned_vm_id == vm_id:
+                    var g = self.iommu_groups[gi]
+                    g.quarantined = true
+                    self.iommu_groups[gi] = g
+                gi = gi + 1
+            self.vms[vidx] = vm
+            return Ok(TeardownReceipt(
+                vm_id: vm_id,
+                reclaimed: false,
+                quarantined: true,
+                pinned_pages_remaining: vm.pinned_pages,
+                irq_bindings_remaining: vm.irq_bindings,
+                pending_io_remaining: vm.pending_io,
+                reason: "quarantined_dma_or_iommu_unproven"
+            ))
+        var gi2: i64 = 0
+        while gi2 < self.iommu_groups.len().to_i64():
+            if self.iommu_groups[gi2].assigned_vm_id == vm_id:
+                var g2 = self.iommu_groups[gi2]
+                g2.assigned_vm_id = ""
+                g2.quarantined = false
+                self.iommu_groups[gi2] = g2
+            gi2 = gi2 + 1
+        var pi: i64 = 0
+        while pi < self.mediated_profiles.len().to_i64():
+            if self.mediated_profiles[pi].assigned_vm_id == vm_id:
+                var mp = self.mediated_profiles[pi]
+                mp.assigned_vm_id = ""
+                self.mediated_profiles[pi] = mp
+            pi = pi + 1
+        val quota = vm.spec.memory_quota_mb
+        if self.host_memory_used_mb >= quota:
+            self.host_memory_used_mb = self.host_memory_used_mb - quota
+        vm.pinned_pages = 0u64
+        vm.irq_bindings = 0u64
+        vm.pending_io = 0u64
+        vm.attached_groups = []
+        vm.attached_profiles = []
+        vm.state = VmLifecycleState.Destroyed
+        self.vms[vidx] = vm
+        Ok(TeardownReceipt(
+            vm_id: vm_id,
+            reclaimed: true,
+            quarantined: false,
+            pinned_pages_remaining: 0u64,
+            irq_bindings_remaining: 0u64,
+            pending_io_remaining: 0u64,
+            reason: if from_death: "vm_death_fenced_and_reset" else: "destroyed_cleanly"
+        ))
+
+    me simulate_vm_death(vm_id: text, dma_stopped: bool, iommu_invalidated: bool) -> Result<TeardownReceipt, text>:
+        self._teardown_internal(vm_id, dma_stopped, iommu_invalidated, true)
+
+    me destroy_vm(vm_id: text, dma_stopped: bool, iommu_invalidated: bool) -> Result<TeardownReceipt, text>:
+        self._teardown_internal(vm_id, dma_stopped, iommu_invalidated, false)
+
+    me reset_and_reattach_group(group_id: text, new_vm_id: text) -> Result<bool, text>:
+        val gidx = self._find_group_idx(group_id)
+        if gidx < 0:
+            return Err("iommu_group_not_found")
+        var grp = self.iommu_groups[gidx]
+        if grp.assigned_vm_id != "" and grp.assigned_vm_id != new_vm_id:
+            return Err("iommu_group_still_owned")
+        if not grp.reset_boundary_verified:
+            return Err("reset_boundary_unverified")
+        grp.quarantined = false
+        grp.assigned_vm_id = ""
+        self.iommu_groups[gidx] = grp
+        self.attach_passthrough_group(new_vm_id, group_id)
+
+    fn get_vm(vm_id: text) -> Option<VmInstance>:
+        val idx = self._find_vm_idx(vm_id)
+        if idx < 0:
+            return None
+        Some(self.vms[idx])
+
+    fn active_vm_count() -> u64:
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < self.vms.len().to_i64():
+            if not _is_destroyed(self.vms[i].state):
+                count = count + 1u64
+            i = i + 1
+        count
+
+    fn total_leaked_resources() -> u64:
+        var leaked: u64 = 0u64
+        var i: i64 = 0
+        while i < self.vms.len().to_i64():
+            val vm = self.vms[i]
+            if _is_destroyed(vm.state):
+                leaked = leaked + vm.pinned_pages + vm.irq_bindings + vm.pending_io
+            i = i + 1
+        leaked
+
+export VmProviderKind, VmLifecycleState, AcceleratorProfileKind
+export VmCapabilities, VmCreateSpec, IommuGroupDescriptor, MediatedProfile
+export VmInstance, TeardownReceipt, NativeHypervisorService

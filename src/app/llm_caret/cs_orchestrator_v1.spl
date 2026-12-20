@@ -11,6 +11,7 @@ use std.nogc_async_mut.sosix.host_facade.{sosix_platform, sosix_host_os, sosix_w
 use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for, host_path_native_for, host_path_is_absolute_for}
 use std.nogc_sync_mut.container_session.macos_seatbelt_session_v1.{macos_seatbelt_canonical_path_v1}
 use app.orchestrator.caret_session_codec_v1.{orchestrator_caret_int_v1}
+use std.common.sdn.value.SdnValue
 use app.orchestrator.caret_session_protocol_v1.{orchestrator_caret_server_info_load_v1,
     orchestrator_caret_client_call_v1, orchestrator_caret_parse_dict_v1,
     orchestrator_caret_bool_v1, orchestrator_caret_str_v1,
@@ -58,6 +59,7 @@ struct CsOrchestratorPaneViewV1:
     route: CaretRemotePaneRouteV1
     view: CaretRemotePaneViewV1
     visible: bool = true
+    follow_after_ms: i64 = 0
 
 # The dashboard thread owns the active exchange and its native cleanup.
 var _cs_orch_remote_exchange_v1: Option<CsOrchestratorRemoteV1> = None
@@ -500,6 +502,40 @@ pub fn cs_orchestrator_remote_poll_v1(session: text, cancel: bool = false) -> te
                     case _: return cs_orchestrator_remote_finished_v1(session, pending.purpose, cleaned)
     ""
 
+# Only a confirmed cursor may advance. Negative deadlines pause follow after
+# a local refusal until an explicit read succeeds. Never retry uncertain writes.
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_orchestrator_follow_due_v1(view: CaretRemotePaneViewV1, deadline: i64, now: i64) -> bool:
+    view.phase == CaretRemotePanePhaseV1.Ready and view.outstanding.is_none() and
+        view.latest_receipt_digest != "" and deadline > 0 and now >= deadline
+
+# Live UIs alone follow an open read-only stream. Cleanup and manual progress
+# callers continue to step only their existing exchange.
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_orchestrator_ui_poll_v1(session: text, now: i64) -> text:
+    val reply = cs_orchestrator_remote_poll_v1(session)
+    # The pane already shows progress. Do not grow the dashboard log on every read.
+    if reply == "remote pane read completed": return ""
+    if reply != "": return reply
+    if _cs_orch_remote_exchange_v1.is_some() or _cs_orch_remote_cleanup_v1.is_some(): return ""
+    if _cs_orch_remote_writer_sessions_v1.contains_key(session): return ""
+    if val active = _cs_orch_pane_view_v1:
+        if active.session != session or not active.visible: return ""
+        if active.view.phase != CaretRemotePanePhaseV1.Ready: return ""
+        var scheduled = active
+        if active.follow_after_ms == 0:
+            scheduled.follow_after_ms = now + 2000
+            _cs_orch_pane_view_v1 = Some(scheduled)
+        elif cs_orchestrator_follow_due_v1(active.view, active.follow_after_ms, now):
+            scheduled.follow_after_ms = -1
+            _cs_orch_pane_view_v1 = Some(scheduled)
+            val started = cs_orchestrator_pane_command_v1(session, "pane-read", [])
+            if started == "remote pane request is pending" or started == "remote pane read completed": return ""
+            return started
+    ""
+
 pub fn cs_orchestrator_remote_close_v1(session: text) -> text:
     var attempts = 0
     while attempts < 101:
@@ -633,6 +669,25 @@ fn _cs_orch_now_ms_v1() -> i64:
     val t = sosix_time_now_unix_micros() / 1000
     if t > 0: t else: 1
 
+# reason: generation must match the wire session generation before requesting control
+@allow(primitive_api)
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_orchestrator_writer_matches_v1(writer: CaretRemoteClientSessionV1, sid: text, cid: text, generation: i64) -> bool:
+    sid == writer.session_id and cid == writer.client_id and generation == writer.generation
+
+# A lease receipt has no screen data. Only pane-output may resynchronize a lost display.
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn cs_orchestrator_apply_grant_v1(writer: CaretRemoteClientSessionV1,
+        fields: Dict<text, SdnValue>) -> Result<CaretRemoteClientSessionV1, text>:
+    if not orchestrator_caret_bool_v1(fields, "ok") or not cs_orchestrator_writer_matches_v1(writer,
+            orchestrator_caret_str_v1(fields, "sessionId"), orchestrator_caret_str_v1(fields, "clientId"),
+            orchestrator_caret_int_v1(fields, "generation", -1)):
+        return Err("remote-pane-grant-mismatch")
+    remote_client_grant_writer_v1(writer, orchestrator_caret_str_v1(fields, "leaseId"),
+        orchestrator_caret_int_v1(fields, "epoch", -1))
+
 # reason: write-authority predicate read directly by cs_main's focus and input branches
 @allow(primitive_api)
 pub fn cs_orchestrator_pane_can_write_v1(session: text) -> bool:
@@ -720,7 +775,7 @@ pub fn cs_orchestrator_pane_surface_v1(session: text) -> Option<[text]>:
             case CaretRemotePanePhaseV1.Unconfirmed: "unconfirmed; pane-retry reuses the same request"
             case CaretRemotePanePhaseV1.Refused: view.problem
             case CaretRemotePanePhaseV1.Eof: "EOF"
-            case _: "pane-read requests the next output"
+            case _: if active.follow_after_ms < 0: "follow paused; use pane-read" else: "following output"
         val heading = "REMOTE PANE (read-only) " + view.scope.operation_id
         val output = view.transcript.join("")
         if output == "": return Some([heading, status])
@@ -754,6 +809,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             "/orchestrator pane-view <signed-attach-frame.sdn> | pane-read | pane-retry | pane-close\n" +
             "/orchestrator launch <spec> [--container <img|macos-seatbelt>] [--worktree] [args...]\n" +
             "/orchestrator inspect [id] | send <id> <msg> | relaunch <id> [args...] | close <id>\n" +
+            "/orchestrator close-uid <request-uid> <closeNonce>  Clean a finished remote reviewer attempt\n" +
             "/orchestrator cleanup <id>  Remove one crashed agent's worktree and artifacts\n" +
             "/orchestrator cleanup-old [--apply]  Preview artifacts older than one hour. --apply removes eligible artifacts.")
     val sub = sub_words[0]
@@ -789,6 +845,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     if sub == "attach":
         if tail.len() < 6:
             return "usage: /orchestrator attach <sid> <worker> <pane> <gen> <user> <client> [cols] [rows]"
+        val generation = tail[3].to_int()
+        if generation.is_none() or generation.unwrap() < 0: return "remote-pane-invalid-generation"
         val cols_s = if tail.len() >= 7: tail[6] else: "80"
         val rows_s = if tail.len() >= 8: tail[7] else: "24"
         return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-attach", tail[0],
@@ -798,12 +856,17 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                 match orchestrator_caret_parse_dict_v1(reply):
                     case Ok(d):
                         if orchestrator_caret_bool_v1(d, "ok"):
-                            val gen = tail[3].to_int() ?? 1
+                            if orchestrator_caret_str_v1(d, "sessionId") != tail[0] or orchestrator_caret_str_v1(d, "clientId") != tail[5]:
+                                return "remote-pane-attachment-mismatch"
+                            val gen = generation.unwrap()
                             var rc = remote_client_session_new_v1(tail[0], tail[1], tail[5], gen, _cs_orch_now_ms_v1())
                             match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-output", tail[0], [tail[5]]):
                                 case Ok(out_rep):
                                     match orchestrator_caret_parse_dict_v1(out_rep):
                                         case Ok(od):
+                                            if not orchestrator_caret_bool_v1(od, "ok") or orchestrator_caret_str_v1(od, "sessionId") != rc.session_id:
+                                                _cs_orch_remote_writer_sessions_v1[session] = rc
+                                                return "remote-pane-snapshot-unconfirmed"
                                             val snap = orchestrator_caret_str_v1(od, "snapshot")
                                             val sseq = orchestrator_caret_int_v1(od, "snapshotSeq", 0)
                                             if orchestrator_caret_bool_v1(od, "hasSnapshot") or snap != "":
@@ -816,6 +879,13 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     if sub == "take-control":
         if tail.len() < 5:
             return "usage: /orchestrator take-control <sid> <gen> <user> <client> <lease> [ttl_ms] [force]"
+        if not _cs_orch_remote_writer_sessions_v1.contains_key(session): return "remote-pane-not-attached"
+        val attached = _cs_orch_remote_writer_sessions_v1[session]
+        val generation = tail[1].to_int()
+        if generation.is_none() or not cs_orchestrator_writer_matches_v1(attached, tail[0], tail[3], generation.unwrap()):
+            return "remote-pane-attachment-mismatch"
+        if not attached.display_synced or attached.link_state != CaretRemoteLinkStateV1.Connected:
+            return "remote-client-snapshot-sync-required"
         val ttl_s = if tail.len() >= 6: tail[5] else: "30000"
         val force_s = if tail.len() >= 7: tail[6] else: "false"
         return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-take-control", tail[0],
@@ -828,13 +898,14 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                     case Ok(d):
                         if orchestrator_caret_bool_v1(d, "ok") and _cs_orch_remote_writer_sessions_v1.contains_key(session):
                             val rc = _cs_orch_remote_writer_sessions_v1[session]
-                            val lid = orchestrator_caret_str_v1(d, "leaseId")
-                            val ep = orchestrator_caret_int_v1(d, "epoch", 1)
-                            val synced = remote_client_apply_snapshot_v1(rc, rc.last_seq, rc.last_frame, _cs_orch_now_ms_v1())
-                            match remote_client_grant_writer_v1(synced, lid, ep):
+                            match cs_orchestrator_apply_grant_v1(rc, d):
                                 case Ok(granted): _cs_orch_remote_writer_sessions_v1[session] = granted
-                                case Err(_): pass
-                    case Err(_): pass
+                                case Err(problem):
+                                    cs_orchestrator_on_link_loss_v1(session, problem)
+                                    return problem
+                    case Err(problem):
+                        cs_orchestrator_on_link_loss_v1(session, problem)
+                        return problem
                 reply.trim()
     if sub == "release-control":
         var sid = if tail.len() >= 1: tail[0] else: ""
@@ -844,6 +915,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             val cur = _cs_orch_remote_writer_sessions_v1[session]
             if sid == "": sid = cur.session_id
             if cid == "": cid = cur.client_id
+            if not cs_orchestrator_writer_matches_v1(cur, sid, cid, cur.generation):
+                return "remote-pane-attachment-mismatch"
             if ep_s == "0": ep_s = cur.epoch.to_text()
             _cs_orch_remote_writer_sessions_v1[session] = remote_client_on_link_loss_v1(cur, _cs_orch_now_ms_v1(), "released")
         return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-release", sid, [cid, ep_s]):
@@ -856,6 +929,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             val cur = _cs_orch_remote_writer_sessions_v1[session]
             if sid == "": sid = cur.session_id
             if cid == "": cid = cur.client_id
+            if not cs_orchestrator_writer_matches_v1(cur, sid, cid, cur.generation):
+                return "remote-pane-attachment-mismatch"
         return match orchestrator_caret_client_call_v1(runtime_dir, config_arg, "pane-output", sid, [cid]):
             case Err(reason):
                 cs_orchestrator_on_link_loss_v1(session, reason)
@@ -866,9 +941,15 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
                         case Ok(d):
                             if orchestrator_caret_bool_v1(d, "ok"):
                                 val cur = _cs_orch_remote_writer_sessions_v1[session]
+                                if orchestrator_caret_str_v1(d, "sessionId") != cur.session_id:
+                                    cs_orchestrator_on_link_loss_v1(session, "remote-pane-snapshot-mismatch")
+                                    return "remote-pane-snapshot-mismatch"
                                 val snap = orchestrator_caret_str_v1(d, "snapshot")
-                                val sseq = orchestrator_caret_int_v1(d, "snapshotSeq", cur.last_seq)
+                                val sseq = orchestrator_caret_int_v1(d, "snapshotSeq", -1)
                                 if orchestrator_caret_bool_v1(d, "hasSnapshot"):
+                                    if sseq < cur.last_seq or snap == "":
+                                        cs_orchestrator_on_link_loss_v1(session, "remote-pane-snapshot-invalid")
+                                        return "remote-pane-snapshot-invalid"
                                     _cs_orch_remote_writer_sessions_v1[session] = remote_client_apply_snapshot_v1(cur, sseq, snap, _cs_orch_now_ms_v1())
                         case Err(_): pass
                 reply.trim()
@@ -879,6 +960,8 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
             val cur = _cs_orch_remote_writer_sessions_v1[session]
             if sid == "": sid = cur.session_id
             if cid == "": cid = cur.client_id
+            if not cs_orchestrator_writer_matches_v1(cur, sid, cid, cur.generation):
+                return "remote-pane-attachment-mismatch"
             var next_map: Dict<text, CaretRemoteClientSessionV1> = {}
             for k in _cs_orch_remote_writer_sessions_v1.keys():
                 if k != session:
@@ -891,10 +974,12 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         elif sub == "hosts": "list-hosts"
         else: sub
     if not ["status", "probe-self", "list-hosts", "probe-host", "register-worker",
-            "drain-worker", "revoke-worker", "launch-plan", "inspect-uid",
+            "drain-worker", "revoke-worker", "launch-plan", "inspect-uid", "close-uid",
             "launch", "inspect", "send", "crashed", "relaunch", "close",
             "cleanup", "cleanup-old", "shutdown"].contains(action):
         return "unknown /orchestrator subcommand '" + sub + "': try /orchestrator help"
+    if action == "close-uid" and tail.len() != 2:
+        return "usage: /orchestrator close-uid <request-uid> <closeNonce>"
     if action == "cleanup" and tail.len() != 1:
         return "usage: /orchestrator cleanup <id>"
     if action == "cleanup-old" and (tail.len() > 1 or (tail.len() == 1 and tail[0] != "--apply")):
@@ -902,7 +987,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
     var target = ""
     var args: [text] = []
     if ["inspect", "close", "cleanup", "relaunch", "send",
-            "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action):
+            "probe-host", "drain-worker", "revoke-worker", "inspect-uid", "close-uid"].contains(action):
         if tail.len() > 0:
             target = tail[0]
             var j = 1
@@ -931,7 +1016,7 @@ pub fn cs_orchestrator_dispatch_v1(session: text, sub_words: [text]) -> text:
         if plan_src.is_err():
             return "launch-plan file unreadable: " + args[0]
         args = [plan_src.unwrap()]
-    if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid"].contains(action) and target == "":
+    if ["close", "cleanup", "relaunch", "send", "probe-host", "drain-worker", "revoke-worker", "inspect-uid", "close-uid"].contains(action) and target == "":
         return "/orchestrator " + sub + " needs an agent, host, or request id"
     if action == "launch" and args.len() == 0:
         return "/orchestrator launch needs a harness spec (e.g. agy --container macos-seatbelt --worktree)"
@@ -969,6 +1054,7 @@ export cs_orchestrator_default_runtime_dir_v1, cs_orchestrator_runtime_dir_v1
 export cs_orchestrator_start_v1, cs_orchestrator_dispatch_v1
 export CsOrchLaunchModeV1, cs_orchestrator_child_env_for_v1
 export cs_orchestrator_remote_poll_v1, cs_orchestrator_remote_close_v1
+export cs_orchestrator_apply_grant_v1, cs_orchestrator_ui_poll_v1, cs_orchestrator_follow_due_v1, cs_orchestrator_writer_matches_v1
 export cs_orchestrator_pane_visible_v1, cs_orchestrator_pane_surface_v1
 export cs_orchestrator_pane_can_write_v1, cs_orchestrator_on_link_loss_v1
 export cs_orchestrator_send_remote_input_v1, cs_orchestrator_resize_remote_v1

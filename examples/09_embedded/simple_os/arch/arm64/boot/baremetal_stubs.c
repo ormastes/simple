@@ -4515,6 +4515,8 @@ static int arm64_net_setup_queue(volatile uint32_t *mmio, uint32_t queue,
     return mmio[VMMIO_QUEUE_READY / 4U] == 1U;
 }
 
+#include "virtio_gpu_mmio.inc.h"
+
 RuntimeValue rt_arm64_virtio_net_init(void)
 {
     g_arm64_net_ready = 0U;

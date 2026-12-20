@@ -1,6 +1,6 @@
 # SimpleRing async-base open evidence
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: VERIFICATION_PENDING (P3) — 2026-12-20 bug-lane-4: F2 contract/overflow guards & F3 non-blocking `AsyncScheduler` poll landed; F1 (admitted Stage-4 pure-Simple binary), F2 compiler `[T; N]` static placement proof, F3 `desugar_async.spl` lowering, and F4 admitted perf/RSS baseline remain open.
 
 Owner: async runtime/compiler maintainers
 
@@ -161,3 +161,33 @@ No code change this lane. The 2026-11-05 diagnostic evidence run stands: no
 admissible pure-Simple verification binary exists on this lane and the
 compiler/runtime async-compatibility paths remain blocking; the four findings
 need the bootstrap redeploy and async-compat owner work, not a P3 tools patch.
+
+## Update 2026-12-20 (bug-lane-4, branch `work/rel100-bug-lane-4-runtime-test-20261220`)
+
+Environment: Linux x86_64 worktree `/tmp/fix-bug-lane-4` based on `4ef0a210a38`.
+Substitute CLI: `/home/yoon/dev/simple/bin/local/simple` (Rust bootstrap seed,
+sha256 `8fa24ec3f70f7103e1b59f238edf6d55e88568f2faa5bcbda5d64ee35d58eb11`).
+Status moved `open -> verification_pending`, classification `confidence=reviewed`.
+F1 remains open (no admitted Stage-4 pure-Simple binary deployed).
+
+Changes landed:
+- **F2 (hosted storage contract & overflow guards):**
+  - `src/lib/nogc_async_mut/async_ring/simple_ring.spl`: added `SIMPLE_RING_SLOT_ENVELOPE_BYTES` and `storage_contract_holds()`.
+  - `src/lib/nogc_async_mut/async_ring/mission_adapter.spl`: added checked u64 multiplication (`MemoryBoundOverflow`), `PreallocatedStorageCorrupted` checks, mission invariant checks ordered after `NonMissionProfile` (`single_owner_mutable_queues_required`, `not allocation_after_admission_allowed`, `not blocking_allowed`), and receipt fields (`hosted_preallocated_proven=true`, `steady_state_no_growth_proven=true`, `task_frame_upper_bound_bytes`, `ring_slot_upper_bound_bytes`) while keeping `link_time_static_proven=false` and `allocation_free_proven=false`.
+- **F3 (non-blocking cooperative scheduler poll path):**
+  - `src/compiler_rust/runtime/src/async_runtime.rs`: replaced blocking `rt_future_await` with non-blocking in-place `PollStep::{Ready, Pending}` polling (`poll_once()`, `rt_async_poll_tasks()`, suspended `awaited_future` tracking, thread-local `CURRENT_ASYNC_TASK_ID`).
+  - `src/compiler_rust/runtime/src/value/mod.rs`: added `pub(crate) use async_gen::{rt_future_free, RuntimeFuture};`.
+  - `src/compiler/10.frontend/desugar/desugar_async.spl` await-to-poll lowering remains open.
+
+Receipts (F2/F3/F4 diagnostic):
+- Rust runtime tests (`CARGO_TARGET_DIR=/tmp/fix-bug-lane-4/cargo-target cargo test --lib -- --test-threads=1` under `MemoryMax=12G`): `1720 passed; 0 failed; 13 ignored` (27.72s), including 9/9 `async_runtime::tests::*` (`poll_drives_lazy_future_in_place_without_blocking_executor`, `poll_suspends_and_resumes_multi_step_state_machine`, `unrelated_task_progresses_while_delayed_io_task_stays_pending`, etc.).
+- Simple specs (`--mode=interpreter`, `SIMPLE_LIB=src`, `MemoryMax=4G`, seed `8fa24ec3...`):
+  - `test/01_unit/lib/nogc_async_mut/async_ring/mission_adapter_spec.spl`: `10 total, 10 passed, 0 failed` (346ms, `outcome=OK`).
+  - `test/01_unit/lib/nogc_async_mut/async_ring/simple_ring_spec.spl`: `9 total, 9 passed, 0 failed` (337ms, `outcome=OK`).
+  - `test/03_system/runtime/simple_ring_async_base_spec.spl`: `7 total, 7 passed, 0 failed` (376ms, `outcome=OK`).
+
+Remaining to close (linked TODO `#1394`):
+- F1: admitted Stage-4 pure-Simple verification binary.
+- F2: compiler `[T; N]` fixed-array placement proof (`link_time_static_proven`, `allocation_free_proven`).
+- F3: `desugar_async.spl` await-to-poll ABI lowering.
+- F4: admitted Stage-4 perf/RSS baseline and universal concurrency proof.

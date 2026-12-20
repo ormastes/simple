@@ -2679,6 +2679,59 @@ int64_t rt_glfw_buffer_growth_count(int64_t handle);
 const char* rt_glfw_clipboard_get(int64_t handle);
 int64_t rt_glfw_clipboard_set(int64_t handle, const char* text);
 
+/* ===== Winit Windowing Runtime (lazy dlopen bridge -> spl_winit) ===== */
+int64_t rt_winit_event_loop_new(void);
+int64_t rt_winit_event_loop_poll_events(int64_t el, int64_t max);
+int64_t rt_winit_window_poll_event(int64_t win, int64_t max);
+int64_t rt_winit_event_loop_wait_events(int64_t el, int64_t timeout_ms);
+int64_t rt_winit_event_loop_window_count(int64_t el);
+bool    rt_winit_event_loop_free(int64_t el);
+int64_t rt_winit_window_new(int64_t el, int64_t w, int64_t h, int64_t title);
+int64_t rt_winit_window_staging_ptr(int64_t win, int64_t w, int64_t h);
+int64_t rt_winit_window_stage_clear(int64_t win, int64_t w, int64_t h, int64_t color);
+int64_t rt_winit_window_stage_blit_rect(int64_t window_id, int64_t dst_xy_packed,
+                                        int64_t src_wh_packed, int64_t rect_xy_packed,
+                                        int64_t rect_wh_packed, int64_t pixels_ptr);
+int64_t rt_winit_window_stage_fill_rect(int64_t win, int64_t x, int64_t y,
+                                        int64_t w, int64_t h, int64_t color);
+int64_t rt_winit_window_present_staged(int64_t win, int64_t w, int64_t h);
+bool    rt_winit_window_free(int64_t win);
+int64_t rt_winit_window_position_x(int64_t win);
+int64_t rt_winit_window_position_y(int64_t win);
+int64_t rt_winit_window_set_position(int64_t win, int64_t x, int64_t y);
+bool    rt_winit_window_set_fullscreen(int64_t win, bool on);
+bool    rt_winit_window_is_fullscreen(int64_t win);
+int64_t rt_winit_window_set_decorations(int64_t window_id, int64_t decorated);
+int64_t rt_winit_window_drag(int64_t window_id);
+int64_t rt_winit_window_drag_resize(int64_t window_id, int64_t dir_code);
+int64_t rt_winit_window_set_minimized(int64_t window_id, int64_t minimized);
+int64_t rt_winit_window_set_maximized(int64_t window_id, int64_t maximized);
+int64_t rt_winit_window_is_maximized(int64_t window_id);
+int64_t rt_winit_window_inner_width(int64_t win);
+int64_t rt_winit_window_inner_height(int64_t win);
+int64_t rt_winit_window_surface_kind(int64_t win);
+int64_t rt_winit_window_surface_display(int64_t win);
+int64_t rt_winit_window_surface_window(int64_t win);
+int64_t rt_winit_window_scale_factor_milli(int64_t win);
+int64_t rt_winit_event_get_type(int64_t ev);
+int64_t rt_winit_event_get_window_id(int64_t ev);
+int64_t rt_winit_event_window_x(int64_t ev);
+int64_t rt_winit_event_window_y(int64_t ev);
+int64_t rt_winit_event_key_scancode(int64_t ev);
+int64_t rt_winit_event_key_keycode(int64_t ev);
+int64_t rt_winit_event_key_pressed(int64_t ev);
+int64_t rt_winit_event_key_packed(int64_t ev);
+int64_t rt_winit_event_key_shifted(int64_t ev);
+int64_t rt_winit_event_text_len(int64_t ev);
+int64_t rt_winit_event_text_byte(int64_t ev, int64_t index);
+int64_t rt_winit_event_mouse_button(int64_t ev);
+int64_t rt_winit_event_mouse_pressed(int64_t ev);
+int64_t rt_winit_event_mouse_x_milli(int64_t ev);
+int64_t rt_winit_event_mouse_y_milli(int64_t ev);
+int64_t rt_winit_event_wheel_x_milli(int64_t ev);
+int64_t rt_winit_event_wheel_y_milli(int64_t ev);
+bool    rt_winit_event_free(int64_t ev);
+
 /* Display info */
 int64_t  rt_sdl2_get_num_displays(void);
 const char* rt_sdl2_get_display_name(int64_t index);

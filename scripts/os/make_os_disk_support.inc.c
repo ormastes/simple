@@ -304,7 +304,7 @@ static struct bytes read_file(const char *path)
  *  - the path must name a REGULAR file -- a directory, device or FIFO is
  *    rejected rather than slurped, since these inputs come from the
  *    environment and are not repo-controlled;
- *  - a symlink is rejected (lstat, not stat): "public" here means the
+ *  - a symlink or Windows reparse point is rejected: "public" here means the
  *    bytes staged onto signed media must be the bytes at the named path;
  *  - anything larger than `max_bytes` is rejected outright, never
  *    truncated -- a truncated payload/SCR1/trust blob would be staged as
@@ -318,8 +318,16 @@ static struct bytes read_bounded_public_file(const char *path, unsigned long max
     struct stat st;
     if (!path || path[0] == '\0')
         return out;
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+        stat(path, &st) != 0)
+        return out;
+#else
     if (lstat(path, &st) != 0)
         return out;
+#endif
     if (!S_ISREG(st.st_mode))
         return out;
     if (st.st_size < 0 || (unsigned long)st.st_size > max_bytes)

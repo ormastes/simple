@@ -1,0 +1,153 @@
+"""
+Unit spec for DirectX Stage 4 Win32/Winit event handling and GuiRenderer helpers.
+
+Covers:
+- Modifier bitmask sanitization (1=Shift, 2=Ctrl, 4=Alt, 8=Meta)
+- Canonical winit mouse button mapping (0=Left, 1=Right, 2=Middle)
+- Wheel sign normalization (+down canonical vs legacy +up)
+- UTF-8 decoding, C0/DEL filtering, and codepoint-boundary truncation
+- Overflow-safe i64 dirty-rectangle clamping for DXGI Present1
+- Win32/AppKit surface kind constants and IME preedit event constants
+- GuiRenderer.empty() fail-closed DirectX swapchain & surface defaults
+"""
+
+use std.spec.{describe, context, it, expect}
+use common.ui.host_input_event.{
+    HOST_BTN_NONE, HOST_BTN_LEFT, HOST_BTN_RIGHT, HOST_BTN_MIDDLE,
+    HOST_MOD_SHIFT, HOST_MOD_CTRL, HOST_MOD_ALT, HOST_MOD_META,
+    host_button_from_winit, host_mods_sanitize,
+    host_wheel_delta_to_notches, host_normalize_legacy_wheel_up
+}
+use nogc_sync_mut.io.window_winit.{
+    EVT_RESIZED, EVT_MOVED, EVT_SCALE_CHANGED, EVT_REDRAW_REQUESTED, EVT_IME_PREEDIT,
+    WINIT_SURFACE_UNKNOWN, WINIT_SURFACE_XLIB, WINIT_SURFACE_WAYLAND,
+    WINIT_SURFACE_WIN32, WINIT_SURFACE_APPKIT,
+    WINIT_MOD_SHIFT, WINIT_MOD_CTRL, WINIT_MOD_ALT, WINIT_MOD_META,
+    WinitWindow, winit_window_surface_kind, winit_window_surface_window
+}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer, GuiWindowEvent,
+    GUI_EVT_NONE, GUI_EVT_RESIZED, GUI_EVT_REDRAW_REQUESTED, GUI_EVT_IME_PREEDIT,
+    GUI_EVT_TEXT_INPUT, GUI_EVT_KEYBOARD, GUI_EVT_SCALE_CHANGED,
+    GUI_SURFACE_UNKNOWN, GUI_SURFACE_XLIB, GUI_SURFACE_WAYLAND,
+    GUI_SURFACE_WIN32, GUI_SURFACE_APPKIT,
+    gui_renderer_decode_utf8_bytes, gui_renderer_filter_keyboard_text_bytes,
+    gui_renderer_truncate_utf8_boundary, gui_renderer_clamp_dirty_rect
+}
+use nogc_sync_mut.io.window_sffi.{winit_compat_event_get_type}
+
+describe "DirectX Stage 4 events and GuiRenderer contracts":
+    context "canonical modifiers, mouse buttons, and wheel sign":
+        it "sanitizes full modifier bitmask across Shift/Ctrl/Alt/Meta":
+            expect(WINIT_MOD_SHIFT).to_equal(HOST_MOD_SHIFT)
+            expect(WINIT_MOD_CTRL).to_equal(HOST_MOD_CTRL)
+            expect(WINIT_MOD_ALT).to_equal(HOST_MOD_ALT)
+            expect(WINIT_MOD_META).to_equal(HOST_MOD_META)
+            expect(host_mods_sanitize(0)).to_equal(0)
+            expect(host_mods_sanitize(1 | 2 | 4 | 8)).to_equal(15)
+            expect(host_mods_sanitize(0xFF)).to_equal(15)
+
+        it "maps canonical winit mouse button codes consistently":
+            expect(host_button_from_winit(0)).to_equal(HOST_BTN_LEFT)
+            expect(host_button_from_winit(1)).to_equal(HOST_BTN_RIGHT)
+            expect(host_button_from_winit(2)).to_equal(HOST_BTN_MIDDLE)
+            expect(host_button_from_winit(99)).to_equal(HOST_BTN_NONE)
+            expect(host_button_from_winit(-1)).to_equal(HOST_BTN_NONE)
+
+        it "normalizes wheel deltas to canonical +down notches":
+            expect(host_wheel_delta_to_notches(3.0)).to_equal(3)
+            expect(host_wheel_delta_to_notches(-2.0)).to_equal(-2)
+            expect(host_normalize_legacy_wheel_up(3.0)).to_equal(-3)
+            expect(host_normalize_legacy_wheel_up(-2.0)).to_equal(2)
+
+    context "UTF-8 IME preedit/commit decoding and control filtering":
+        it "decodes empty, ASCII, accented, and CJK UTF-8 byte payloads":
+            val empty: [u8] = []
+            expect(gui_renderer_decode_utf8_bytes(empty)).to_equal("")
+            val hi: [u8] = [72u8, 105u8]
+            expect(gui_renderer_decode_utf8_bytes(hi)).to_equal("Hi")
+            # "é" = 0xC3 0xA9
+            val e_acute: [u8] = [0xC3u8, 0xA9u8]
+            expect(gui_renderer_decode_utf8_bytes(e_acute)).to_equal("é")
+            # "한" = 0xED 0x95 0x9C
+            val han: [u8] = [0xEDu8, 0x95u8, 0x9Cu8]
+            expect(gui_renderer_decode_utf8_bytes(han)).to_equal("한")
+
+        it "filters C0 control bytes and DEL from KeyboardInput text bytes":
+            val mixed: [u8] = [0x08u8, 0x0Du8, 0x1Bu8, 0x41u8, 0x7Fu8, 0xEDu8, 0x95u8, 0x9Cu8]
+            val filtered = gui_renderer_filter_keyboard_text_bytes(mixed)
+            expect(gui_renderer_decode_utf8_bytes(filtered)).to_equal("A한")
+
+        it "truncates UTF-8 byte arrays cleanly on codepoint boundaries":
+            # "A한" = [0x41, 0xED, 0x95, 0x9C]
+            val a_han: [u8] = [0x41u8, 0xEDu8, 0x95u8, 0x9Cu8]
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_truncate_utf8_boundary(a_han, 4))).to_equal("A한")
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_truncate_utf8_boundary(a_han, 3))).to_equal("A")
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_truncate_utf8_boundary(a_han, 2))).to_equal("A")
+            expect(gui_renderer_decode_utf8_bytes(gui_renderer_truncate_utf8_boundary(a_han, 1))).to_equal("A")
+            expect(gui_renderer_truncate_utf8_boundary(a_han, 0).len()).to_equal(0)
+
+        it "rejects invalid UTF-8 sequences cleanly as empty text":
+            val invalid: [u8] = [0xFFu8, 0xFEu8]
+            expect(gui_renderer_decode_utf8_bytes(invalid)).to_equal("")
+
+    context "event constants, surface handles, and dirty-rect clamping":
+        it "keeps event and native surface kind constants aligned":
+            expect(EVT_RESIZED).to_equal(GUI_EVT_RESIZED)
+            expect(EVT_REDRAW_REQUESTED).to_equal(GUI_EVT_REDRAW_REQUESTED)
+            expect(EVT_IME_PREEDIT).to_equal(GUI_EVT_IME_PREEDIT)
+            expect(GUI_EVT_IME_PREEDIT).to_equal(12)
+            expect(WINIT_SURFACE_UNKNOWN).to_equal(GUI_SURFACE_UNKNOWN)
+            expect(WINIT_SURFACE_XLIB).to_equal(GUI_SURFACE_XLIB)
+            expect(WINIT_SURFACE_WAYLAND).to_equal(GUI_SURFACE_WAYLAND)
+            expect(WINIT_SURFACE_WIN32).to_equal(GUI_SURFACE_WIN32)
+            expect(WINIT_SURFACE_APPKIT).to_equal(GUI_SURFACE_APPKIT)
+            expect(GUI_SURFACE_WIN32).to_equal(3)
+            expect(GUI_SURFACE_APPKIT).to_equal(4)
+
+        it "preserves SDL2 textinput compatibility mapping":
+            expect(winit_compat_event_get_type(1)).to_equal(3)
+            expect(winit_compat_event_get_type(2)).to_equal(10)
+            expect(winit_compat_event_get_type(7)).to_equal(22)
+            expect(winit_compat_event_get_type(9)).to_equal(11)
+
+        it "clamps dirty rects safely including i32 addition overflow":
+            val ok = gui_renderer_clamp_dirty_rect(10, 20, 100, 50, 800, 600)
+            expect(ok.len()).to_equal(4)
+            expect(ok[0]).to_equal(10)
+            expect(ok[1]).to_equal(20)
+            expect(ok[2]).to_equal(110)
+            expect(ok[3]).to_equal(70)
+            val clipped = gui_renderer_clamp_dirty_rect(-10, -5, 100, 80, 50, 40)
+            expect(clipped[0]).to_equal(0)
+            expect(clipped[1]).to_equal(0)
+            expect(clipped[2]).to_equal(50)
+            expect(clipped[3]).to_equal(40)
+            # i32 overflow: 2147483640 + 100 wraps in i32, must be clamped in i64
+            val overflow = gui_renderer_clamp_dirty_rect(2147483640, 0, 100, 20, 100, 100)
+            expect(overflow.len()).to_equal(0)
+            val edge_overflow = gui_renderer_clamp_dirty_rect(10, 10, 2147483647, 20, 100, 100)
+            expect(edge_overflow[0]).to_equal(10)
+            expect(edge_overflow[2]).to_equal(100)
+            expect(gui_renderer_clamp_dirty_rect(100, 100, 20, 20, 50, 50).len()).to_equal(0)
+            expect(gui_renderer_clamp_dirty_rect(0, 0, 0, 10, 50, 50).len()).to_equal(0)
+
+        it "fails closed for invalid WinitWindow and empty GuiRenderer":
+            val invalid = WinitWindow(handle: 0, is_valid: false)
+            expect(winit_window_surface_kind(invalid)).to_equal(WINIT_SURFACE_UNKNOWN)
+            expect(winit_window_surface_window(invalid)).to_equal(0)
+
+            val g = GuiRenderer.empty()
+            expect(g.is_open()).to_equal(false)
+            expect(g.has_directx_swapchain()).to_equal(false)
+            expect(g.has_softbuffer()).to_equal(false)
+            expect(g.native_surface_kind()).to_equal(GUI_SURFACE_UNKNOWN)
+            expect(g.native_view_handle()).to_equal(0)
+            expect(g.present_directx_buffer(1, 64, 64, 0)).to_equal(0)
+            expect(g.present_directx_buffer_dirty_rects(1, 64, 64, 0, [0, 0, 10, 10])).to_equal(0)
+            expect(g.resize_directx_swapchain(64, 64)).to_equal(false)
+
+            val ev = GuiWindowEvent.none()
+            expect(ev.kind).to_equal(GUI_EVT_NONE)
+            expect(ev.ime_cursor_start).to_equal(-1)
+            expect(ev.ime_cursor_end).to_equal(-1)

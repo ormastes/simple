@@ -1,0 +1,256 @@
+#![allow(primitive_api)] # SimpleOS S25 HA quorum service uses primitive epochs, terms, log indexes, and counts
+
+# SimpleOS P2 High-Availability Quorum Metadata Service (S25)
+#
+# Reference 3-voter configuration enforcing:
+#   - quorum (2 of 3) required for leadership and lease renewal
+#   - strictly monotonic writer epochs enforced at the write boundary
+#   - explicit fencing proof required before promoting a replacement leader
+#   - candidate durability check against configured RPO lag ceiling
+#   - network partition dual-writer impossibility (minority never writes)
+#   - returning member rejoins ReadOnlySyncing and must resync before eligibility
+
+use os.services.extension_job_journal.{
+    JobEffect, JobStatus, JobKey, JobPrecondition,
+    DurableJobJournal
+}
+
+enum MemberRole:
+    Leader
+    Follower
+    ReadOnlySyncing
+    Partitioned
+
+struct VoterNode:
+    node_id: text
+    role: MemberRole
+    current_term: u64
+    replicated_log_index: u64
+    partition_group: u64
+    reachable: bool
+
+struct FencingProof:
+    fenced_node_id: text
+    fenced_epoch: u64
+    witness_token: text
+    storage_target_revoked: bool
+    verified: bool
+
+struct QuorumWriteResult:
+    accepted: bool
+    writer_epoch: u64
+    log_index: u64
+    ack_voters: u64
+    error_id: text
+
+struct PromotionResult:
+    promoted: bool
+    new_leader_id: text
+    new_epoch: u64
+    error_id: text
+
+class HaQuorumService:
+    cluster_id: text
+    voters: [VoterNode]
+    leader_id: text
+    writer_epoch: u64
+    committed_log_index: u64
+    max_rpo_lag: u64
+    fenced_nodes: [text]
+    journal: DurableJobJournal
+
+    static fn new_three_voter(
+        cluster_id: text,
+        voter_a: text,
+        voter_b: text,
+        voter_c: text,
+        max_rpo_lag: u64
+    ) -> Result<HaQuorumService, text>:
+        if cluster_id == "" or voter_a == "" or voter_b == "" or voter_c == "":
+            return Err("invalid_cluster_identity")
+        if voter_a == voter_b or voter_b == voter_c or voter_a == voter_c:
+            return Err("duplicate_voter_id")
+        val nodes = [
+            VoterNode(node_id: voter_a, role: MemberRole.Leader, current_term: 1u64, replicated_log_index: 0u64, partition_group: 1u64, reachable: true),
+            VoterNode(node_id: voter_b, role: MemberRole.Follower, current_term: 1u64, replicated_log_index: 0u64, partition_group: 1u64, reachable: true),
+            VoterNode(node_id: voter_c, role: MemberRole.Follower, current_term: 1u64, replicated_log_index: 0u64, partition_group: 1u64, reachable: true)
+        ]
+        Ok(HaQuorumService(
+            cluster_id: cluster_id,
+            voters: nodes,
+            leader_id: voter_a,
+            writer_epoch: 1u64,
+            committed_log_index: 0u64,
+            max_rpo_lag: max_rpo_lag,
+            fenced_nodes: [],
+            journal: DurableJobJournal.new()
+        ))
+
+    fn _find_voter(node_id: text) -> i64:
+        var i: i64 = 0
+        while i < self.voters.len():
+            if self.voters[i].node_id == node_id:
+                return i
+            i = i + 1
+        -1
+
+    fn _eligible_in_partition(group_id: u64) -> u64:
+        var count: u64 = 0u64
+        var i: i64 = 0
+        while i < self.voters.len():
+            val v = self.voters[i]
+            if v.reachable and v.partition_group == group_id:
+                match v.role:
+                    case MemberRole.ReadOnlySyncing:
+                        val _skip = 0
+                    case MemberRole.Partitioned:
+                        val _skip = 0
+                    case _:
+                        count = count + 1u64
+            i = i + 1
+        count
+
+    fn quorum_size() -> u64:
+        ((self.voters.len() as u64) / 2u64) + 1u64
+
+    me set_partition_group(node_id: text, group_id: u64) -> Result<bool, text>:
+        val idx = self._find_voter(node_id)
+        if idx < 0:
+            return Err("voter_not_found")
+        var v = self.voters[idx]
+        v.partition_group = group_id
+        self.voters[idx] = v
+        Ok(true)
+
+    me write_with_epoch(proposer_id: text, epoch: u64, payload_ref: text) -> QuorumWriteResult:
+        val idx = self._find_voter(proposer_id)
+        if idx < 0:
+            return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: 0u64, error_id: "voter_not_found")
+        val proposer = self.voters[idx]
+        if proposer_id != self.leader_id:
+            return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: 0u64, error_id: "not_current_leader")
+        if epoch != self.writer_epoch:
+            return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: 0u64, error_id: "stale_writer_epoch")
+        match proposer.role:
+            case MemberRole.ReadOnlySyncing:
+                return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: 0u64, error_id: "readonly_syncing_member")
+            case _:
+                val _ok = 0
+        if payload_ref == "":
+            return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: 0u64, error_id: "empty_payload")
+
+        val acks = self._eligible_in_partition(proposer.partition_group)
+        if acks < self.quorum_size():
+            return QuorumWriteResult(accepted: false, writer_epoch: self.writer_epoch, log_index: self.committed_log_index, ack_voters: acks, error_id: "quorum_lost_in_partition")
+
+        val next_index = self.committed_log_index + 1u64
+        self.committed_log_index = next_index
+        var i: i64 = 0
+        while i < self.voters.len():
+            var v = self.voters[i]
+            if v.reachable and v.partition_group == proposer.partition_group:
+                match v.role:
+                    case MemberRole.ReadOnlySyncing:
+                        val _skip = 0
+                    case _:
+                        v.replicated_log_index = next_index
+                        v.current_term = epoch
+                        self.voters[i] = v
+            i = i + 1
+        QuorumWriteResult(accepted: true, writer_epoch: self.writer_epoch, log_index: next_index, ack_voters: acks, error_id: "")
+
+    me promote_leader(candidate_id: text, fencing: FencingProof, request_id: text) -> PromotionResult:
+        val c_idx = self._find_voter(candidate_id)
+        if c_idx < 0:
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "candidate_not_found")
+        val cand = self.voters[c_idx]
+        match cand.role:
+            case MemberRole.ReadOnlySyncing:
+                return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "candidate_not_resynced")
+            case _:
+                val _ok = 0
+
+        val q_count = self._eligible_in_partition(cand.partition_group)
+        if q_count < self.quorum_size():
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "no_quorum_for_promotion")
+
+        # Require explicit verified fencing proof of the old writer before promotion
+        if not fencing.verified or not fencing.storage_target_revoked or fencing.witness_token == "":
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "fencing_proof_required")
+        if fencing.fenced_node_id != self.leader_id or fencing.fenced_epoch != self.writer_epoch:
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "fencing_proof_stale_or_wrong_target")
+
+        # Candidate durability check against configured RPO lag ceiling
+        val lag = if self.committed_log_index >= cand.replicated_log_index:
+            self.committed_log_index - cand.replicated_log_index
+        else:
+            0u64
+        if lag > self.max_rpo_lag:
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: "candidate_exceeds_rpo_lag")
+
+        val key = JobKey(target_id: self.cluster_id, owner_id: "ha.quorum", operation_id: "ha.promote", request_id: request_id)
+        val pre = JobPrecondition(resource_id: candidate_id, generation: self.writer_epoch, data_revision: self.committed_log_index, policy_revision: 1u64)
+        val sub = self.journal.submit(key, fencing.witness_token, pre, "ha_quorum", "pkg:s25", 30000u64, self.writer_epoch, self.committed_log_index, 1u64)
+        if not sub.accepted:
+            return PromotionResult(promoted: false, new_leader_id: self.leader_id, new_epoch: self.writer_epoch, error_id: sub.error_id)
+
+        val old_leader = self.leader_id
+        val new_epoch = self.writer_epoch + 1u64
+        var i: i64 = 0
+        while i < self.voters.len():
+            var v = self.voters[i]
+            if v.node_id == old_leader:
+                v.role = MemberRole.Partitioned
+                v.reachable = false
+            elif v.node_id == candidate_id:
+                v.role = MemberRole.Leader
+                v.current_term = new_epoch
+            elif v.partition_group == cand.partition_group and v.reachable:
+                match v.role:
+                    case MemberRole.ReadOnlySyncing:
+                        val _skip = 0
+                    case _:
+                        v.role = MemberRole.Follower
+                        v.current_term = new_epoch
+            self.voters[i] = v
+            i = i + 1
+
+        self.fenced_nodes.push(old_leader)
+        self.leader_id = candidate_id
+        self.writer_epoch = new_epoch
+        val _c = self.journal.mark_committed(sub.job_id, candidate_id, new_epoch)
+        PromotionResult(promoted: true, new_leader_id: candidate_id, new_epoch: new_epoch, error_id: "")
+
+    me rejoin_member_readonly(node_id: text, target_partition_group: u64) -> Result<MemberRole, text>:
+        val idx = self._find_voter(node_id)
+        if idx < 0:
+            return Err("voter_not_found")
+        var v = self.voters[idx]
+        v.reachable = true
+        v.partition_group = target_partition_group
+        v.role = MemberRole.ReadOnlySyncing
+        self.voters[idx] = v
+        Ok(MemberRole.ReadOnlySyncing)
+
+    me resync_member(node_id: text, synced_log_index: u64) -> Result<MemberRole, text>:
+        val idx = self._find_voter(node_id)
+        if idx < 0:
+            return Err("voter_not_found")
+        var v = self.voters[idx]
+        if synced_log_index < self.committed_log_index:
+            v.replicated_log_index = synced_log_index
+            self.voters[idx] = v
+            return Err("resync_incomplete_remains_readonly")
+        v.replicated_log_index = self.committed_log_index
+        v.current_term = self.writer_epoch
+        v.role = MemberRole.Follower
+        self.voters[idx] = v
+        Ok(MemberRole.Follower)
+
+    fn get_voter(node_id: text) -> Option<VoterNode>:
+        val idx = self._find_voter(node_id)
+        if idx < 0:
+            return None
+        Some(self.voters[idx])
+
+export MemberRole, VoterNode, FencingProof, QuorumWriteResult, PromotionResult, HaQuorumService

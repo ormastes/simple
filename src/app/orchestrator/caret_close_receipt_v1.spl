@@ -1,0 +1,23 @@
+use std.nogc_sync_mut.sosix.host.{dir_exists, sosix_file_exists}
+
+# A pane-only close has no container deletion evidence. A crash deliberately
+# retains session.sdn for relaunch and must never count as cleanup.
+# Preserve the existing Caret protocol representation at this boundary.
+@allow(primitive_api)
+pub fn caret_close_receipt_v1(agent: text, container: text, outcome: text,
+        wt: text, owned: bool, attempt: text, stderr: text) -> (text, bool, bool):
+    if container == "":
+        val pane_status = if outcome == "closed " + agent: "closed" else: "close-failed"
+        return (pane_status, false, false)
+    val wt_deleted = owned and wt != "" and not dir_exists(wt) and not sosix_file_exists(wt)
+    val temp_deleted = attempt != "" and not dir_exists(attempt) and not sosix_file_exists(attempt) and
+        (stderr == "" or (not sosix_file_exists(stderr) and not dir_exists(stderr)))
+    if outcome.starts_with("container " + container + " crashed (exit ") and
+            outcome.ends_with("): preserved worktree " + wt + " and state for /relaunch") and
+            attempt != "" and sosix_file_exists(attempt + "/session.sdn") and
+            (wt == "" or dir_exists(wt)):
+        return ("crashed-preserved", false, false)
+    if outcome == "cleaned container " + container + ", worktree and temp files" and
+            (not owned or wt_deleted) and temp_deleted:
+        return ("closed", wt_deleted, temp_deleted)
+    ("close-failed", wt_deleted, temp_deleted)

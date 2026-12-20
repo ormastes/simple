@@ -1,0 +1,86 @@
+#!/bin/sh
+# Compare four guest frames on a QEMU VirtIO-GPU 2D scanout. No GL required.
+set -eu
+cd "$(dirname "$0")/../.."
+out=${OUT_DIR:-build/verify/simpleos-arm64-gpu}
+mkdir -p "$out"
+work=$(mktemp -d "$out/run.XXXXXX")
+echo "Evidence directory: $work"
+"${CLANG:-clang}" --target=aarch64-none-elf -O2 -ffunction-sections -fdata-sections \
+    -ffreestanding -fno-builtin -nostdlib -Wl,--gc-sections,-Ttext=0x40200000,-e,probe_start \
+    test/fixtures/os/arm64_virtio_gpu_scanout.c -o "$work/probe.elf"
+qemu=${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}
+case "$qemu" in
+    /*) ;;
+    */*) qemu="$PWD/$qemu" ;;
+esac
+cd "$work"
+timeout -k 2 15 python3 - "$qemu" <<'PY'
+import json
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+cmd = [sys.argv[1], "-machine", "virt", "-cpu", "cortex-a57", "-m", "512M",
+       "-nodefaults", "-display", "none", "-serial", "stdio", "-no-reboot",
+       "-global", "virtio-mmio.force-legacy=false", "-device", "virtio-gpu-device",
+       "-qmp", "unix:qmp,server=on,wait=off", "-kernel", "probe.elf"]
+with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            for _ in range(100):
+                try:
+                    sock.connect("qmp")
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if vm.poll() is not None:
+                        raise SystemExit("QEMU startup failed")
+                    time.sleep(0.02)
+            else:
+                raise SystemExit("QMP startup timeout")
+            qmp = sock.makefile("rb")
+            if "QMP" not in json.loads(qmp.readline()):
+                raise SystemExit("Invalid QMP greeting")
+
+            def execute(name, **args):
+                sock.sendall(json.dumps(dict(execute=name, arguments=args)).encode() + b"\n")
+                while True:
+                    result = json.loads(qmp.readline())
+                    if "event" not in result:
+                        if "return" not in result:
+                            raise SystemExit(str(result))
+                        return
+
+            execute("qmp_capabilities")
+            for n, frame in enumerate(("ONE", "TWO", "THREE", "FOUR"), 1):
+                if n > 1:
+                    vm.stdin.write(str(n).encode())
+                    vm.stdin.flush()
+                marker = vm.stdout.readline().strip()
+                if marker != f"FRAME_{frame}".encode():
+                    raise SystemExit(f"Unexpected guest marker {marker!r}")
+                path = Path(f"frame-{frame}.ppm")
+                execute("screendump", filename=str(path))
+                with path.open("rb") as image:
+                    if [image.readline().strip() for _ in range(3)] != [b"P6", b"320 200", b"255"]:
+                        raise SystemExit("Unexpected scanout format or extent")
+                    actual = image.read()
+                expected = b"".join(
+                    b"\x11\xcc\x77" if n >= 2 and 19 <= x < 122 and 31 <= y < 108
+                    else bytes((x % 256, y, 85)) for y in range(200) for x in range(320))
+                if n == 3:
+                    expected = expected[:-3] + bytes((238, 18, 52))
+                if n == 4:
+                    expected = bytes(320 * 200 * 3)
+                if actual != expected:
+                    raise SystemExit(f"Frame {frame} scanout mismatch")
+                print(f"ARM64_SCANOUT_{frame}_OK pixels=64000")
+            execute("quit")
+            if vm.wait(timeout=2):
+                raise SystemExit("QEMU exit failed")
+    finally:
+        if vm.poll() is None:
+            vm.kill()
+PY

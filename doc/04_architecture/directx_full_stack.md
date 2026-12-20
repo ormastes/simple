@@ -17,9 +17,14 @@ Both **DirectX 2D** (`DirectXBackend` / `DirectXSession`), **DirectX 3D** (`Dire
 
 ## 3. Event Pipeline Architecture
 ```
-Win32 OS / Winit / IOCP WSAPoll
-   -> spl_winit (non-blocking pump_once(0), full mods, Ime::Preedit/Commit, Win32 HWND, lazy softbuffer)
-   -> GuiRenderer / winit_sffi / HostedWin32Backend
-   -> HostInputEvent (canonical button 0/1/2, wheel +down, UTF-8 text, resize, DPI, focus)
-   -> Engine2D/Engine3D InputManager + ui.{browser,chromium,web} bridges + UISession caret/clipboard
+Win32 OS / Winit / SDL2
+   -> spl_winit (non-blocking pump_once(0), per-window mods + blur clear, Ime::Preedit=12 / Commit UTF-8,
+                 Win32 HWND kind=3 / AppKit NSView kind=4, raw +up wheel parity, lazy softbuffer)
+   -> GuiRenderer (UTF-8 bytes_to_text_checked + C0/DEL filter + boundary truncation, pinned DXGI HWND
+                   attach_directx_swapchain + Present1 dirty rects with >256 full-frame fallback,
+                   detach-with-quarantine before HWND destroy) / window_winit / window_sffi
+   -> HostInputEvent (canonical button 0/1/2, host_mods_sanitize, +down wheel flip once in host_gui.spl)
+   -> InputManager (modifiers + clear_input_on_blur) & non-frozen hosts
 ```
+
+> Wheel sign convention: `spl_winit` preserves winit's raw `+up` vertical delta to remain binary-compatible with `winit_sffi_thread.rs`, frozen hosts (`src/os/hosted/hosted_entry.spl`, `src/app/browser/gui_window.spl`), and non-frozen hosts (`src/app/ui_showcase/hosts/host_gui.spl`, `src/app/ui.browser/app.spl`, `src/app/slop/native_host.spl`), which flip once to canonical `+down`.
