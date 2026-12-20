@@ -190,7 +190,7 @@ relocates itself and its DTB to the top of DRAM, clear of that range.
 ### Build and write the card (host)
 
 ```sh
-cargo build --release --bin simple            # in src/compiler_rust (seed)
+test -x bin/simple   # self-hosted Simple compiler
 sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs   # builds + QEMU-proves the image
 # -> build/verify/simpleos-riscv64-nvfs/sdcard.img (MBR: p1 FAT32 Image+boot.scr, p2 0xda NVFS)
 lsblk -o NAME,SIZE,MODEL,TRAN                   # identify the card reader: /dev/sdX
