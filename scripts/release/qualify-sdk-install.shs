@@ -401,7 +401,6 @@ EOF
       tar -czf "$_fix_arc" -C "$_tmp_work/work/g2/src_pkg" "simple-fixture-libs-1.0.0"
       _fix_sha=$(host_sha256_file "$_fix_arc")
       printf '%s  %s\n' "$_fix_sha" "simple-libs-1.0.0-noarch.tar.gz" > "${_fix_arc}.sha256"
-      printf 'schema: simple-lock/1\npackage: simple-libs\nversion: 1.0.0\nsha256: %s\n' "$_fix_sha" > "$_tmp_work/work/g2/package.lock.sdn"
 
       run_spm() {
         if [ -x "$_prefix/bin/spm${_exe}" ]; then
@@ -411,7 +410,7 @@ EOF
         fi
       }
 
-      # 2a. Pinned offline archive install + digest/lockfile check
+      # 2a. Pinned local archive install and installed artifact verification.
       if run_spm install libs \
         --archive="$_fix_arc" \
         --sha256-file="${_fix_arc}.sha256" \
@@ -423,11 +422,22 @@ EOF
         _g2_ok=0
       fi
 
-      # Verify lockfile digest matches archive
-      _lock_sha=$(sdn_field "$_tmp_work/work/g2/package.lock.sdn" sha256)
-      [ "$_lock_sha" = "$_fix_sha" ] || { echo "FAIL: lockfile digest mismatch"; _g2_ok=0; }
+      # Confirm the command installed the payload and wrote a matching receipt.
+      _fixture_member="src/lib/fixture/ping.spl"
+      _installed_member="$_tmp_work/work/g2/install/$_fixture_member"
+      _install_receipt="$_tmp_work/work/g2/install/tools-install.sdn"
+      # The canonical tools receipt sorts archive_sha256 first in its inline map.
+      if cmp -s "$_tmp_work/work/g2/src_pkg/simple-fixture-libs-1.0.0/$_fixture_member" "$_installed_member" &&
+         { grep -Fq "{archive_sha256: $_fix_sha, archive_url: " "$_install_receipt" ||
+           grep -Fq "{archive_sha256: \"$_fix_sha\", archive_url: " "$_install_receipt"; }; then
+        echo "installed SPM fixture and receipt match the pinned archive"
+        _g2_count=$((_g2_count + 1))
+      else
+        echo "FAIL: installed SPM fixture or receipt does not match the pinned archive"
+        _g2_ok=0
+      fi
 
-      # 2b. Offline cached repeat with fetching disabled (no gh, no network)
+      # 2b. Repeat from the local archive with GitHub CLI disabled.
       if GH_DISABLE=1 run_spm install libs \
         --archive="$_fix_arc" \
         --sha256-file="${_fix_arc}.sha256" \
@@ -435,7 +445,7 @@ EOF
         --cache-dir="$_tmp_work/work/g2/cache" 2>&1; then
         _g2_count=$((_g2_count + 1))
       else
-        echo "FAIL: offline cached spm install failed"
+        echo "FAIL: repeated local spm install failed"
         _g2_ok=0
       fi
 
@@ -467,7 +477,7 @@ EOF
       fi
     } > "$_g2_log" 2>&1
     _g2_res="fail"
-    [ "$_g2_ok" -eq 1 ] && [ "$_g2_count" -ge 4 ] && _g2_res="pass"
+    [ "$_g2_ok" -eq 1 ] && [ "$_g2_count" -ge 5 ] && _g2_res="pass"
     append_receipt "$_receipts_tmp" "$_archive_sha" "$_platform" "$_abi" "spm_install" \
       "$_env_name" "$_source_revision" "$_producer_digest" "self-hosted-spm" "$_g2_count" "$_g2_res" \
       "${_evidence_base}/spm_install.log"
@@ -1043,6 +1053,7 @@ EOF
   {
     printf '#!/bin/sh\n'
     printf 'HOST_SHS=%s\n' "'$DEFAULT_SOURCE_ROOT/scripts/lib/host.shs'"
+    printf 'MOCK_MODE=%s\n' "$_bms_mode"
   } > "$_bms_dir/bin/spm"
   cat >> "$_bms_dir/bin/spm" <<'EOF'
 if [ "${1:-}" = "--help" ]; then echo "spm 1.0.0"; exit 0; fi
@@ -1061,15 +1072,17 @@ if [ "${1:-}" = "install" ]; then
   . "$HOST_SHS"
   act=$(host_sha256_file "$archive") || { echo "cannot hash $archive" >&2; exit 1; }
   [ "$exp" = "$act" ] || { echo "checksum mismatch" >&2; exit 1; }
+  [ "$MOCK_MODE" != "no_payload" ] || exit 0
   mkdir -p "$install_dir"
-  tar -xzf "$archive" -C "$install_dir"
+  tar -xzf "$archive" --strip-components=1 -C "$install_dir" || exit 1
+  printf '{archive_sha256: "%s", archive_url: ""}\n' "$act" > "$install_dir/tools-install.sdn"
   exit 0
 fi
 exit 0
 EOF
   chmod +x "$_bms_dir/bin/"*
 
-  if [ "$_bms_mode" = "good" ]; then
+  if [ "$_bms_mode" = "good" ] || [ "$_bms_mode" = "no_payload" ]; then
     sh "$SCRIPT_DIR/assemble-sdk-spk.shs" \
       --version "$_bms_ver" \
       --platform "$_bms_plat" \
@@ -1162,6 +1175,23 @@ run_selftest() {
   [ "$(grep -c 'result: pass' "$_st_tmp/out_good/receipts.sdn")" -eq 6 ] || {
     echo "SELFTEST FAIL: expected 6 passing receipts" >&2; exit 1;
   }
+
+  # A client that returns success without installing files cannot qualify.
+  build_mock_sdk_archive "$_st_tmp/no_payload" "1.0.0-rc.77" "linux-x86_64" "$_sha" "no_payload"
+  _spk_no_payload="$_st_tmp/no_payload/pkg_out/$(basename "$_spk")"
+  if sh "$0" \
+    --archive "$_spk_no_payload" \
+    --sha256-file "${_spk_no_payload}.sha256" \
+    --platform "linux-x86_64" \
+    --abi "gnu" \
+    --source-revision "$_sha" \
+    --producer-digest "$_prod" \
+    --out-dir "$_st_tmp/out_no_payload" >/dev/null 2>&1; then
+    echo "SELFTEST FAIL: SPM install succeeded without a payload or receipt" >&2; exit 1
+  fi
+  grep -Fq 'FAIL: installed SPM fixture or receipt does not match the pinned archive' \
+    "$_st_tmp/out_no_payload/logs/spm_install.log"
+  echo "PASS: SDK qualification rejected SPM success without installed payload or receipt"
 
   # 2. Negative: corrupt SHA-256 rejected
   printf 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  simple-sdk-1.0.0-rc.77-linux-x86_64.spk\n' > "$_st_tmp/corrupt.sha256"
