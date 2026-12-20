@@ -282,7 +282,7 @@ static int v2_service_probe(const char *expected_service) {
     const char *escaped_mount = "1 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
     const char *escaping_after =
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
-        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\134\n";
+        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000\n";
     const char *escaping_before =
         "2 0 0:2 / /mnt/c\\040disk rw - 9p C:\\134 rw\n"
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n";
@@ -295,6 +295,9 @@ static int v2_service_probe(const char *expected_service) {
     const char *escaped_fstype =
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:2 / /other rw - cgroup\\0402 cgroup rw\n";
+    const char *malformed_other_tail =
+        "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
+        "2 0 0:2 / /mnt/c rw - 9p C:\\134 rw,aname=drvfs;path=C:\\;uid=1000 unexpected\n";
     const char *valid_then_escaped =
         "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n"
         "2 0 0:1 / /sys/fs/cgroup\\040x rw - cgroup2 cgroup rw\n";
@@ -318,6 +321,8 @@ static int v2_service_probe(const char *expected_service) {
     assert(!rt_lg_parse_mountinfo(malformed_other_escape, strlen(malformed_other_escape), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(escaped_fstype, strlen(escaped_fstype), parsed_root,
+        sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
+    assert(!rt_lg_parse_mountinfo(malformed_other_tail, strlen(malformed_other_tail), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));
     assert(!rt_lg_parse_mountinfo(valid_then_escaped, strlen(valid_then_escaped), parsed_root,
         sizeof(parsed_root), parsed_mount, sizeof(parsed_mount)));

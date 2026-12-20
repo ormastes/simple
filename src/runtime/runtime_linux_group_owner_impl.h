@@ -226,14 +226,17 @@ static int rt_lg_parse_mountinfo(const char *data, size_t length,
                 errno = EPROTO; return 0;
             }
         int separator = 0, cgroup2 = 0;
+        const char *options_begin = newline;
         while (token) {
             if (strcmp(token, "-") == 0) {
                 char *fstype = strtok_r(NULL, " \t", &save);
                 char *source = strtok_r(NULL, " \t", &save);
                 char *super_options = strtok_r(NULL, " \t", &save);
-                if (!fstype || !source || !super_options || strchr(fstype, '\\')) {
+                if (!fstype || !source || !super_options || strchr(fstype, '\\') ||
+                        strtok_r(NULL, " \t", &save)) {
                     errno = EPROTO; return 0;
                 }
+                options_begin = record + (super_options - line);
                 separator = 1; cgroup2 = strcmp(fstype, "cgroup2") == 0; break;
             }
             token = strtok_r(NULL, " \t", &save);
@@ -245,16 +248,16 @@ static int rt_lg_parse_mountinfo(const char *data, size_t length,
                 !rt_lg_canonical_path(fields[4])) { errno = ENOTSUP; return 0; }
             strcpy(root, fields[3]); strcpy(point, fields[4]);
         } else {
-            /* Other filesystems can contain kernel-escaped names. Validate
-             * their syntax and leave the names opaque. */
-            while (escape) {
-                if (newline - escape < 4 ||
+            /* Validate kernel escapes in the record's structural fields.
+             * Other filesystems' super-options have their own syntax. */
+            while (escape && escape < options_begin) {
+                if (options_begin - escape < 4 ||
                         (memcmp(escape + 1, "011", 3) && memcmp(escape + 1, "012", 3) &&
                          memcmp(escape + 1, "040", 3) && memcmp(escape + 1, "134", 3))) {
                     errno = ENOTSUP; return 0;
                 }
                 escape += 4;
-                escape = memchr(escape, '\\', (size_t)(newline - escape));
+                escape = memchr(escape, '\\', (size_t)(options_begin - escape));
             }
         }
     }
