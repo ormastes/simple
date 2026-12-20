@@ -56,55 +56,57 @@ stamp_value() {
 validate_simple_payload_provenance() {
     simple_path="$1"
     expected_target="${2:-x86_64-unknown-simpleos}"
+    expected_entry="${3:-src/app/simpleos_tool/main.spl}"
+    payload_name="${4:-Simple}"
     stamp_path="${simple_path}.build_stamp"
     if [ ! -f "$stamp_path" ]; then
-        echo "missing SimpleOS Simple payload build stamp: $stamp_path" >&2
+        echo "missing SimpleOS $payload_name payload build stamp: $stamp_path" >&2
         return 1
     fi
     if [ ! "$stamp_path" -nt "$simple_path" ]; then
-        echo "stale SimpleOS Simple payload build stamp: $stamp_path" >&2
+        echo "stale SimpleOS $payload_name payload build stamp: $stamp_path" >&2
         return 1
     fi
     for field in \
         "target=$expected_target" \
-        "entry=src/app/simpleos_tool/main.spl" \
+        "entry=$expected_entry" \
         "entry_closure=true"
     do
         key="${field%%=*}"
         expected="${field#*=}"
         if ! actual="$(stamp_value "$key" "$stamp_path")" || [ "$actual" != "$expected" ]; then
-            echo "invalid SimpleOS Simple payload build stamp $key: $stamp_path" >&2
+            echo "invalid SimpleOS $payload_name payload build stamp $key: $stamp_path" >&2
             return 1
         fi
     done
     if ! backend="$(stamp_value backend "$stamp_path")"; then
-        echo "missing SimpleOS Simple payload build stamp backend: $stamp_path" >&2
+        echo "missing SimpleOS $payload_name payload build stamp backend: $stamp_path" >&2
         return 1
     fi
     case "$backend" in
         llvm|cranelift) ;;
         *)
-            echo "invalid SimpleOS Simple payload build stamp backend: $stamp_path" >&2
+            echo "invalid SimpleOS $payload_name payload build stamp backend: $stamp_path" >&2
             return 1
             ;;
     esac
     if ! compiler="$(stamp_value compiler "$stamp_path")"; then
-        echo "missing SimpleOS Simple payload build stamp compiler: $stamp_path" >&2
+        echo "missing SimpleOS $payload_name payload build stamp compiler: $stamp_path" >&2
         return 1
     fi
     case "$compiler" in
         ""|*compiler_rust*|*simple_seed*)
-            echo "invalid SimpleOS Simple payload build stamp compiler: $stamp_path" >&2
+            echo "invalid SimpleOS $payload_name payload build stamp compiler: $stamp_path" >&2
             return 1
             ;;
     esac
     if ! builder_admission_receipt="$(stamp_value builder_admission_receipt "$stamp_path")"; then
-        echo "missing SimpleOS Simple payload builder admission receipt: $stamp_path" >&2
+        echo "missing SimpleOS $payload_name payload builder admission receipt: $stamp_path" >&2
         return 1
     fi
     if ! sh scripts/os/provision_simpleos_guest_simple_fs.shs --validate-builder \
         "$compiler" "$builder_admission_receipt" >/dev/null 2>&1; then
-        echo "invalid SimpleOS Simple payload builder authority: $stamp_path" >&2
+        echo "invalid SimpleOS $payload_name payload builder authority: $stamp_path" >&2
         return 1
     fi
     for binding in \
@@ -114,21 +116,21 @@ validate_simple_payload_provenance() {
         key=${binding%%:*}
         expected=${binding#*:}
         if ! actual="$(stamp_value "$key" "$stamp_path")" || [ "$actual" != "$expected" ]; then
-            echo "invalid SimpleOS Simple payload build stamp $key: $stamp_path" >&2
+            echo "invalid SimpleOS $payload_name payload build stamp $key: $stamp_path" >&2
             return 1
         fi
     done
     if ! stamped_sha256="$(stamp_value artifact_sha256 "$stamp_path")"; then
-        echo "missing SimpleOS Simple payload build stamp artifact_sha256: $stamp_path" >&2
+        echo "missing SimpleOS $payload_name payload build stamp artifact_sha256: $stamp_path" >&2
         return 1
     fi
     if ! printf '%s\n' "$stamped_sha256" | grep -Eq '^[0-9a-f]{64}$'; then
-        echo "invalid SimpleOS Simple payload build stamp artifact_sha256: $stamp_path" >&2
+        echo "invalid SimpleOS $payload_name payload build stamp artifact_sha256: $stamp_path" >&2
         return 1
     fi
     actual_sha256="$(sha256_file "$simple_path")" || return 1
     if [ "$stamped_sha256" != "$actual_sha256" ]; then
-        echo "SimpleOS Simple payload SHA-256 mismatch: $simple_path" >&2
+        echo "SimpleOS $payload_name payload SHA-256 mismatch: $simple_path" >&2
         return 1
     fi
 }
@@ -235,6 +237,21 @@ run_self_test() {
     write_self_test_stamp "$payload" x86_64-unknown-simpleos src/app/simpleos_tool/main.spl true llvm bin/release/host/simple 0000000000000000000000000000000000000000000000000000000000000000
     self_test_expect_fail "mismatched hash" validate_simple_payload_provenance "$payload"
 
+    spm="$tmp_dir/spm"
+    make_self_test_elf "$spm" 62
+    spm_digest="$(sha256_file "$spm")" || self_test_fail "SPM digest"
+    write_self_test_stamp "$spm" x86_64-unknown-simpleos src/app/simpleos_tool/main.spl true llvm bin/release/host/simple "$spm_digest"
+    if spm_error=$(validate_simple_payload_provenance \
+        "$spm" x86_64-unknown-simpleos src/app/spm/main.spl SPM 2>&1); then
+        self_test_fail "compiler entry cannot be staged as SPM"
+    fi
+    case "$spm_error" in
+        *"invalid SimpleOS SPM payload build stamp entry:"*) ;;
+        *) self_test_fail "SPM entry failure returned a different diagnostic" ;;
+    esac
+    self_test_expect_fail "SPM bytes must match guest architecture" validate_elf_payload "$spm" 183 SPM
+    echo "PASS SimpleOS SPM payload admission rejects wrong entry and architecture"
+
     echo "PASS make_os_disk target payload validation self-test"
 }
 
@@ -266,6 +283,17 @@ case "$profile" in
         exit 2
         ;;
 esac
+
+if [ -n "${SIMPLEOS_SPM_BINARY:-}" ]; then
+    if [ "$platform:$profile" != "x86_64:fs-exec" ]; then
+        echo "SimpleOS SPM disk payload currently requires x86_64:fs-exec" >&2
+        exit 1
+    fi
+    validate_elf_payload "$SIMPLEOS_SPM_BINARY" 62 SPM
+    validate_simple_payload_provenance "$SIMPLEOS_SPM_BINARY" \
+        x86_64-unknown-simpleos src/app/spm/main.spl SPM
+    export SIMPLEOS_SPM_BINARY
+fi
 
 EXPLICIT_SIMPLE_BINARY="${SIMPLEOS_SIMPLE_BINARY:-}"
 SIMPLEOS_SIMPLE_BINARY="$EXPLICIT_SIMPLE_BINARY"
