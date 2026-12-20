@@ -1,0 +1,90 @@
+# @cover src/os/services/device_registry/registry.spl
+use std.spec.{describe, it, expect}
+use os.services.device_registry.registry.{
+    CLASS_BLOCK,
+    CLASS_NET,
+    MAX_REGISTRATIONS,
+    WATCH_RING_CAPACITY,
+    DeviceWatchResult,
+    registry_init,
+    registry_register,
+    registry_register_instance,
+    registry_unregister_instance,
+    registry_select,
+    registry_set_default,
+    registry_list_paged,
+    registry_watch,
+    registry_lookup,
+    registry_lookup_name,
+    registry_active_count,
+    registry_current_revision
+}
+
+describe "instance-aware device registry":
+    it "registers two concurrent devices of the same class without overwriting":
+        registry_init()
+        val r0 = registry_register_instance(1, CLASS_BLOCK, 0, "virtio-blk-0", 10, 100)
+        val r1 = registry_register_instance(1, CLASS_BLOCK, 1, "nvme0n1", 11, 101)
+        expect(r0.is_ok()).to_equal(true)
+        expect(r1.is_ok()).to_equal(true)
+        val ref0 = r0.unwrap()
+        val ref1 = r1.unwrap()
+        expect(ref0.instance_id).to_equal(0)
+        expect(ref1.instance_id).to_equal(1)
+        expect(ref1.attachment_generation).to_be_greater_than(ref0.attachment_generation)
+        expect(registry_active_count()).to_equal(2)
+        expect(registry_lookup(CLASS_BLOCK)).to_equal(10)
+        expect(registry_select(CLASS_BLOCK, 1).unwrap().driver_name).to_equal("nvme0n1")
+
+    it "rejects cross-task takeover of an active instance":
+        registry_init()
+        expect(registry_register_instance(1, CLASS_NET, 0, "virtio-net-0", 20, 200).is_ok()).to_equal(true)
+        expect(registry_register_instance(1, CLASS_NET, 0, "rogue-net", 99, 999).is_err()).to_equal(true)
+        expect(registry_unregister_instance(CLASS_NET, 0, 999)).to_equal(false)
+        expect(registry_lookup_name(CLASS_NET)).to_equal("virtio-net-0")
+
+    it "selects configured default and falls back deterministically on removal":
+        registry_init()
+        registry_register_instance(7, CLASS_BLOCK, 0, "blk0", 10, 100)
+        registry_register_instance(7, CLASS_BLOCK, 1, "blk1", 11, 101)
+        registry_register_instance(7, CLASS_BLOCK, 2, "blk2", 12, 102)
+        expect(registry_set_default(CLASS_BLOCK, 2)).to_equal(true)
+        expect(registry_lookup(CLASS_BLOCK)).to_equal(12)
+        expect(registry_unregister_instance(CLASS_BLOCK, 2, 102)).to_equal(true)
+        expect(registry_lookup(CLASS_BLOCK)).to_equal(10)
+
+    it "reuses inactive slots instead of exhausting the registry table":
+        registry_init()
+        var i: u64 = 0
+        while i < MAX_REGISTRATIONS:
+            expect(registry_register_instance(1, CLASS_BLOCK, i, "disk", (i + 1) as i64, i + 100).is_ok()).to_equal(true)
+            i = i + 1
+        expect(registry_register_instance(1, CLASS_BLOCK, 999, "overflow", 999, 999).is_err()).to_equal(true)
+        expect(registry_unregister_instance(CLASS_BLOCK, 5, 105)).to_equal(true)
+        expect(registry_register_instance(1, CLASS_BLOCK, 999, "reused", 999, 999).is_ok()).to_equal(true)
+        expect(registry_active_count()).to_equal(MAX_REGISTRATIONS)
+
+    it "pages filtered results and signals ResyncRequired after watch ring wrap":
+        registry_init()
+        var i: u64 = 0
+        while i < 5:
+            registry_register_instance(2, CLASS_BLOCK, i, "blk", (i + 10) as i64, i + 50)
+            i = i + 1
+        registry_register_instance(2, CLASS_NET, 0, "net0", 30, 80)
+        val page1 = registry_list_paged(CLASS_BLOCK, 0, 2)
+        val page2 = registry_list_paged(CLASS_BLOCK, 2, 2)
+        expect(page1.len()).to_equal(2)
+        expect(page2.len()).to_equal(2)
+        expect(page2[0].dev_ref.instance_id).to_equal(2)
+
+        val rev0 = registry_current_revision()
+        var k: u64 = 0
+        while k < WATCH_RING_CAPACITY + 5:
+            registry_register(CLASS_NET, "net-flap", 40, 80)
+            k = k + 1
+        val watch_res = registry_watch(CLASS_NET, rev0)
+        var need_resync = false
+        match watch_res:
+            case ResyncRequired(_): need_resync = true
+            case Changes(_, _): need_resync = false
+        expect(need_resync).to_equal(true)

@@ -1,47 +1,166 @@
-# NVMe Async Command Tracking
+# NVMe Async Command Tracking & Queue-Owned Completion Dispatcher
 #
-# MDSOC: feature dimension, drivers layer
+# MDSOC: feature dimension, drivers layer (strictly MDSOC-only: no ECS/UI/SDN)
 #
-# Provides notification-based completion for NVMe commands.
-# Instead of spin-polling the CQ in a tight loop, waits on the IRQ
-# notification via the OS async runtime (OsFuture / OsPoll / OsWaker).
-#
-# How it works:
-#   1. NvmeDriver submits a command to the I/O queue (returns cmd_id)
-#   2. NvmeAsyncCompletion is created with the queue ref and cmd_id
-#   3. The executor polls the future; it checks the CQ for the entry
-#   4. If not ready, the executor sleeps on NotificationWait
-#   5. When the NVMe device fires an IRQ, the kernel signals the
-#      notification, waking the executor, which polls again
-#   6. On next poll, the CQE is found and the future resolves
-#
-# The IRQ-to-notification routing is already set up by the kernel's
-# irq_routing module when the DeviceGrant is issued.
+# Replaces by-value queue polling with a single queue-owned dispatcher mapping
+# (queue_id, queue_epoch, cmd_id) -> SosixOperationId. Supports out-of-order
+# completion, explicit cancellation, stale-epoch rejection, and quiesce.
 
 use os.async.os_future.{OsFuture}
 use os.async.os_poll.{OsPoll}
 use os.async.os_waker.{OsWaker}
 use os.drivers.nvme.nvme_queue.{NvmeQueuePair}
+use std.common.contracts.sosix.operation_v1.{SosixOperationId}
 
 # ============================================================================
-# NVMe Async Completion Future
+# Queue-Owned In-Flight Operation Tracking
+# ============================================================================
+
+struct NvmeTrackedOp:
+    queue_id: u16
+    queue_epoch: u64
+    cmd_id: u16
+    op_id: SosixOperationId
+    completed: bool
+    status: u32
+    cancelled: bool
+    aborted: bool
+
+class NvmeCompletionDispatcher:
+    """Single owner for one NVMe submission/completion queue pair's ops."""
+    queue_id: u16
+    queue_epoch: u64
+    max_inflight: u64
+    rejected_stale_count: u64
+    ops: [NvmeTrackedOp]
+
+    fn inflight_count() -> u64:
+        var count: u64 = 0
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            val op = self.ops[i]
+            if not op.completed and not op.aborted:
+                count = count + 1
+            i = i + 1
+        count
+
+    me submit_tracked(cmd_id: u16, op_id: SosixOperationId) -> Result<u64, text>:
+        """Reserve an in-flight slot for (queue_epoch, cmd_id) -> op_id."""
+        if self.inflight_count() >= self.max_inflight:
+            return Err("would-block")
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            val existing = self.ops[i]
+            if existing.cmd_id == cmd_id and not existing.completed and not existing.aborted:
+                return Err("duplicate-active-cmd-id")
+            i = i + 1
+        self.ops.push(NvmeTrackedOp(
+            queue_id: self.queue_id,
+            queue_epoch: self.queue_epoch,
+            cmd_id: cmd_id,
+            op_id: op_id,
+            completed: false,
+            status: 0,
+            cancelled: false,
+            aborted: false
+        ))
+        Ok(self.queue_epoch)
+
+    me deliver_cqe(queue_epoch: u64, cmd_id: u16, status: u32) -> Result<SosixOperationId, text>:
+        """Match a CQE strictly by (queue_epoch, cmd_id); allows OOO completion."""
+        if queue_epoch != self.queue_epoch:
+            self.rejected_stale_count = self.rejected_stale_count + 1
+            return Err("stale-queue-epoch")
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            var op = self.ops[i]
+            if (op.queue_epoch == queue_epoch and op.cmd_id == cmd_id and
+                    not op.completed and not op.aborted):
+                op.completed = true
+                op.status = status
+                self.ops[i] = op
+                return Ok(op.op_id)
+            i = i + 1
+        self.rejected_stale_count = self.rejected_stale_count + 1
+        Err("unknown-or-completed-cmd-id")
+
+    me cancel_op(op_id: SosixOperationId) -> bool:
+        """Mark an active operation cancelled while keeping the slot pinned until CQE/quiesce."""
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            var op = self.ops[i]
+            if (op.op_id.slot == op_id.slot and op.op_id.generation == op_id.generation and
+                    not op.completed and not op.aborted):
+                op.cancelled = true
+                self.ops[i] = op
+                return true
+            i = i + 1
+        false
+
+    me take_completed(op_id: SosixOperationId) -> Result<u32, text>:
+        """Consume a completed (or aborted) operation and release its slot."""
+        var remaining: [NvmeTrackedOp] = []
+        var found = false
+        var was_aborted = false
+        var status: u32 = 0
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            val op = self.ops[i]
+            if op.op_id.slot == op_id.slot and op.op_id.generation == op_id.generation:
+                if op.completed:
+                    found = true
+                    status = op.status
+                elif op.aborted:
+                    found = true
+                    was_aborted = true
+                else:
+                    return Err("operation-pending")
+            else:
+                remaining.push(op)
+            i = i + 1
+        if not found:
+            return Err("operation-not-found")
+        self.ops = remaining
+        if was_aborted:
+            return Err("operation-aborted-by-quiesce")
+        Ok(status)
+
+    me quiesce_and_advance_epoch() -> u64:
+        """Abort all in-flight ops and advance queue_epoch so late CQEs are rejected."""
+        var i: u64 = 0
+        while i < (self.ops.len() as u64):
+            var op = self.ops[i]
+            if not op.completed:
+                op.aborted = true
+                self.ops[i] = op
+            i = i + 1
+        self.queue_epoch = self.queue_epoch + 1
+        self.queue_epoch
+
+impl NvmeCompletionDispatcher:
+    static fn create(queue_id: u16, queue_epoch: u64, max_inflight: u64) -> NvmeCompletionDispatcher:
+        NvmeCompletionDispatcher(
+            queue_id: queue_id,
+            queue_epoch: queue_epoch,
+            max_inflight: max_inflight,
+            rejected_stale_count: 0,
+            ops: []
+        )
+
+# ============================================================================
+# NVMe Async Completion Future (Backwards-Compatible Wrapper)
 # ============================================================================
 
 struct NvmeAsyncCompletion:
-    """Tracks an in-flight NVMe command for async completion.
-
-    Implements OsFuture<u32> where the result is the CQE DW3 status word.
-    Each instance tracks one submitted command on one queue pair.
-    """
-    queue: NvmeQueuePair    # The queue pair this command was submitted to
-    cmd_id: u16             # Command ID assigned by submit_command
-    notif_id: u64           # IRQ notification ID (from DeviceGrant)
-    completed: bool         # Whether the CQE has been consumed
-    status: u32             # CQE DW3 when completed
+    """Tracks an in-flight NVMe command for async completion."""
+    queue: NvmeQueuePair
+    cmd_id: u16
+    notif_id: u64
+    completed: bool
+    status: u32
 
 impl NvmeAsyncCompletion:
     static fn new(queue: NvmeQueuePair, cmd_id: u16, notif_id: u64) -> NvmeAsyncCompletion:
-        """Create a new async completion tracker for an in-flight command."""
         NvmeAsyncCompletion(
             queue: queue,
             cmd_id: cmd_id,
@@ -50,33 +169,25 @@ impl NvmeAsyncCompletion:
             status: 0
         )
 
-impl OsFuture<u32> for NvmeAsyncCompletion:
-    me poll(waker: OsWaker) -> OsPoll<u32>:
-        """Poll for NVMe command completion.
-
-        Checks the completion queue for a new CQE. If found, consumes it
-        and returns Ready with the DW3 status word. If not found, returns
-        Pending -- the executor will sleep on NotificationWait until the
-        device IRQ fires.
-
-        The waker does not need explicit registration because the NVMe IRQ
-        is already routed to our notification_id by the kernel. The executor
-        creates wakers from the same notification, so IRQ delivery
-        automatically wakes the executor.
-        """
+    me poll_from_dispatcher(dispatcher: NvmeCompletionDispatcher, op_id: SosixOperationId) -> OsPoll<u32>:
         if self.completed:
             return OsPoll.Ready(value: self.status)
+        match dispatcher.take_completed(op_id):
+            case Ok(st):
+                self.completed = true
+                self.status = st
+                OsPoll.Ready(value: st)
+            case Err(_):
+                OsPoll.Pending
 
-        # Try to consume a CQE from the completion queue
+impl OsFuture<u32> for NvmeAsyncCompletion:
+    me poll(waker: OsWaker) -> OsPoll<u32>:
+        if self.completed:
+            return OsPoll.Ready(value: self.status)
         var q = self.queue
         if q.poll_completion():
             self.completed = true
             self.status = q.get_completion_status()
-            # Write back the mutated queue state
             self.queue = q
             return OsPoll.Ready(value: self.status)
-
-        # Not ready -- the executor will sleep on NotificationWait.
-        # When the NVMe controller posts a CQE and fires an IRQ,
-        # the kernel signals our notification, waking the executor.
         OsPoll.Pending

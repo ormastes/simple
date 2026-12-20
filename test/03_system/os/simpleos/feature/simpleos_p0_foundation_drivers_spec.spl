@@ -1,0 +1,219 @@
+# @cover src/lib/common/plugin/negotiation.spl
+# @cover src/lib/common/app_interface/runtime.spl
+# @cover src/lib/common/app_interface/authority.spl
+# @cover src/os/sosix/host/service_contract.spl
+# @cover src/lib/nogc_sync_mut/driver/manifest.spl
+# @cover src/os/services/device_registry/registry.spl
+# @cover src/os/services/driver_supervisor/supervisor.spl
+# @cover src/os/drivers/nvme/nvme_async.spl
+# @cover src/os/drivers/nvme/nvme_health.spl
+# @cover src/os/services/storage/block_health_service.spl
+
+"""
+SimpleOS P0–P1 Foundation & Driver Platform Manual
+
+This scenario manual walks through the Wave 1 foundation contracts delivered on
+`release/1.0.0`: scoped plugin admission, bounded AppInterface runtime and host
+locality enforcement, explicit SDK-to-OS driver class mapping, instance-aware
+device registration, reconciled 64-slot grant pools, queue-owned NVMe
+completion dispatch with SMART/GUID decoding, and the `os.block.health`
+reference package exercise.
+"""
+
+use std.spec.{describe, it, expect, step}
+use std.common.plugin.iface_id.{IfaceId, ParamHeader}
+use std.common.plugin.negotiation.{
+    HOST_OFFER_SCHEMA_V1,
+    PLUGIN_ANSWER_SCHEMA_V1,
+    HostOfferV1,
+    PluginAnswerV1,
+    IfaceDigestPinV1,
+    NegotiateVerdict,
+    negotiate_scoped,
+    verdict_admits_native_execution
+}
+use std.common.app_interface.runtime.{
+    APP_DEDUPE_MAX_ENTRIES,
+    ExecutionLocality,
+    HostTargetBanner,
+    validate_target_mutation_dispatch
+}
+use std.common.app_interface.authority.{authority_parse_policy_sdn}
+use os.sosix.host.service_contract.{
+    SosixOperationLocality,
+    SosixOperationCapabilityV1,
+    sosix_operation_allows_mutation
+}
+use std.driver.types.{DriverClass}
+use std.driver.manifest.{DRVS_ABI_REV, driver_class_to_os_class_id}
+use os.services.device_registry.registry.{
+    CLASS_BLOCK,
+    registry_init,
+    registry_register_instance,
+    registry_set_default,
+    registry_lookup,
+    registry_select
+}
+use os.services.driver_supervisor.device_grant_policy.{managed_device_grant_request}
+use os.services.driver_supervisor.supervisor.{
+    supervisor_reset,
+    supervisor_register_managed,
+    supervisor_revoke_and_quarantine,
+    supervisor_grant_available_slots
+}
+use std.common.contracts.sosix.operation_v1.{SosixOperationId}
+use os.drivers.nvme.nvme_async.{NvmeCompletionDispatcher}
+use os.drivers.nvme.nvme_health.{nvme_parse_smart_health_log, nvme_parse_namespace_durable_id}
+use os.services.storage.block_health_service.{
+    BlockHealthProviderKind,
+    BlockHealthService
+}
+
+fn setup_block_health_host_offer(deferred: bool) -> HostOfferV1:
+    val abi_ver: i64 = if deferred: 0 else: 2
+    HostOfferV1(
+        hdr: ParamHeader(schema_name: HOST_OFFER_SCHEMA_V1, schema_major: 1, schema_minor: 0, present: 0),
+        simple_abi_version: abi_ver,
+        simple_abi_deferred: deferred,
+        producer_identity: "simpleos-host",
+        ifaces: [IfaceId(name: "os.block.health", major: 1, minor: 2, abi_digest: "digest-host")],
+        accepted_digests: [],
+        capabilities: ["storage.health.read"],
+        ext: []
+    )
+
+fn build_smart_health_log_fixture(temp_k: u16, spare_pct: u8) -> [u8]:
+    var buf: [u8] = []
+    var i: i64 = 0
+    while i < 512:
+        buf.push(0u8)
+        i = i + 1
+    buf[1] = (temp_k & 0xFF) as u8
+    buf[2] = ((temp_k >> 8) & 0xFF) as u8
+    buf[3] = spare_pct
+    buf[4] = 10u8
+    buf[5] = 4u8
+    buf
+
+describe "SimpleOS P0 Foundation & Driver Platform":
+    # @req REQ-SOS-002
+    # @manual_section Plugin Admission
+    # @manual: show
+    it "admits scoped plugin digests and blocks deferred ABI from native execution":
+        step("Prepare a host offer for os.block.health with a scoped alternate digest pin")
+        val host = setup_block_health_host_offer(false)
+        val answer = PluginAnswerV1(
+            hdr: ParamHeader(schema_name: PLUGIN_ANSWER_SCHEMA_V1, schema_major: 1, schema_minor: 0, present: 0),
+            implements: IfaceId(name: "os.block.health", major: 1, minor: 1, abi_digest: "digest-pinned"),
+            simple_abi_version: 2,
+            simple_abi_deferred: false,
+            requires_caps: ["storage.health.read"],
+            plugin_digest: "pkg-sha256-abc",
+            ext: []
+        )
+        val pins = [IfaceDigestPinV1(iface_name: "os.block.health", major: 1, minor: 1, abi_digest: "digest-pinned")]
+
+        step("Verify scoped negotiation succeeds and authorizes native execution")
+        val verdict = negotiate_scoped(host, answer, pins)
+        expect(verdict.code()).to_equal("OK")
+        expect(verdict_admits_native_execution(verdict)).to_equal(true)
+
+        step("Reject an unpinned digest and refuse native execution for OkAbiDeferred")
+        val wrong_pins = [IfaceDigestPinV1(iface_name: "os.other", major: 1, minor: 1, abi_digest: "digest-pinned")]
+        expect(negotiate_scoped(host, answer, wrong_pins).code()).to_equal("PLUG-E-DIGEST")
+        expect(verdict_admits_native_execution(NegotiateVerdict.OkAbiDeferred)).to_equal(false)
+
+    # @req REQ-SOS-003
+    # @req REQ-SOS-004
+    # @manual_section Execution Locality & Authority
+    # @manual: show
+    it "enforces explicit target locality without silent remote-to-local fallback":
+        step("Validate local, unreachable remote, read-only, and unsupported target banners")
+        val local_b = HostTargetBanner(host_name: "thor", os_name: "linux", target_device: "nvme0n1", locality: ExecutionLocality.Local)
+        val remote_b = HostTargetBanner(host_name: "srv01", os_name: "simpleos", target_device: "nvme0n1", locality: ExecutionLocality.Remote)
+        val ro_b = HostTargetBanner(host_name: "ro01", os_name: "simpleos", target_device: "sda", locality: ExecutionLocality.ReadOnly)
+        expect(validate_target_mutation_dispatch(local_b, false).is_ok()).to_equal(true)
+        expect(validate_target_mutation_dispatch(remote_b, false).is_err()).to_equal(true)
+        expect(validate_target_mutation_dispatch(remote_b, true).is_ok()).to_equal(true)
+        expect(validate_target_mutation_dispatch(ro_b, true).is_err()).to_equal(true)
+
+        step("Verify SOSIX host capability checks mirror the same locality rules")
+        val cap = SosixOperationCapabilityV1(
+            operation_name: "display.scale.set",
+            host_name: "srv01",
+            os_name: "simpleos",
+            target_device: "display0",
+            locality: SosixOperationLocality.Remote
+        )
+        expect(sosix_operation_allows_mutation(cap, false).is_err()).to_equal(true)
+        expect(sosix_operation_allows_mutation(cap, true).is_ok()).to_equal(true)
+        expect(APP_DEDUPE_MAX_ENTRIES).to_equal(256)
+
+        step("Parse a deny-by-default authority policy SDN document")
+        val sdn = "policy:\n  default: \"deny\"\n  revision: 3\nregions:\n  root:\n    parent: null\n    ceiling: [\"read\", \"update\"]\n"
+        val parsed = authority_parse_policy_sdn(sdn)
+        expect(parsed.is_ok()).to_equal(true)
+        expect(parsed.unwrap().revision).to_equal(3)
+
+    # @req REQ-SOS-006
+    # @req REQ-SOS-007
+    # @req REQ-SOS-008
+    # @manual_section Device Platform & Grant Pool
+    # @manual: show
+    it "maps driver classes explicitly and supervises two block devices on a 64-slot pool":
+        step("Map SDK driver classes explicitly to OS registry IDs without ordinal casts")
+        expect(DRVS_ABI_REV).to_equal(1)
+        expect(driver_class_to_os_class_id(DriverClass.Block, false).unwrap()).to_equal(CLASS_BLOCK)
+        expect(driver_class_to_os_class_id(DriverClass.Char, true).unwrap()).to_equal(4)
+        expect(driver_class_to_os_class_id(DriverClass.Char, false).is_err()).to_equal(true)
+
+        step("Register two concurrent block devices and switch the configured default")
+        registry_init()
+        expect(registry_register_instance(10, CLASS_BLOCK, 0, "virtio-blk", 10, 40).is_ok()).to_equal(true)
+        expect(registry_register_instance(10, CLASS_BLOCK, 1, "nvme0n1", 11, 41).is_ok()).to_equal(true)
+        expect(registry_set_default(CLASS_BLOCK, 1)).to_equal(true)
+        expect(registry_lookup(CLASS_BLOCK)).to_equal(11)
+        expect(registry_select(CLASS_BLOCK, 0).unwrap().driver_name).to_equal("virtio-blk")
+
+        step("Reserve and issue a managed grant through the 64-slot supervisor pool, then revoke")
+        supervisor_reset()
+        val req = managed_device_grant_request(41, 0, 4, 0, 0, 65536, 9)
+        expect(supervisor_register_managed("nvme0n1", 41, 0, 0x1000, req).is_ok()).to_equal(true)
+        expect(supervisor_grant_available_slots()).to_equal(63)
+        expect(supervisor_revoke_and_quarantine(41)).to_equal(1)
+        expect(supervisor_grant_available_slots()).to_equal(64)
+
+    # @req REQ-SOS-005
+    # @req REQ-SOS-009
+    # @manual_section NVMe Health & Reference Service
+    # @manual: show
+    it "decodes NVMe SMART logs, rejects stale epochs, and isolates block.health generations":
+        step("Dispatch an NVMe operation and reject a stale completion after epoch advance")
+        var disp = NvmeCompletionDispatcher.create(1, 1, 8)
+        val op = SosixOperationId(slot: 3, generation: 1)
+        expect(disp.submit_tracked(77, op).is_ok()).to_equal(true)
+        expect(disp.quiesce_and_advance_epoch()).to_equal(2)
+        expect(disp.deliver_cqe(1, 77, 0).is_err()).to_equal(true)
+
+        step("Parse SMART/Health telemetry and register a disk in os.block.health")
+        val raw = build_smart_health_log_fixture(311, 96)
+        val smart = nvme_parse_smart_health_log(raw).unwrap()
+        expect(smart.temperature_celsius).to_equal(38)
+        var ns_buf: [u8] = []
+        var i: i64 = 0
+        while i < 128:
+            ns_buf.push(0u8)
+            i = i + 1
+        ns_buf[127] = 0x55u8
+        expect(nvme_parse_namespace_durable_id(1, ns_buf).unwrap().has_durable_id).to_equal(true)
+
+        var svc = BlockHealthService.create(BlockHealthProviderKind.LiveNvme)
+        expect(svc.register_disk_nvme_raw_log("nvme0n1", raw).is_ok()).to_equal(true)
+        val h1 = svc.open_handle("nvme0n1").unwrap()
+        expect(svc.read_health(h1, 5000).unwrap().healthy).to_equal(true)
+
+        step("Upgrade and roll back the provider while blocking cross-generation handles")
+        expect(svc.stage_and_upgrade_provider(NegotiateVerdict.Ok, BlockHealthProviderKind.Fixture).unwrap()).to_equal(2)
+        expect(svc.read_health(h1, 6000).is_err()).to_equal(true)
+        expect(svc.rollback_provider().unwrap()).to_equal(3)
+        expect(svc.read_health(svc.open_handle("nvme0n1").unwrap(), 7000).is_ok()).to_equal(true)
