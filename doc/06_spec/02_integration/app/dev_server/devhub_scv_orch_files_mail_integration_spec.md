@@ -1,9 +1,9 @@
 # DevHub, Identity, Project Apps, SCV, Orchestrator, Files & Mail Integration — Scenario Manual
 
-**Status:** `AUTHORED` (manual mirror of [devhub_scv_orch_files_mail_integration_spec.spl](../../../../test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl))
-**Source SHA-256:** `3b1ec8d04c4c0e37a7f9c59f7f67253630d6b22784fc54b4375514f83eff66a1`
+**Status:** `AUTHORED` (manual mirror of [devhub_scv_orch_files_mail_integration_spec.spl](../../../../../test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl))
+**Source SHA-256:** `f69eac3c529316918e6f677047ac5e34436cddb78e02303d7073929728f2f242`
 **Requirements Covered:** `REQ-SDS-001`, `REQ-SDS-006`, `REQ-SDS-007`, `REQ-SDS-008`, `REQ-SDS-009`, `REQ-SDS-010`, `REQ-SDS-011`, `REQ-SDS-012`
-**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
+**Plan, Architecture & Design:** [simple_developer_server_carbon_review_replan_2026-12-09.md](../../../../03_plan/release/1.0.0/simple_developer_server_carbon_review_replan_2026-12-09.md) · [simple_developer_server_carbon.md](../../../../04_architecture/simple_developer_server_carbon.md) · [simple_developer_server_carbon_design_2026-12-09.md](../../../../05_design/simple_developer_server_carbon_design_2026-12-09.md)
 
 ## Purpose
 
@@ -35,7 +35,13 @@ Verifies composition over existing `release/1.0.0` owners (`project_authority_v1
 - **Identity & DevHub Integration (`REQ-SDS-001`, `REQ-SDS-006`, `REQ-SDS-007`):** Refuses fixture seeds in `SingleTeam`, requires reauth before account linking, isolates Slack login from bot grants, enforces `PERMIT_SCOPE_DENIED` cross-project, suppresses webhook loops, and returns `CAPABILITY_UNSUPPORTED` with alternatives.
 - **Tracker, Wiki, Caret, SCV, Orchestrator, Files & Mail (`REQ-SDS-008`..`REQ-SDS-012`):** Enforces closure evidence, move-safe `page_id`, `incomplete_planned` Caret rollup, `WEB_RAW_WORKER_FORBIDDEN`, `scv=published:writes=1` on post-write crash recovery, `STALE_CONTROLLER_GENERATION`, CI step skip on replay, `RETENTION_REFERENCED_BY_EVIDENCE`, revoked share ticket denial, `RELAY_UNAUTHORIZED`, `MailDeliveryStateV1.Uncertain`, and monotonic IMAP UIDs.
 
-## Evidence Captures
+### Replay a completed SCV job
+
+1. Recover the interrupted publication and confirm exactly one write.
+2. Reconcile again as `worker-3` at time 132, after the original lease expires. Expect `replay=NO_RECONCILE_JOB_DUE`. A completed job must remain terminal.
+3. Use the [operator guide](../../../../07_guide/app/llm/cs_distributed_workers.md) for separate live gateway checks. This service fixture exercises queue behavior in process.
+
+## Historical captures before the replay assertion
 
 ```text
 exec captures:
@@ -45,8 +51,10 @@ exec captures:
 
 ## Verification and Troubleshooting
 
-- Run `sh scripts/check/sspec-score-seed-lane.shs test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl`.
+- Run `SIMPLE_LIB=src bin/simple test test/02_integration/app/dev_server/devhub_scv_orch_files_mail_integration_spec.spl`.
 
 ## Generation History
+
+- `2026-12-20` Added the expected terminal replay result. Historical captures remain unchanged.
 
 - `2026-12-09`: Authored integration manual (`AUTHORED`).
