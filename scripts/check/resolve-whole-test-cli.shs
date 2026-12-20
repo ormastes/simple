@@ -1,0 +1,163 @@
+#!/bin/sh
+# Admit a numbered RC using the publisher's phase-ladder-release.sdn. A version
+# string, an unbound PHASE file or a runner-local executable is never authority.
+set -eu
+. "$(dirname "$0")/../lib/host.shs"
+bundle_dir=${1:?expected output directory}
+floor=${COMPILER_PHASE_FLOOR:-3}
+case "$floor" in 3|4) ;; *) echo "Phase ladder supports producer floors 3 and 4" >&2; exit 2 ;; esac
+candidate=$(git rev-parse HEAD)
+[ "$candidate" = "$GITHUB_SHA" ] || { echo "Checkout SHA mismatch" >&2; exit 2; }
+work=$(mktemp -d "$RUNNER_TEMP/whole-test-compiler.XXXXXXXX")
+
+# Read only the publisher's v1 scalar format. Keep metadata and the selected
+# platform separate and reject duplicate rows or fields instead of taking last.
+qualified_row() {
+    awk -v tag="$1" -v package="$2" -v floor="$floor" '
+        /^platforms:$/ { if (++sections != 1) bad=1; next }
+        !sections {
+            if (NF != 2 || $1 in header) bad=1
+            header[$1]=$2
+            next
+        }
+        /^  - platform: / {
+            selected=($3 == "linux-x86_64")
+            if (selected && (++rows != 1 || NF != 3)) bad=1
+            next
+        }
+        selected {
+            if (NF != 2 || $1 in row) bad=1
+            row[$1]=$2
+        }
+        END {
+            sha=header["source_revision:"]
+            hash=row["sha256:"]
+            phase=row["highest_phase:"]
+            if (bad || rows != 1 || header["schema:"] != "simple-phase-ladder-prerelease-manifest-v1" ||
+                header["tag:"] != tag || header["version:"] != substr(tag,4) ||
+                header["channel:"] != "rc" || header["release_status:"] != "ready" ||
+                length(sha) != 40 || sha ~ /[^0-9a-f]/ || row["source_revision:"] != sha ||
+                row["selection:"] != "selected" || row["status:"] != "qualified" ||
+                phase !~ /^[34]$/ || phase < floor || row["handoff_rung:"] !~ /^[1-4]$/ ||
+                row["package:"] != package || length(hash) != 64 || hash ~ /[^0-9a-f]/) exit 1
+            print phase, sha, hash
+        }' "$3"
+}
+
+# Look for a P4 built from this checkout. Otherwise use the first qualified
+# producer at the requested floor to build P4 from the checkout.
+tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+    .[] | select(.draft == false and (.tag_name | test("^rc-[0-9]+\\.[0-9]+\\.[0-9]+-rc\\.[1-9][0-9]*$")))
+    | ("simple-bootstrap-" + (.tag_name | ltrimstr("rc-")) + "-linux-x86_64.spk") as $spk
+    | [.assets[].name] as $names
+    | select(($names | index("phase-ladder-release.sdn")) and ($names | index($spk)) and ($names | index($spk + ".sha256")))
+    | .tag_name')
+selected=
+for tag in $tags; do
+    pkg="simple-bootstrap-${tag#rc-}-linux-x86_64"
+    dir="$work/$tag"
+    mkdir "$dir"
+    gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dir" -p phase-ladder-release.sdn
+    row=$(qualified_row "$tag" "$pkg.spk" "$dir/phase-ladder-release.sdn") || continue
+    set -- $row
+    if [ -z "$selected" ] || { [ "$1" = 4 ] && [ "$2" = "$candidate" ]; }; then
+        selected=$tag
+        producer_phase=$1
+        producer_commit=$2
+        package_digest=$3
+    fi
+    if [ "$producer_phase" = 4 ] && [ "$producer_commit" = "$candidate" ]; then break; fi
+done
+[ -n "$selected" ] || { echo "No qualified Linux phase-ladder RC at floor $floor" >&2; exit 2; }
+tag=$selected
+dir="$work/$tag"
+pkg="simple-bootstrap-${tag#rc-}-linux-x86_64"
+tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')
+[ "$tag_commit" = "$producer_commit" ] || { echo "Source mismatch for $tag" >&2; exit 2; }
+gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dir" -p "$pkg.spk" -p "$pkg.spk.sha256"
+unset GH_TOKEN
+(
+    cd "$dir"
+    awk -v hash="$package_digest" -v file="$pkg.spk" '
+        $0 != hash "  " file && $0 != hash " *" file { exit 1 }
+        END { if (NR != 1) exit 1 }' "$pkg.spk.sha256" || { echo "Publisher checksum mismatch" >&2; exit 2; }
+    actual_digest=$(host_sha256_file "$pkg.spk")
+    [ "$actual_digest" = "$package_digest" ] || { echo "$pkg.spk: FAILED" >&2; exit 2; }
+    tar -xzf "$pkg.spk" "$pkg"
+)
+root="$dir/$pkg"
+producer="$root/bin/simple-runtime"
+printf '%s\n' "$producer_phase" | cmp -s - "$root/PHASE" || { echo "Package phase mismatch" >&2; exit 2; }
+[ -f "$producer" ] && [ ! -L "$producer" ] && [ -s "$producer" ] || exit 2
+chmod +x "$producer"
+producer_digest=$(host_sha256_file "$producer")
+compiler_commit=$producer_commit
+cli=$producer
+tools="$root/bin"
+built=0
+if [ "$producer_phase" != 4 ] || [ "$producer_commit" != "$candidate" ]; then
+    compiler_commit=$candidate
+    SIMPLE_ASSET_ROOT="$root" sh scripts/bootstrap/build-phase3-phase4.shs \
+        --phase=p4 --p3b-bin="$producer" --build-root="$work/build" --non-interactive
+    root="$work/build/p4-from-p3b"
+    cli="$root/bin/simple"
+    tools="$root/essentials"
+    built=1
+fi
+
+# Archive the runtime together with its libraries to preserve executable modes
+# through upload-artifact. Every consumer checks the archive before unpacking.
+runtime="$work/runtime"
+mkdir -p "$runtime/bin" "$bundle_dir"
+cp "$cli" "$runtime/bin/simple"
+for tool in simple_test_runner simple_build_runner; do
+    if [ ! -s "$tools/$tool" ] || [ -L "$tools/$tool" ]; then
+        echo "Missing qualified sibling $tool" >&2
+        exit 2
+    fi
+    cp "$tools/$tool" "$runtime/bin/$tool"
+    chmod +x "$runtime/bin/$tool"
+done
+for path in bin/lib lib; do
+    if [ -d "$root/$path" ]; then cp -R "$root/$path" "$runtime/$path"; fi
+done
+if [ "$built" = 0 ]; then
+    cp "$root/PHASE" "$runtime/PHASE"
+else
+    # The P4 build completed its own Hello gate in a fresh build root.
+    printf '4\n' > "$runtime/PHASE"
+fi
+export SIMPLE_ASSET_ROOT="$runtime" SIMPLE_TOOL_DIR="$runtime/bin"
+"$runtime/bin/simple" --version
+"$runtime/bin/simple" test --help >/dev/null
+cli_digest=$(host_sha256_file "$runtime/bin/simple")
+tar -czf "$bundle_dir/runtime.tar.gz" -C "$runtime" .
+runtime_digest=$(host_sha256_file "$bundle_dir/runtime.tar.gz")
+cp "$dir/phase-ladder-release.sdn" "$dir/$pkg.spk.sha256" "$bundle_dir/"
+cat > "$bundle_dir/resolution-receipt.sdn" <<EOF
+whole_test_cli_resolution:
+  schema: simple-whole-test-cli-resolution-v1
+  source_commit: "$GITHUB_SHA"
+  compiler_source_commit: "$compiler_commit"
+  producer_source_commit: "$producer_commit"
+  host_triple: "x86_64-unknown-linux-gnu"
+  compiler_phase_floor: $floor
+  producer_phase: $producer_phase
+  producer_digest: "$producer_digest"
+  producer_source: "release:$tag"
+  package: "$pkg.spk"
+  package_digest: "$package_digest"
+  runtime_digest: "$runtime_digest"
+  cli_digest: "$cli_digest"
+  status: resolved
+EOF
+cat >> "$GITHUB_OUTPUT" <<EOF
+cli_digest=$cli_digest
+runtime_digest=$runtime_digest
+compiler_source_commit=$compiler_commit
+producer_source_commit=$producer_commit
+producer_phase=$producer_phase
+producer_digest=$producer_digest
+producer_source=release:$tag
+artifact_name=whole-test-phase4-cli-${GITHUB_RUN_ID}
+EOF

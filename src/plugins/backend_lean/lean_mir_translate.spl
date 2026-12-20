@@ -538,6 +538,17 @@ fn lean_operand_mir_type(body: MirBody, operand: MirOperand) -> MirType?:
         case Copy(local) | Move(local): lean_body_local_type(body, local)
         case Const(_, type_): Some(type_)
 
+fn lean_signed_operand_width(body: MirBody, operand: MirOperand) -> i64:
+    """Only retained signed machine integers have a supported nonzero width."""
+    if val ty = lean_operand_mir_type(body, operand):
+        match ty.kind:
+            case I8: return 8
+            case I16: return 16
+            case I32: return 32
+            case I64: return 64
+            case _: pass
+    0
+
 fn translate_mir_inst(inst: MirInst, body: MirBody) -> Result<text, CompileError>:
     """Translate a single MIR instruction to a Lean let-binding, or hard-fail.
 
@@ -562,6 +573,25 @@ fn translate_mir_inst(inst: MirInst, body: MirBody) -> Result<text, CompileError
             Ok("let _l{dest.id} := _l{src.id}")
 
         case BinOp(dest, op, left, right):
+            # Lean BitVec infix order is unsigned. Check MIR before erasing signedness.
+            match op:
+                case Lt | Le | Gt | Ge:
+                    val dest_type = lean_body_local_type(body, dest) ?? MirType.unit()
+                    match dest_type.kind:
+                        case Bool: pass
+                        case _: return Err(lean_err("lean-backend: ordered comparison `{op}` requires a Bool destination for _l{dest.id}"))
+                    val width = lean_signed_operand_width(body, left)
+                    if width == 0 or lean_signed_operand_width(body, right) != width:
+                        return Err(lean_err("lean-backend: ordered comparison `{op}` requires same-width signed MIR integers (I8, I16, I32, I64)"))
+                    val lhs = translate_operand_exact(body, left)?
+                    val rhs = translate_operand_exact(body, right)?
+                    match op:
+                        case Lt: return Ok("let _l{dest.id} := BitVec.slt {lhs} {rhs}")
+                        case Le: return Ok("let _l{dest.id} := BitVec.sle {lhs} {rhs}")
+                        case Gt: return Ok("let _l{dest.id} := BitVec.slt {rhs} {lhs}")
+                        case Ge: return Ok("let _l{dest.id} := BitVec.sle {rhs} {lhs}")
+                        case _: pass
+                case _: pass
             val lean_op = translate_binop(op)?
             val l = translate_operand_exact(body, left)?
             val r = translate_operand_exact(body, right)?
