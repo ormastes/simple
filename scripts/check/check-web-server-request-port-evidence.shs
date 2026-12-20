@@ -1,5 +1,7 @@
 #!/bin/sh
 # Validate captured evidence from a real loopback HTTP server lifecycle.
+# Supports legacy simple.web-server-request-port/v1 and fail-closed
+# simple.web-server-request-port/v2 authenticity contracts.
 set -u
 _hs_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 [ "${HOST_SHS_LOADED:-0}" = 1 ] || . "$_hs_root/scripts/lib/host.shs"
@@ -20,22 +22,121 @@ eq() { _v=$(field "$1" "$2") || fail "missing-or-duplicate-$2"; [ "$_v" = "$3" ]
 sha() { host_sha256_file "$1" || :; }
 token() { _v=$(field "$1" "$2") || fail "missing-or-duplicate-$2"; case "$_v" in ''|*[!A-Za-z0-9._:@+/-]*) fail "invalid-$2";; esac; printf '%s' "$_v"; }
 number() { _v=$(field "$1" "$2") || fail "missing-or-duplicate-$2"; case "$_v" in ''|*[!0-9]*) fail "invalid-$2";; esac; printf '%s' "$_v"; }
+sha64() {
+    _v=$(field "$1" "$2") || fail "missing-or-duplicate-$2"
+    case "$_v" in ''|*[!0-9a-f]*) fail "invalid-$2" ;; esac
+    [ "${#_v}" -eq 64 ] || fail "invalid-$2"
+    printf '%s' "$_v"
+}
+hex40() {
+    _v=$(field "$1" "$2") || fail "missing-or-duplicate-$2"
+    case "$_v" in ''|*[!0-9a-f]*) fail "invalid-$2" ;; esac
+    [ "${#_v}" -eq 40 ] || fail "invalid-$2"
+    printf '%s' "$_v"
+}
 
-fingerprint= run_id= request= response= lifecycle= executable= source= toolchain= target=
+check_no_promotion_fields() {
+    _f=$1
+    for _forbidden in \
+        reviewer_signature signature signed_by ledger_status ledger_row \
+        promoted_at promotion_status must_check_status receipt_signature \
+        approved_by final_verdict pass_count passed_count; do
+        if grep -q "^${_forbidden}=" "$_f" 2>/dev/null; then
+            fail "producer-promotion-field-${_forbidden}"
+        fi
+    done
+}
+
+check_repo_contained_nosymlink_path() {
+    _repo=$1
+    _path=$2
+    case "$_repo" in /*) ;; *) fail "invalid-repo-root" ;; esac
+    [ -d "$_repo" ] && [ ! -L "$_repo" ] || fail "invalid-repo-root"
+    _repo_phys=$(CDPATH= cd -- "$_repo" 2>/dev/null && pwd -P) || fail "invalid-repo-root"
+    case "$_path" in
+        /*) _abs=$_path ;;
+        *) _abs="$_repo_phys/$_path" ;;
+    esac
+    case "$_abs" in
+        *"/.."|*"/../"*|*"/."|*"/./"*|*//*) fail "non-normalized-artifact-path" ;;
+    esac
+    [ -f "$_abs" ] && [ ! -L "$_abs" ] || fail "symlink-or-missing-artifact"
+    case "$_abs" in
+        "$_repo_phys"/*) ;;
+        *) fail "artifact-outside-repo" ;;
+    esac
+    _rel=${_abs#"$_repo_phys"/}
+    _cur=$_repo_phys
+    _old_ifs=$IFS
+    IFS=/
+    set -- $_rel
+    IFS=$_old_ifs
+    while [ "$#" -gt 1 ]; do
+        _seg=$1
+        shift
+        [ -n "$_seg" ] && [ "$_seg" != "." ] && [ "$_seg" != ".." ] || fail "non-normalized-artifact-path"
+        _cur="$_cur/$_seg"
+        [ ! -L "$_cur" ] || fail "symlinked-ancestor-directory"
+        [ -d "$_cur" ] || fail "invalid-ancestor-directory"
+    done
+    [ ! -L "$_abs" ] || fail "symlink-or-missing-artifact"
+}
+
+check_allowed_committed_source() {
+    _repo=$1
+    _entry=$2
+    _retained_source=$3
+    _claimed_head=$4
+    case "$_entry" in
+        test/fixture/net/simple_http_server.spl|src/app/simple_lab/lab_server.spl|src/app/http_server/main.spl) ;;
+        *) fail "disallowed-committed-source-path" ;;
+    esac
+    _actual_head=$(git -C "$_repo" rev-parse --verify HEAD 2>/dev/null) || fail "git-head-unavailable"
+    [ "$_claimed_head" = "$_actual_head" ] || fail "head-commit-mismatch"
+    if ! git -C "$_repo" cat-file -e "HEAD:$_entry" 2>/dev/null; then
+        fail "uncommitted-source-entry"
+    fi
+    if ! git -C "$_repo" diff --quiet HEAD -- "$_entry" 2>/dev/null; then
+        fail "dirty-working-tree-source"
+    fi
+    if ! git -C "$_repo" diff --cached --quiet HEAD -- "$_entry" 2>/dev/null; then
+        fail "staged-working-tree-source"
+    fi
+    _wt_entry="$_repo/$_entry"
+    [ -f "$_wt_entry" ] && [ ! -L "$_wt_entry" ] || fail "invalid-working-tree-source"
+    _head_tmp=$(mktemp) || fail "mktemp-unavailable"
+    if ! git -C "$_repo" show "HEAD:$_entry" >"$_head_tmp" 2>/dev/null; then
+        rm -f "$_head_tmp"
+        fail "uncommitted-source-entry"
+    fi
+    _head_sha=$(sha "$_head_tmp")
+    rm -f "$_head_tmp"
+    _wt_sha=$(sha "$_wt_entry")
+    _retained_sha=$(sha "$_retained_source")
+    [ -n "$_head_sha" ] && [ "$_head_sha" = "$_wt_sha" ] && [ "$_head_sha" = "$_retained_sha" ] || fail "committed-source-sha256-mismatch"
+}
+
+fingerprint= run_id= request= response= lifecycle= executable= source= toolchain= target= repo_root="$_hs_root"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --fingerprint) fingerprint=$2; shift 2;; --run-id) run_id=$2; shift 2;;
         --request) request=$2; shift 2;; --response) response=$2; shift 2;;
         --lifecycle) lifecycle=$2; shift 2;; --executable) executable=$2; shift 2;;
         --source) source=$2; shift 2;; --toolchain) toolchain=$2; shift 2;;
-        --target) target=$2; shift 2;; *) fail "unknown-argument-$1";;
+        --target) target=$2; shift 2;; --repo-root) repo_root=$2; shift 2;;
+        *) fail "unknown-argument-$1";;
     esac
 done
 for _f in "$request" "$response" "$lifecycle" "$executable" "$source" "$toolchain" "$target"; do
     [ -f "$_f" ] && [ ! -L "$_f" ] || fail missing-artifact
 done
 
-eq "$lifecycle" evidence_schema simple.web-server-request-port/v1
+schema=$(field "$lifecycle" evidence_schema) || fail missing-or-duplicate-evidence_schema
+case "$schema" in
+    simple.web-server-request-port/v1|simple.web-server-request-port/v2) ;;
+    *) fail evidence_schema-mismatch ;;
+esac
+
 eq "$lifecycle" source_fingerprint "$fingerprint"
 eq "$lifecycle" run_id "$run_id"
 eq "$lifecycle" bind_address 127.0.0.1
@@ -50,14 +151,73 @@ eq "$lifecycle" executable_sha256 "$(sha "$executable")"
 eq "$lifecycle" source_sha256 "$(sha "$source")"
 eq "$lifecycle" toolchain_sha256 "$(sha "$toolchain")"
 eq "$lifecycle" target_sha256 "$(sha "$target")"
-started=$(number "$lifecycle" started_at_unix_ms); ready=$(number "$lifecycle" ready_at_unix_ms)
-requested=$(number "$lifecycle" request_at_unix_ms); responded=$(number "$lifecycle" response_at_unix_ms); stopped=$(number "$lifecycle" stopped_at_unix_ms)
-[ "$started" -le "$ready" ] && [ "$ready" -le "$requested" ] && [ "$requested" -le "$responded" ] && [ "$responded" -le "$stopped" ] || fail timestamp-order
-timeout=$(number "$lifecycle" stop_timeout_ms); [ "$timeout" -gt 0 ] && [ "$timeout" -le 30000 ] || fail unbounded-stop
-eq "$lifecycle" stop_status exited
-eq "$lifecycle" post_stop_listener_count 0
-eq "$lifecycle" post_stop_process_count 0
-eq "$lifecycle" final_verdict PASS
+
+if [ "$schema" = "simple.web-server-request-port/v1" ]; then
+    started=$(number "$lifecycle" started_at_unix_ms); ready=$(number "$lifecycle" ready_at_unix_ms)
+    requested=$(number "$lifecycle" request_at_unix_ms); responded=$(number "$lifecycle" response_at_unix_ms); stopped=$(number "$lifecycle" stopped_at_unix_ms)
+    [ "$started" -le "$ready" ] && [ "$ready" -le "$requested" ] && [ "$requested" -le "$responded" ] && [ "$responded" -le "$stopped" ] || fail timestamp-order
+    timeout=$(number "$lifecycle" stop_timeout_ms); [ "$timeout" -gt 0 ] && [ "$timeout" -le 30000 ] || fail unbounded-stop
+    eq "$lifecycle" stop_status exited
+    eq "$lifecycle" post_stop_listener_count 0
+    eq "$lifecycle" post_stop_process_count 0
+    eq "$lifecycle" final_verdict PASS
+else
+    for _f in "$request" "$response" "$lifecycle" "$executable" "$source" "$toolchain" "$target"; do
+        check_repo_contained_nosymlink_path "$repo_root" "$_f"
+    done
+    for _f in "$lifecycle" "$toolchain" "$target"; do
+        check_no_promotion_fields "$_f"
+    done
+    eq "$lifecycle" bundle_auth_state unsigned
+    committed_entry=$(token "$lifecycle" committed_source_path)
+    claimed_head=$(hex40 "$lifecycle" head_commit_sha)
+    check_allowed_committed_source "$repo_root" "$committed_entry" "$source" "$claimed_head"
+    sha64 "$lifecycle" source_closure_sha256 >/dev/null
+    token "$lifecycle" build_recipe >/dev/null
+
+    started_ns=$(number "$lifecycle" started_mono_ns)
+    ready_ns=$(number "$lifecycle" ready_mono_ns)
+    request_ns=$(number "$lifecycle" request_mono_ns)
+    response_ns=$(number "$lifecycle" response_mono_ns)
+    stop_start_ns=$(number "$lifecycle" stop_start_mono_ns)
+    stop_end_ns=$(number "$lifecycle" stop_end_mono_ns)
+    [ "$started_ns" -gt 0 ] || fail invalid-monotonic-start
+    [ "$started_ns" -le "$ready_ns" ] && \
+        [ "$ready_ns" -le "$request_ns" ] && \
+        [ "$request_ns" -le "$response_ns" ] && \
+        [ "$response_ns" -le "$stop_start_ns" ] && \
+        [ "$stop_start_ns" -le "$stop_end_ns" ] || fail monotonic-timestamp-order
+    timeout=$(number "$lifecycle" stop_timeout_ms); [ "$timeout" -gt 0 ] && [ "$timeout" -le 30000 ] || fail unbounded-stop
+    stop_budget_ns=$((timeout * 1000000))
+    stop_elapsed_ns=$((stop_end_ns - stop_start_ns))
+    [ "$stop_elapsed_ns" -ge 0 ] && [ "$stop_elapsed_ns" -le "$stop_budget_ns" ] || fail stop-window-exceeded
+    eq "$lifecycle" stop_status exited
+    eq "$lifecycle" post_stop_listener_count 0
+    eq "$lifecycle" post_stop_process_count 0
+    eq "$lifecycle" post_stop_descendant_count 0
+
+    accept_pid=$(number "$lifecycle" kernel_accept_pid)
+    read_pid=$(number "$lifecycle" kernel_read_pid)
+    write_pid=$(number "$lifecycle" kernel_write_pid)
+    [ "$accept_pid" = "$server_pid" ] && [ "$read_pid" = "$server_pid" ] && [ "$write_pid" = "$server_pid" ] || fail kernel-pid-binding-mismatch
+    listener_inode=$(token "$lifecycle" kernel_listener_socket_id)
+    conn_inode=$(token "$lifecycle" kernel_conn_socket_id)
+    [ -n "$listener_inode" ] && [ -n "$conn_inode" ] || fail missing-kernel-socket-id
+    eq "$lifecycle" kernel_observed_local_addr "127.0.0.1:$port"
+    peer_addr=$(token "$lifecycle" kernel_observed_peer_addr)
+    case "$peer_addr" in
+        127.0.0.1:[1-9][0-9]*) ;;
+        *) fail invalid-kernel-peer-addr ;;
+    esac
+    server_req_sha=$(sha64 "$lifecycle" server_received_request_sha256)
+    [ "$server_req_sha" = "$(sha "$request")" ] || fail server-received-request-mismatch
+    client_resp_sha=$(sha64 "$lifecycle" client_received_response_sha256)
+    [ "$client_resp_sha" = "$(sha "$response")" ] || fail client-received-response-mismatch
+    req_len=$(host_stat_size "$request") || fail request-size-unavailable
+    resp_len=$(host_stat_size "$response") || fail response-size-unavailable
+    [ "$(number "$lifecycle" kernel_read_bytes)" = "$req_len" ] || fail kernel-read-bytes-mismatch
+    [ "$(number "$lifecycle" kernel_write_bytes)" = "$resp_len" ] || fail kernel-write-bytes-mismatch
+fi
 
 expected_request=$(field "$lifecycle" expected_request_hex) || fail missing-exact-request
 actual_request=$(od -An -v -tx1 "$request" | tr -d ' \n')
@@ -70,14 +230,29 @@ case "$status" in 100|101|2??|3??|4??|5??) ;; *) fail invalid-response-status;; 
 prefix=$(printf 'HTTP/1.1 %s ' "$status" | od -An -v -tx1 | tr -d ' \n')
 case "$actual_response" in "$prefix"*) ;; *) fail response-status-bytes-mismatch;; esac
 
-eq "$toolchain" evidence_schema simple.web-server-toolchain-identity/v1
-eq "$toolchain" run_id "$run_id"
-token "$toolchain" toolchain_id >/dev/null
-[ -s "$source" ] || fail empty-source
-[ -x "$executable" ] || fail executable-not-executable
-eq "$target" evidence_schema simple.web-server-target-identity/v1
-eq "$target" run_id "$run_id"
-eq "$target" host "$(token "$lifecycle" target_host)"
-token "$target" os >/dev/null; token "$target" arch >/dev/null
+if [ "$schema" = "simple.web-server-request-port/v1" ]; then
+    eq "$toolchain" evidence_schema simple.web-server-toolchain-identity/v1
+    eq "$toolchain" run_id "$run_id"
+    token "$toolchain" toolchain_id >/dev/null
+    [ -s "$source" ] || fail empty-source
+    [ -x "$executable" ] || fail executable-not-executable
+    eq "$target" evidence_schema simple.web-server-target-identity/v1
+    eq "$target" run_id "$run_id"
+    eq "$target" host "$(token "$lifecycle" target_host)"
+    token "$target" os >/dev/null; token "$target" arch >/dev/null
+else
+    eq "$toolchain" evidence_schema simple.web-server-toolchain-identity/v2
+    eq "$toolchain" run_id "$run_id"
+    token "$toolchain" toolchain_id >/dev/null
+    token "$toolchain" compiler_version >/dev/null
+    sha64 "$toolchain" compiler_sha256 >/dev/null
+    token "$toolchain" stage_provenance >/dev/null
+    [ -s "$source" ] || fail empty-source
+    [ -x "$executable" ] || fail executable-not-executable
+    eq "$target" evidence_schema simple.web-server-target-identity/v2
+    eq "$target" run_id "$run_id"
+    eq "$target" host "$(token "$lifecycle" target_host)"
+    token "$target" os >/dev/null; token "$target" arch >/dev/null
+fi
 
 echo "PASS — 1 web-server request/port evidence bundle checked, 0 mismatches"

@@ -1,0 +1,162 @@
+"""
+# Reproducer spec for web_request_port_evidence_authenticity_2026-08-25
+
+Exercises `scripts/check/check-web-server-request-port-evidence.shs` across
+both legacy `simple.web-server-request-port/v1` and fail-closed
+`simple.web-server-request-port/v2` evidence bundles, and verifies that
+`test/fixture/net/simple_http_server.spl` emits unsigned v2 proof fields
+(monotonic timestamps, PID/socket binding, and exact request/response sizes).
+"""
+# @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{process_run, dir_create_all, dir_remove_all, file_write, file_read, getpid, time_now_unix_micros}
+use std.nogc_sync_mut.io.process_ops.{resolve_shell_argv, is_posix_shell_argv}
+
+fn has_posix_shell() -> bool:
+    val (sh_bin, _args) = resolve_shell_argv("true")
+    is_posix_shell_argv(sh_bin)
+
+fn run_sh_file(script_body: text) -> (text, text, i64):
+    val tmp_dir = "build/tmp/web-req-port-v2-repro-{getpid()}-{time_now_unix_micros()}"
+    val _ok = dir_create_all(tmp_dir)
+    val script_path = tmp_dir + "/run.sh"
+    val _wrote = file_write(script_path, script_body)
+    val (sh_bin, sh_args) = resolve_shell_argv("sh " + script_path)
+    val res = process_run(sh_bin, sh_args)
+    val _gone = dir_remove_all(tmp_dir)
+    res
+
+describe "web-server-request-port v2 authenticity contract":
+    it "passes both legacy v1 and hermetic v2 verification suites":
+        # @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for request-port evidence test")
+        else:
+            step("Execute test/01_unit/scripts/web_server_request_port_evidence_test.shs")
+            val (out, err, code) = run_sh_file("set -eu\nsh test/01_unit/scripts/web_server_request_port_evidence_test.shs\n")
+            expect(code).to_equal(0)
+            expect(out + err).to_contain("web-server-request-port evidence test: PASS")
+
+    it "validates a clean committed v2 bundle with monotonic and kernel socket proof":
+        # @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2
+        if not has_posix_shell():
+            pending("BLOCKED: POSIX sh not available for request-port v2 check")
+        else:
+            step("Build a clean hermetic git repository and run check-web-server-request-port-evidence.shs on v2")
+            val body = r"""set -eu
+ROOT=$(pwd -P)
+CHECK="$ROOT/scripts/check/check-web-server-request-port-evidence.shs"
+fx=$(mktemp -d)
+trap 'rm -rf "$fx"' EXIT INT TERM
+repo="$fx/repo"
+mkdir -p "$repo/test/fixture/net" "$repo/evidence/run1"
+git -C "$repo" init -q
+git -C "$repo" config user.email test@example.com
+git -C "$repo" config user.name test
+cp "$ROOT/test/fixture/net/simple_http_server.spl" "$repo/test/fixture/net/simple_http_server.spl"
+git -C "$repo" add test/fixture/net/simple_http_server.spl
+git -C "$repo" commit -qm "seed server fixture"
+head_sha=$(git -C "$repo" rev-parse HEAD)
+ev="$repo/evidence/run1"
+printf 'GET /ping HTTP/1.1\r\nHost: 127.0.0.1:18123\r\nConnection: close\r\n\r\n' >"$ev/req.bin"
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 28\r\nConnection: close\r\n\r\nPONG-FROM-SIMPLE-SERVER-4242' >"$ev/resp.bin"
+printf '#!/bin/sh\nexit 0\n' >"$ev/srv.exe"
+chmod 700 "$ev/srv.exe"
+cp "$repo/test/fixture/net/simple_http_server.spl" "$ev/srv.spl"
+sha() { sha256sum "$1" | awk '{print $1}'; }
+fp=1111111111111111111111111111111111111111111111111111111111111111
+csha=2222222222222222222222222222222222222222222222222222222222222222
+clsha=3333333333333333333333333333333333333333333333333333333333333333
+cat >"$ev/toolchain.env" <<EOF
+evidence_schema=simple.web-server-toolchain-identity/v2
+run_id=v2-clean
+toolchain_id=stage4-retained
+compiler_version=1.0.0-rc.1
+compiler_sha256=$csha
+stage_provenance=stage4
+EOF
+cat >"$ev/target.env" <<EOF
+evidence_schema=simple.web-server-target-identity/v2
+run_id=v2-clean
+host=gb10-host
+os=Linux
+arch=aarch64
+EOF
+rsha=$(sha "$ev/req.bin")
+psha=$(sha "$ev/resp.bin")
+rlen=$(wc -c <"$ev/req.bin" | tr -d ' ')
+plen=$(wc -c <"$ev/resp.bin" | tr -d ' ')
+rhex=$(od -An -v -tx1 "$ev/req.bin" | tr -d ' \n')
+phex=$(od -An -v -tx1 "$ev/resp.bin" | tr -d ' \n')
+cat >"$ev/lifecycle.env" <<EOF
+evidence_schema=simple.web-server-request-port/v2
+bundle_auth_state=unsigned
+source_fingerprint=$fp
+run_id=v2-clean
+committed_source_path=test/fixture/net/simple_http_server.spl
+head_commit_sha=$head_sha
+source_closure_sha256=$clsha
+build_recipe=native-build-entry-closure
+bind_address=127.0.0.1
+configured_port=18123
+observed_listener_address=127.0.0.1:18123
+server_pid=7777
+listener_pid=7777
+readiness_status=ready
+request_sha256=$rsha
+response_sha256=$psha
+executable_sha256=$(sha "$ev/srv.exe")
+source_sha256=$(sha "$ev/srv.spl")
+toolchain_sha256=$(sha "$ev/toolchain.env")
+target_sha256=$(sha "$ev/target.env")
+started_mono_ns=1000000
+ready_mono_ns=2000000
+request_mono_ns=3000000
+response_mono_ns=4000000
+stop_start_mono_ns=5000000
+stop_end_mono_ns=6000000
+stop_timeout_ms=5000
+stop_status=exited
+post_stop_listener_count=0
+post_stop_process_count=0
+post_stop_descendant_count=0
+kernel_accept_pid=7777
+kernel_read_pid=7777
+kernel_write_pid=7777
+kernel_listener_socket_id=fd:5
+kernel_conn_socket_id=fd:6
+kernel_observed_local_addr=127.0.0.1:18123
+kernel_observed_peer_addr=127.0.0.1:49152
+kernel_read_bytes=$rlen
+kernel_write_bytes=$plen
+server_received_request_sha256=$rsha
+client_received_response_sha256=$psha
+expected_request_hex=$rhex
+expected_response_hex=$phex
+response_status=200
+target_host=gb10-host
+EOF
+sh "$CHECK" --repo-root "$repo" --fingerprint "$fp" --run-id v2-clean \
+    --request "$ev/req.bin" --response "$ev/resp.bin" --lifecycle "$ev/lifecycle.env" \
+    --executable "$ev/srv.exe" --source "$ev/srv.spl" \
+    --toolchain "$ev/toolchain.env" --target "$ev/target.env"
+"""
+            val (out, _err, code) = run_sh_file(body)
+            expect(code).to_equal(0)
+            expect(out).to_contain("PASS — 1 web-server request/port evidence bundle checked, 0 mismatches")
+
+    it "emits unsigned v2 proof fields in test/fixture/net/simple_http_server.spl":
+        # @req REQ-WEB-REQUEST-PORT-EVIDENCE-V2
+        step("Verify simple_http_server.spl defines v2 proof emission without promotion fields")
+        val src = file_read("test/fixture/net/simple_http_server.spl") ?? ""
+        expect(src).to_contain("proof_schema=simple.web-server-v2-server-proof/v2")
+        expect(src).to_contain("bundle_auth_state=unsigned")
+        expect(src).to_contain("committed_source_path=test/fixture/net/simple_http_server.spl")
+        expect(src).to_contain("kernel_accept_pid=")
+        expect(src).to_contain("kernel_listener_socket_id=")
+        expect(src).to_contain("started_mono_ns=")
+        expect(src).to_contain("stop_end_mono_ns=")
+        expect(src.contains("reviewer_signature=")).to_equal(false)
+        expect(src.contains("final_verdict=")).to_equal(false)

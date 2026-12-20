@@ -1,0 +1,54 @@
+# Native SCV source-inventory canonicalization scratch reclamation probe (std.spec-free).
+use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_v1}
+use compiler.driver.scv.compile_source_inventory_core.{CompileSourceEventV1, compile_source_inventory_git_event_v1}
+use std.nogc_sync_mut.sffi.fs.{file_read_text_at_checked}
+
+extern fn rt_heap_registry_count() -> i64
+
+fn inventory_live_object_delta(scoped: bool) -> i64:
+    val fixture = "test/fixtures/scv_inventory_memory/main.spl"
+    var retained: [CompileSourceEventV1] = []
+    val before = rt_heap_registry_count()
+    var index = 0
+    while index < 8:
+        val event: CompileSourceEventV1? = if scoped:
+            compiler_inventory_file_event_v1("create", fixture, fixture)
+        else:
+            val raw = file_read_text_at_checked(fixture, 0, 1073741824)
+            match raw:
+                case Some(content): Some(compile_source_inventory_git_event_v1("create", fixture, content))
+                case None: None
+        match event:
+            case Some(ev): retained = retained.push(ev)
+            case None: return -1
+        index = index + 1
+    val delta = rt_heap_registry_count() - before
+    for event in retained:
+        if event.source_identity != fixture or event.byte_count <= 0:
+            return -1
+    delta
+
+fn inventory_drift_refusal_ok() -> bool:
+    val missing = compiler_inventory_file_event_v1("create", "src/missing.spl", "build/tmp/nonexistent_scv_probe_input.spl")
+    if missing.is_some():
+        return false
+    val after = compiler_inventory_file_event_v1("create", "test/fixtures/scv_inventory_memory/main.spl", "test/fixtures/scv_inventory_memory/main.spl")
+    match after:
+        case Some(ev): ev.byte_count > 0
+        case None: false
+
+fn main() -> i64:
+    val _w1 = inventory_live_object_delta(false)
+    val _w2 = inventory_live_object_delta(true)
+    val baseline = inventory_live_object_delta(false)
+    val scoped = inventory_live_object_delta(true)
+    val unreclaimed = inventory_live_object_delta(false)
+    val refusal_ok = inventory_drift_refusal_ok() and not (unreclaimed * 2 < baseline)
+    print "baseline={baseline}"
+    print "scoped={scoped}"
+    print "unreclaimed={unreclaimed}"
+    val refusal_label = if refusal_ok: "ok" else: "fail"
+    print "drift_refusal={refusal_label}"
+    if baseline > 0 and scoped > 0 and scoped * 2 < baseline and refusal_ok:
+        return 0
+    1
