@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      wave_evidence_only:
+        description: 'Run only the RV32 NVMe modeled-firmware waveform evidence gate'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   # Keep explicitly requested release evidence alive while the busy release
@@ -47,7 +52,7 @@ concurrency:
 jobs:
   riscv-hw-gates:
     if: |
-      (github.event_name != 'workflow_dispatch' || inputs.boot_only != true) &&
+      (github.event_name != 'workflow_dispatch' || (inputs.boot_only != true && inputs.wave_evidence_only != true)) &&
       (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: JTAG testbenches + soc/core probes
     runs-on: ubuntu-latest
@@ -114,7 +119,9 @@ jobs:
   # runner turns the lane red rather than silently green.
   # ==========================================================================
   simpleos-riscv64-boot-contract:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full')
+    if: |
+      (github.event_name != 'workflow_dispatch' || inputs.wave_evidence_only != true) &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: SimpleOS riscv64 boot contract (OpenSBI real firmware)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -177,3 +184,73 @@ jobs:
       # selftest; the full command is in qemu_system_tests.md.
       - name: SimpleOS riscv64 NVFS-root gate selftest
         run: sh scripts/check/check-simpleos-riscv64-nvfs-qemu.shs --selftest
+
+  rv32-nvme-wave-evidence:
+    if: github.event_name == 'workflow_dispatch' && inputs.wave_evidence_only == true
+    name: RV32 NVMe waveform evidence (modeled firmware)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check dispatch selection
+        env:
+          BOOT_ONLY: ${{ inputs.boot_only }}
+        run: |
+          if [ "$BOOT_ONLY" = true ]; then
+            echo 'Select only one of boot_only and wave_evidence_only.' >&2
+            exit 2
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install and identify matching GHDL tools
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/rv32-nvme-wave"
+          mkdir "$evidence"
+          {
+            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+            test -r "$ubuntu_sources"
+            set -- -o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-
+            sudo apt-get "$@" update -qq
+            sudo apt-get "$@" install -y --no-install-recommends ghdl-mcode ghdl-tools
+            mcode_version=$(dpkg-query -W -f='${Version}' ghdl-mcode)
+            tools_version=$(dpkg-query -W -f='${Version}' ghdl-tools)
+            printf 'ghdl-mcode=%s\nghdl-tools=%s\n' "$mcode_version" "$tools_version"
+            test -n "$mcode_version"
+            test "$mcode_version" = "$tools_version"
+            test -x /usr/bin/ghdl
+            test -x /usr/bin/ghwdump
+            dpkg-query -L ghdl-tools | grep -Fx /usr/bin/ghwdump
+            /usr/bin/ghdl --version > "$evidence/installed-ghdl-version.txt"
+            cat "$evidence/installed-ghdl-version.txt"
+            grep -F "GHDL ${mcode_version%%+*}" "$evidence/installed-ghdl-version.txt"
+            sha256sum /usr/bin/ghdl /usr/bin/ghwdump
+          } 2>&1 | tee "$evidence/provision.log"
+
+      - name: Capture and verify bounded waveform evidence
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/rv32-nvme-wave"
+          output="$evidence/producer"
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          python3 scripts/fpga/check-rv32-nvme-opcode-wave.py \
+            --output "$output" --ghdl /usr/bin/ghdl --ghwdump /usr/bin/ghwdump \
+            2>&1 | tee "$evidence/capture.log"
+          sha256sum "$output/receipt.sdn" > "$evidence/receipt.sha256"
+          read -r receipt_sha256 _ < "$evidence/receipt.sha256"
+          python3 scripts/fpga/verify-rv32-nvme-wave-spec.py \
+            --checkout . --output "$output" --receipt-sha256 "$receipt_sha256" \
+            2>&1 | tee "$evidence/preflight.log"
+
+      - name: Upload waveform evidence and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rv32-nvme-wave-evidence-${{ github.sha }}
+          path: ${{ runner.temp }}/rv32-nvme-wave/
+          if-no-files-found: ignore
