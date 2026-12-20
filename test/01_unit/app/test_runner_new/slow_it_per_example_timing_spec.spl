@@ -1,0 +1,106 @@
+# Purpose and audience: regression coverage for per-example monotonic timing
+# on `slow_it` and `SIMPLE_SPEC_PER_EXAMPLE_TIMING=1` in `std.nogc_sync_mut.spec`
+# (bug simple_web_layout_corpus_perf_2026-05-31).
+# @req REQ-SSPEC-APP
+# @tag: unit, test_runner_new, spec, timing
+
+use std.spec.*
+use std.io_runtime.{env_get, env_set_process, env_remove_process}
+use std.nogc_sync_mut.io.time_ops.{sleep_ms}
+use std.nogc_sync_mut.spec.{
+    _aggregate_active,
+    _execute_it,
+    slow_it as spec_slow_it,
+    spec_per_example_timing_enabled_for_kind,
+    spec_compute_elapsed_ms,
+    spec_format_example_timing_line,
+    spec_reset_example_timings,
+    spec_recorded_example_timing_count,
+    spec_last_example_elapsed_ms,
+    spec_example_timing_entry
+}
+use app.test_runner.nogc_async_mut.test_executor_parsing.{make_result_from_output}
+
+describe "std.spec per-example monotonic timing":
+    it "enables timing unconditionally for slow_it and opt-in via SIMPLE_SPEC_PER_EXAMPLE_TIMING":
+        expect(spec_per_example_timing_enabled_for_kind("slow", "")).to_equal(true)
+        expect(spec_per_example_timing_enabled_for_kind("slow", "0")).to_equal(true)
+        expect(spec_per_example_timing_enabled_for_kind("normal", "")).to_equal(false)
+        expect(spec_per_example_timing_enabled_for_kind("normal", "0")).to_equal(false)
+        expect(spec_per_example_timing_enabled_for_kind("normal", "1")).to_equal(true)
+        expect(spec_per_example_timing_enabled_for_kind("normal", "true")).to_equal(true)
+
+    it "computes non-negative millisecond deltas from monotonic nanosecond samples":
+        expect(spec_compute_elapsed_ms(1000000000, 1025500000)).to_equal(25)
+        expect(spec_compute_elapsed_ms(-1, 1000000000)).to_equal(0)
+        expect(spec_compute_elapsed_ms(1025000000, 1000000000)).to_equal(0)
+
+    it "records monotonic duration automatically when slow_it executes outside aggregate mode":
+        if _aggregate_active():
+            expect(spec_per_example_timing_enabled_for_kind("slow", "")).to_equal(true)
+        else:
+            spec_reset_example_timings()
+            spec_slow_it("bounded slow work", \:
+                sleep_ms(15)
+                expect(1 + 1).to_equal(2)
+            )
+            expect(spec_recorded_example_timing_count()).to_equal(1)
+            val (name, kind, outcome, elapsed_ms) = spec_example_timing_entry(0)
+            expect(name).to_equal("bounded slow work")
+            expect(kind).to_equal("slow")
+            expect(outcome).to_equal("pass")
+            expect(elapsed_ms >= 10).to_equal(true)
+            expect(spec_last_example_elapsed_ms()).to_equal(elapsed_ms)
+
+    it "skips recording ordinary _execute_it timing when SIMPLE_SPEC_PER_EXAMPLE_TIMING is unset":
+        val prev = env_get("SIMPLE_SPEC_PER_EXAMPLE_TIMING") ?? ""
+        val _ = env_remove_process("SIMPLE_SPEC_PER_EXAMPLE_TIMING")
+        spec_reset_example_timings()
+        val off_outcome = _execute_it("untimed normal example", \:
+            expect(2 + 2).to_equal(4)
+        )
+        if prev != "":
+            val _ = env_set_process("SIMPLE_SPEC_PER_EXAMPLE_TIMING", prev)
+        expect(off_outcome).to_equal("pass")
+        expect(spec_recorded_example_timing_count()).to_equal(0)
+
+    it "records ordinary _execute_it timing when SIMPLE_SPEC_PER_EXAMPLE_TIMING=1":
+        val prev = env_get("SIMPLE_SPEC_PER_EXAMPLE_TIMING") ?? ""
+        spec_reset_example_timings()
+        val _ = env_set_process("SIMPLE_SPEC_PER_EXAMPLE_TIMING", "1")
+        val on_outcome = _execute_it("timed normal example", \:
+            sleep_ms(10)
+            expect(3 + 3).to_equal(6)
+        )
+        if prev == "":
+            val _ = env_remove_process("SIMPLE_SPEC_PER_EXAMPLE_TIMING")
+        else:
+            val _ = env_set_process("SIMPLE_SPEC_PER_EXAMPLE_TIMING", prev)
+        expect(on_outcome).to_equal("pass")
+        expect(spec_recorded_example_timing_count()).to_equal(1)
+        val (name, kind, outcome, elapsed_ms) = spec_example_timing_entry(0)
+        expect(name).to_equal("timed normal example")
+        expect(kind).to_equal("normal")
+        expect(outcome).to_equal("pass")
+        expect(elapsed_ms >= 5).to_equal(true)
+
+    it "keeps formatted timing lines transparent to summary-less child_result_mapping even when names contain failure or skipped keywords":
+        val line1 = spec_format_example_timing_line("  ", "slow", "error path 23 - multiple elif failures", "pass", 42)
+        val line2 = spec_format_example_timing_line("  ", "slow", "outputs SPipe summary with 0 failures", "pass", 17)
+        val line3 = spec_format_example_timing_line("  ", "normal", "checks 2 skipped cases", "pass", 3)
+        expect(line1).to_contain("case=error path 23 - multiple elif failures")
+        expect(line1.contains("example=")).to_equal(false)
+        val transcript = (
+            "famous-site suite\n" +
+            "    it error path 23 - multiple elif failures ... ok\n" +
+            line1 + "\n" +
+            "    it outputs SPipe summary with 0 failures ... ok\n" +
+            line2 + "\n" +
+            "    it checks skipped timing line ... ok\n" +
+            line3 + "\n"
+        )
+        val mapped = make_result_from_output("/x/corpus_spec.spl", transcript, "", 0, 45, 60)
+        expect(mapped.passed).to_equal(3)
+        expect(mapped.failed).to_equal(0)
+        expect(mapped.skipped).to_equal(0)
+        expect(mapped.error).to_equal("")

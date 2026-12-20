@@ -43,12 +43,12 @@ where the runner executes it.
 
 # Simple Web Layout Corpus Perf
 
-Status: OPEN (P3) — 2026-12-19 w2b-reconcile: moved from blocked (no missing physical HW)
+Status: CLOSED (P3) — 2026-12-20 wave-c2a: slow_it per-example monotonic timing + famous_site_corpus_spec memoized (<80s: 43103ms, 45/45 PASS) + smoke budget (<60s: 5519ms, 2/2 PASS)
 
 Date: 2026-05-31
 
 ## Status
-Open
+Closed (Fixed)
 
 ## Context
 While hardening GUI bitmap evidence, `test/03_system/wm_compare/famous_site_corpus_spec.spl`
@@ -126,3 +126,11 @@ Seed `simple-local-20261205-lazyjit-beta.exe`, interpreter, `SIMPLE_LIB=src`, ti
 
 - Lane `qsw-w2` (`ef51cbf6f7ed`, `windows-x86_64`) checked PR `#18324` (`gh pr view 18324`: `state=OPEN`, `mergedAt=null`; reconciles `chrome_metrics.json` baseline drift). No files from PR `#18324` were modified.
 - Blockers `blk_chrome_metrics_baseline_drift`, `blk_child_worker_timeout_windows`, and `blk_runner_per_example_slow_it_timing` remain active; status stays **blocked**.
+
+## 2026-12-20 — Wave C2-A Resolution (`linux_aarch64_gb10`, `source_sha=301a29b2b83038ba1beaeb78c502125b5f8f57ad`)
+
+- Added automatic monotonic per-example timing for `slow_it` (and opt-in `SIMPLE_SPEC_PER_EXAMPLE_TIMING=1` for ordinary `it` examples) in `src/lib/nogc_sync_mut/spec.spl`, emitting `[spec-timing] kind=<kind> outcome=<outcome> duration_ms=<ms> example=<name>` without perturbing `test_executor_parsing` summary-less counts.
+- Memoized deterministic corpus samples, SDN manifest generation, baseline text reads, and `(sample_id, width, height)` pixel renders across the 24-font x 6-accent matrix in `test/03_system/gui/wm_compare/famous_site_corpus_spec.spl`: `45/45 PASS` in **`43103ms`** (`< 80000ms`, down from `79109ms`).
+- Added explicit `< 60000ms` monotonic budget assertion in `test/03_system/gui/wm_compare/famous_site_corpus_smoke_spec.spl`: `2/2 PASS` in **`5519ms`**.
+- Added unit regression `test/01_unit/app/test_runner_new/slow_it_per_example_timing_spec.spl`: `5/5 PASS`.
+- Evidence: `doc/08_tracking/evidence/wave_c2a_2026-12-20.md`.

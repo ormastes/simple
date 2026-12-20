@@ -1,6 +1,9 @@
 # Canonical DrawIR retained-damage benchmark. Seed cost and final readback are
 # deliberately outside the timed region; each timed frame changes one sparse
-# 256x128 region and replays the root through the production damage executor.
+# 256x128 region and replays the root through the CPU DrawIR damage executor.
+#
+# Imports only leaf `common.ui.draw_ir*` CPU contracts so native entry-closure
+# builds do not drag in unrelated GPU/Vulkan/CUDA/Metal/font subsystems.
 
 use common.ui.draw_ir.{
     DRAW_IR_BACKEND_CPU,
@@ -11,13 +14,14 @@ use common.ui.draw_ir.{
     draw_ir_embedding_config,
     draw_ir_rect,
 }
-use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
-    Engine2dResolvedDrawIrImage,
-    engine2d_draw_ir_adv_composition_present_with_images,
-    engine2d_draw_ir_prepare_damage_plan,
-    engine2d_draw_ir_render_prepared_damage_plan_with_images,
+use common.ui.draw_ir_cpu_damage.{
+    draw_ir_cpu_prepare_damage_plan,
+    draw_ir_cpu_read_pixels_with_source,
+    draw_ir_cpu_render_prepared_damage_plan,
+    draw_ir_cpu_seed_composition,
+    draw_ir_cpu_surface_create,
+    draw_ir_cpu_surface_shutdown,
 }
-use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 
 extern fn rt_time_now_nanos() -> i64
 
@@ -50,17 +54,17 @@ fn sort_i64(values: [i64]) -> [i64]:
 
 fn composition_for(color: u32) -> DrawIrComposition:
     var commands: [DrawIrCommand] = [
-        draw_ir_rect("background", 0, 0, WIDTH, HEIGHT, BG)
+        draw_ir_rect("background", 0, 0, WIDTH, HEIGHT, BG, "")
     ]
-    var i = 0
+    var i: i32 = 0
     while i < OFF_DAMAGE_COMMANDS:
-        val ox = 512 + (i % 112) * 64
-        val oy = 512 + (i / 112) * 64
-        commands.push(draw_ir_rect("off-{i}", ox, oy, 8, 8, BG))
+        val ox: i32 = 512 + (i % 112) * 64
+        val oy: i32 = 512 + (i / 112) * 64
+        commands.push(draw_ir_rect("off-{i}", ox, oy, 8, 8, BG, ""))
         i += 1
     commands.push(draw_ir_rect(
         "damage-rect", DAMAGE_X, DAMAGE_Y,
-        DAMAGE_WIDTH, DAMAGE_HEIGHT, color))
+        DAMAGE_WIDTH, DAMAGE_HEIGHT, color, ""))
     val root = draw_ir_batch(
         "root", DRAW_IR_BACKEND_CPU,
         draw_ir_embedding_config(
@@ -71,12 +75,10 @@ fn composition_for(color: u32) -> DrawIrComposition:
         [root])
 
 fn main():
-    var engine = Engine2D.create_with_backend(WIDTH, HEIGHT, "cpu")
-    var images: [Engine2dResolvedDrawIrImage] = []
+    var surface = draw_ir_cpu_surface_create(WIDTH, HEIGHT, BG)
     val seed = composition_for(A)
-    engine.clear(BG)
-    val seeded = engine2d_draw_ir_adv_composition_present_with_images(
-        engine, seed, false, images)
+    val seeded = draw_ir_cpu_seed_composition(surface, seed)
+    surface = seeded.surface
     if (seeded.fallback_required or
         seeded.rendered_command_count != OFF_DAMAGE_COMMANDS + 2 or
         seeded.skipped_command_count != 0):
@@ -86,20 +88,20 @@ fn main():
         print "draw_ir_damage_8k_seed_reason={seeded.fallback_reason}"
         print "draw_ir_damage_8k_seed_rendered={seeded.rendered_command_count}"
         print "draw_ir_damage_8k_seed_skipped={seeded.skipped_command_count}"
-        engine.shutdown()
+        surface = draw_ir_cpu_surface_shutdown(surface)
         return
 
     var samples: [i64] = []
-    val selected_backend = engine.backend_name()
+    val selected_backend = surface.selected_backend
     val damage_rects = [
         DAMAGE_X.to_i64(), DAMAGE_Y.to_i64(),
         DAMAGE_WIDTH.to_i64(), DAMAGE_HEIGHT.to_i64()]
     # Preparation is deliberately outside the timed frame region. Each full
     # content revision owns a distinct immutable plan; alternating colors can
     # never reuse stale command payload under a geometry-only token.
-    val plan_a = engine2d_draw_ir_prepare_damage_plan(
+    val plan_a = draw_ir_cpu_prepare_damage_plan(
         composition_for(A), damage_rects, WIDTH, HEIGHT, CONTENT_A)
-    val plan_b = engine2d_draw_ir_prepare_damage_plan(
+    val plan_b = draw_ir_cpu_prepare_damage_plan(
         composition_for(B), damage_rects, WIDTH, HEIGHT, CONTENT_B)
     if (not plan_a.valid or not plan_b.valid or
         plan_a.commands_considered != 2 or
@@ -107,33 +109,33 @@ fn main():
         plan_a.commands_culled_by_damage != OFF_DAMAGE_COMMANDS or
         plan_b.commands_culled_by_damage != OFF_DAMAGE_COMMANDS):
         print "draw_ir_damage_8k_status=prepare-failed"
-        engine.shutdown()
+        surface = draw_ir_cpu_surface_shutdown(surface)
         return
     # Deliberate-red guard: the other revision's identity must fail closed
-    # before Engine2D submission or command replay.
-    val stale = engine2d_draw_ir_render_prepared_damage_plan_with_images(
-        engine, plan_a, images, CONTENT_B, false)
+    # before surface mutation or command replay.
+    val stale = draw_ir_cpu_render_prepared_damage_plan(
+        surface, plan_a, CONTENT_B)
     if (stale.unsupported_kinds !=
             "prepared-damage-stale-content-identity" or
         stale.ops_rendered != 0 or stale.ops_skipped != 0):
         print "draw_ir_damage_8k_status=stale-identity-accepted"
-        engine.shutdown()
+        surface = draw_ir_cpu_surface_shutdown(surface)
         return
-    var frame = 0
+    var frame: i32 = 0
     var valid = true
-    var considered_total = 0
-    var culled_total = 0
-    var rendered_total = 0
-    var skipped_total = 0
+    var considered_total: i32 = 0
+    var culled_total: i32 = 0
+    var rendered_total: i32 = 0
+    var skipped_total: i32 = 0
     while frame < FRAMES:
         val use_b = frame % 2 == 0
         val prepared = if use_b: plan_b else: plan_a
         val content_identity = if use_b: CONTENT_B else: CONTENT_A
         val started = rt_time_now_nanos()
-        val outcome = engine2d_draw_ir_render_prepared_damage_plan_with_images(
-            engine, prepared, images, content_identity, false)
+        val outcome = draw_ir_cpu_render_prepared_damage_plan(
+            surface, prepared, content_identity)
         val finished = rt_time_now_nanos()
-        engine = outcome.engine
+        surface = outcome.surface
         if (outcome.unsupported_kinds != "none" or
             outcome.ops_rendered != 2 or
             outcome.ops_skipped != OFF_DAMAGE_COMMANDS or
@@ -149,28 +151,34 @@ fn main():
         frame += 1
 
     val ordered = sort_i64(samples)
-    val readback = engine.read_pixels_with_source()
+    val readback = draw_ir_cpu_read_pixels_with_source(surface)
     val pixels = readback.pixels
+    val stride: i64 = WIDTH.to_i64()
+    val dx0: i64 = DAMAGE_X.to_i64()
+    val dy0: i64 = DAMAGE_Y.to_i64()
+    val dw0: i64 = DAMAGE_WIDTH.to_i64()
+    val dh0: i64 = DAMAGE_HEIGHT.to_i64()
     var checksum: i64 = 0
-    var mismatches = 0
-    var pixel_index = 0
+    var mismatches: i64 = 0
+    var pixel_index: i64 = 0
     val final_color = if (FRAMES - 1) % 2 == 0: B else: A
     while pixel_index < pixels.len():
         val pixel = pixels[pixel_index]
         checksum += pixel.to_i64()
-        val px = pixel_index % WIDTH
-        val py = pixel_index / WIDTH
-        val expected = if (px >= DAMAGE_X and px < DAMAGE_X + DAMAGE_WIDTH and
-                           py >= DAMAGE_Y and py < DAMAGE_Y + DAMAGE_HEIGHT): final_color else: BG
+        val px = pixel_index % stride
+        val py = pixel_index / stride
+        val expected = if (px >= dx0 and px < dx0 + dw0 and
+                           py >= dy0 and py < dy0 + dh0): final_color else: BG
         if pixel != expected:
             mismatches += 1
         pixel_index += 1
     val first_pixel = pixels[0]
-    val damage_first_pixel = pixels[DAMAGE_Y * WIDTH + DAMAGE_X]
-    val damage_last_pixel = pixels[(DAMAGE_Y + DAMAGE_HEIGHT - 1) * WIDTH + DAMAGE_X + DAMAGE_WIDTH - 1]
-    val below_damage_pixel = pixels[(DAMAGE_Y + DAMAGE_HEIGHT) * WIDTH + DAMAGE_X]
+    val damage_first_pixel = pixels[dy0 * stride + dx0]
+    val damage_last_pixel = pixels[(dy0 + dh0 - 1) * stride + dx0 + dw0 - 1]
+    val below_damage_pixel = pixels[(dy0 + dh0) * stride + dx0]
     val last_pixel = pixels[pixels.len() - 1]
-    val parity = (valid and pixels.len() == WIDTH * HEIGHT and mismatches == 0 and
+    val expected_pixels: i64 = stride * HEIGHT.to_i64()
+    val parity = (valid and pixels.len() == expected_pixels and mismatches == 0 and
         first_pixel == BG and damage_first_pixel == final_color and
         damage_last_pixel == final_color and below_damage_pixel == BG and
         last_pixel == BG and selected_backend == "cpu" and
@@ -192,8 +200,8 @@ fn main():
     print "draw_ir_damage_8k_commands_culled_total={culled_total}"
     print "draw_ir_damage_8k_commands_rendered_total={rendered_total}"
     print "draw_ir_damage_8k_commands_skipped_total={skipped_total}"
-    print "draw_ir_damage_8k_p50_ns={ordered[FRAMES * 50 / 100]}"
-    print "draw_ir_damage_8k_p95_ns={ordered[FRAMES * 95 / 100]}"
+    print "draw_ir_damage_8k_p50_ns={ordered[(FRAMES * 50 / 100).to_i64()]}"
+    print "draw_ir_damage_8k_p95_ns={ordered[(FRAMES * 95 / 100).to_i64()]}"
     print "draw_ir_damage_8k_readback_mode={readback.source}-outside-timing"
     print "draw_ir_damage_8k_readback_pixels={pixels.len()}"
     print "draw_ir_damage_8k_seed_fallback={seeded.fallback_required}"
@@ -202,6 +210,6 @@ fn main():
     print "draw_ir_damage_8k_checksum={checksum}"
     print "draw_ir_damage_8k_full_frame_mismatches={mismatches}"
     print "draw_ir_damage_8k_max_rss_kib=outer-harness"
-    engine.shutdown()
+    surface = draw_ir_cpu_surface_shutdown(surface)
 
 main()

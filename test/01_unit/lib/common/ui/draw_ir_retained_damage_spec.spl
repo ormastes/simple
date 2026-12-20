@@ -18,6 +18,14 @@ use common.ui.draw_ir.{
     simple_2d_draw_ir_adv_composition_plan,
     simple_2d_draw_ir_adv_plan
 }
+use common.ui.draw_ir_cpu_damage.{
+    draw_ir_cpu_prepare_damage_plan,
+    draw_ir_cpu_read_pixels_with_source,
+    draw_ir_cpu_render_prepared_damage_plan,
+    draw_ir_cpu_seed_composition,
+    draw_ir_cpu_surface_create,
+    draw_ir_cpu_surface_shutdown
+}
 use std.spec.step
 
 val WIDTH_8K: i32 = 7680
@@ -121,3 +129,55 @@ describe "DrawIR 8K retained-damage geometry and composition contracts":
         expect(gpu_fallback_plan.selected_backend).to_equal(DRAW_IR_BACKEND_CPU)
         expect(gpu_fallback_plan.fallback_required).to_equal(true)
         expect(gpu_fallback_plan.command_count).to_equal(1)
+
+    it "executes leaf CPU prepared damage plans and rejects stale content identities":
+        step("seed a compact CPU DrawIR surface, cull off-damage rects, reject stale identity, and replay damage")
+        val w: i32 = 32
+        val h: i32 = 32
+        val emb = draw_ir_embedding_config("root", "root", 0, 0, w, h, 0, 1000, false)
+        val comp_a = draw_ir_composition("drawir-cpu-leaf", "drawir-cpu-leaf", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("background", 0, 0, w, h, BG_COLOR),
+                draw_ir_rect("off-0", 20, 20, 4, 4, BG_COLOR),
+                draw_ir_rect("damage-rect", 4, 4, 8, 6, DAMAGE_A)
+            ])
+        ])
+        val comp_b = draw_ir_composition("drawir-cpu-leaf", "drawir-cpu-leaf", DRAW_IR_BACKEND_CPU, [
+            draw_ir_batch("root", DRAW_IR_BACKEND_CPU, emb, [
+                draw_ir_rect("background", 0, 0, w, h, BG_COLOR),
+                draw_ir_rect("off-0", 20, 20, 4, 4, BG_COLOR),
+                draw_ir_rect("damage-rect", 4, 4, 8, 6, DAMAGE_B)
+            ])
+        ])
+        var surface = draw_ir_cpu_surface_create(w, h, BG_COLOR)
+        val seeded = draw_ir_cpu_seed_composition(surface, comp_a)
+        surface = seeded.surface
+        expect(seeded.fallback_required).to_equal(false)
+        expect(seeded.rendered_command_count).to_equal(3)
+        expect(seeded.skipped_command_count).to_equal(0)
+
+        val damage = [4, 4, 8, 6]
+        val plan_a = draw_ir_cpu_prepare_damage_plan(comp_a, damage, w, h, "rev-a")
+        val plan_b = draw_ir_cpu_prepare_damage_plan(comp_b, damage, w, h, "rev-b")
+        expect(plan_a.valid).to_equal(true)
+        expect(plan_b.valid).to_equal(true)
+        expect(plan_a.commands_considered).to_equal(2)
+        expect(plan_a.commands_culled_by_damage).to_equal(1)
+
+        val stale = draw_ir_cpu_render_prepared_damage_plan(surface, plan_a, "rev-b")
+        expect(stale.unsupported_kinds).to_equal("prepared-damage-stale-content-identity")
+        expect(stale.ops_rendered).to_equal(0)
+
+        val applied = draw_ir_cpu_render_prepared_damage_plan(surface, plan_b, "rev-b")
+        surface = applied.surface
+        expect(applied.unsupported_kinds).to_equal("none")
+        expect(applied.ops_rendered).to_equal(2)
+        expect(applied.ops_skipped).to_equal(1)
+
+        val readback = draw_ir_cpu_read_pixels_with_source(surface)
+        expect(readback.source).to_equal("cpu_mirror")
+        expect(readback.pixels[0]).to_equal(BG_COLOR)
+        expect(readback.pixels[4 * w + 4]).to_equal(DAMAGE_B)
+        expect(readback.pixels[20 * w + 20]).to_equal(BG_COLOR)
+        surface = draw_ir_cpu_surface_shutdown(surface)
+        expect(surface.initialized).to_equal(false)
