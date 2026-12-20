@@ -2,6 +2,7 @@
 # Admit a numbered RC using the publisher's phase-ladder-release.sdn. A version
 # string, an unbound PHASE file or a runner-local executable is never authority.
 set -eu
+. "$(dirname "$0")/../lib/host.shs"
 bundle_dir=${1:?expected output directory}
 floor=${COMPILER_PHASE_FLOOR:-3}
 case "$floor" in 3|4) ;; *) echo "Phase ladder supports producer floors 3 and 4" >&2; exit 2 ;; esac
@@ -78,9 +79,10 @@ unset GH_TOKEN
 (
     cd "$dir"
     awk -v hash="$package_digest" -v file="$pkg.spk" '
-        NF != 2 || $1 != hash || ($2 != file && $2 != "*" file) { exit 1 }
+        $0 != hash "  " file && $0 != hash " *" file { exit 1 }
         END { if (NR != 1) exit 1 }' "$pkg.spk.sha256" || { echo "Publisher checksum mismatch" >&2; exit 2; }
-    sha256sum -c "$pkg.spk.sha256"
+    actual_digest=$(host_sha256_file "$pkg.spk")
+    [ "$actual_digest" = "$package_digest" ] || { echo "$pkg.spk: FAILED" >&2; exit 2; }
     tar -xzf "$pkg.spk" "$pkg"
 )
 root="$dir/$pkg"
@@ -88,7 +90,7 @@ producer="$root/bin/simple-runtime"
 printf '%s\n' "$producer_phase" | cmp -s - "$root/PHASE" || { echo "Package phase mismatch" >&2; exit 2; }
 [ -f "$producer" ] && [ ! -L "$producer" ] && [ -s "$producer" ] || exit 2
 chmod +x "$producer"
-producer_digest=$(sha256sum "$producer" | awk '{print $1}')
+producer_digest=$(host_sha256_file "$producer")
 compiler_commit=$producer_commit
 cli=$producer
 tools="$root/bin"
@@ -128,9 +130,9 @@ fi
 export SIMPLE_ASSET_ROOT="$runtime" SIMPLE_TOOL_DIR="$runtime/bin"
 "$runtime/bin/simple" --version
 "$runtime/bin/simple" test --help >/dev/null
-cli_digest=$(sha256sum "$runtime/bin/simple" | awk '{print $1}')
+cli_digest=$(host_sha256_file "$runtime/bin/simple")
 tar -czf "$bundle_dir/runtime.tar.gz" -C "$runtime" .
-runtime_digest=$(sha256sum "$bundle_dir/runtime.tar.gz" | awk '{print $1}')
+runtime_digest=$(host_sha256_file "$bundle_dir/runtime.tar.gz")
 cp "$dir/phase-ladder-release.sdn" "$dir/$pkg.spk.sha256" "$bundle_dir/"
 cat > "$bundle_dir/resolution-receipt.sdn" <<EOF
 whole_test_cli_resolution:

@@ -2,6 +2,7 @@
 # Offline publisher/consumer fixture. No network, compiler build or release.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
+. "$repo/scripts/lib/host.shs"
 resolver="$repo/scripts/check/resolve-whole-test-cli.shs"
 fixture=$(mktemp -d "${TMPDIR:-/tmp}/whole-test-resolution.XXXXXXXX")
 trap 'rm -rf "$fixture"' EXIT
@@ -66,6 +67,11 @@ cat > releases.json <<EOF
 [{"tag_name":"$tag","draft":false,"assets":[{"name":"$manifest"},{"name":"$pkg.spk"},{"name":"$pkg.spk.sha256"}]}]
 EOF
 
+write_checksum() {
+    digest=$(host_sha256_file "$pkg.spk")
+    printf '%s  %s\n' "$digest" "$pkg.spk" > "$pkg.spk.sha256"
+}
+
 publish() {
     phase=$1
     echo "${2:-$phase}" > "$pkg/PHASE"
@@ -81,7 +87,7 @@ platform: linux-x86_64
 exit_status: 0
 EOF
     tar -czf "$pkg.spk" "$pkg"
-    sha256sum "$pkg.spk" > "$pkg.spk.sha256"
+    write_checksum
     sh "$repo/scripts/release/phase-ladder-release-manifest.shs" "$tag" "$RC_SHA" linux-x86_64 \
         "handoffs-$phase" receipts . failures.txt "$manifest" >/dev/null
 }
@@ -108,7 +114,8 @@ sh "$resolver" p4
 grep -Fxq "compiler_source_commit=$RC_SHA" output
 grep -Fxq "producer_source_commit=$RC_SHA" output
 grep -Fxq "  source_commit: \"$GITHUB_SHA\"" p4/resolution-receipt.sdn
-sha256sum p4/runtime.tar.gz | awk '{print "runtime_digest=" $1}' | grep -Fx -f - output >/dev/null
+runtime_digest=$(host_sha256_file p4/runtime.tar.gz)
+grep -Fxq "runtime_digest=$runtime_digest" output
 tar -xzf p4/runtime.tar.gz -C p4
 cmp "$pkg/bin/simple-runtime" p4/bin/simple
 cmp "$pkg/lib/asset" p4/lib/asset
@@ -124,7 +131,7 @@ reject duplicate-phase 'No qualified'
 cp original "$manifest"
 echo invalid >> "$pkg.spk.sha256"
 reject bad-sidecar 'Publisher checksum mismatch'
-sha256sum "$pkg.spk" > "$pkg.spk.sha256"
+write_checksum
 echo changed >> "$pkg.spk"
 reject bad-package 'FAILED'
 publish 4 "P4"
