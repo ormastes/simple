@@ -72,14 +72,14 @@ expect(host.activation_hook_ran("hook-demo")).to_equal(true)
 
 </details>
 
-#### does not re-run the hook across a deactivate/activate cycle (guard against re-activation)
+#### re-runs the hook across a deactivate/activate cycle on a fresh generation
 
-- does not re-run the hook across a deactivate/activate cycle (guard against re-activation)
-- Verify: does not re-run the hook across a deactivate/activate cycle (guard against re-activation)
+- re-runs the hook across a deactivate/activate cycle on a fresh generation
+- Verify: re-runs the hook across a deactivate/activate cycle on a fresh generation
    - Expected: _hook_calls equals `1`
    - Expected: host.deactivate("hook-demo") is true
    - Expected: host.activate("hook-demo") is true
-   - Expected: _hook_calls equals `1`
+   - Expected: _hook_calls equals `2`
 
 
 <details>
@@ -90,8 +90,8 @@ Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 # @req REQ-SSPEC-LIB
-step("does not re-run the hook across a deactivate/activate cycle (guard against re-activation)")
-step("Verify: does not re-run the hook across a deactivate/activate cycle (guard against re-activation)")
+step("re-runs the hook across a deactivate/activate cycle on a fresh generation")
+step("Verify: re-runs the hook across a deactivate/activate cycle on a fresh generation")
 _hook_calls = 0
 val host = ExtensionHost.new()
 host.register_manifest(hook_demo_manifest(), "<test>")
@@ -100,41 +100,57 @@ host.activate("hook-demo")
 expect(_hook_calls).to_equal(1)  # oracle: 1 — named expected value from the requirement
 expect(host.deactivate("hook-demo")).to_equal(true)
 expect(host.activate("hook-demo")).to_equal(true)
-expect(_hook_calls).to_equal(1)  # oracle: 1 — named expected value from the requirement
+expect(_hook_calls).to_equal(2)  # oracle: 2 — named expected value from the requirement
 ```
 
 </details>
 
-#### an Err hook becomes a diagnostic and does not crash the host; the extension still activates
+#### keeps failed activation unpublished and permits retry after hook replacement
 
-- an Err hook becomes a diagnostic and does not crash the host; the extension still activates
-- Verify: an Err hook becomes a diagnostic and does not crash the host; the extension still activates
-   - Expected: activated is true
-   - Expected: host.is_active("hook-fail-demo") is true
-   - Expected: host.activation_diagnostic_count() equals `before_diag + 1`
-   - Expected: host.last_activation_diagnostic() contains `hook-fail-demo`
-
+- Register a command handler and a hook that refuses preparation. Invoke the command through lazy activation.
+- Verify the command remains unlisted, the typed handler cannot run, the external queue reports a missing route, and the host emits one diagnostic.
+- Replace the hook with a successful one. Verify the command becomes available, returns the handler's result, and prepares only once.
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
 ```simple
 # @req REQ-SSPEC-LIB
-step("an Err hook becomes a diagnostic and does not crash the host; the extension still activates")
-step("Verify: an Err hook becomes a diagnostic and does not crash the host; the extension still activates")
+step("Register a lazy command whose activation hook refuses preparation")
 val host = ExtensionHost.new()
 host.register_manifest(failing_demo_manifest(), "<test>")
 host.register_activation_hook("hook-fail-demo", _failing_hook)
+host.register_command_handler("hook-fail-demo", "failure.run", "Failure", sibling_handler)
 val before_diag = host.activation_diagnostic_count()
+val before_registrations = host.extension_leftover_count("hook-fail-demo")
 
-val activated = host.activate("hook-fail-demo")
-expect(activated).to_equal(true)
-expect(host.is_active("hook-fail-demo")).to_equal(true)
+step("Verify the refused command stays unpublished and cannot dispatch")
+expect(host.activate_command("failure.run")).to_equal(0)
+expect(host.activate("hook-fail-demo")).to_equal(false)
+expect(host.is_active("hook-fail-demo")).to_equal(false)
+expect(host.find_command("failure.run").command.id).to_equal("")
+expect(host.extension_leftover_count("hook-fail-demo")).to_equal(before_registrations)
+expect(host.dispatch_external_command("failure.run", "").status).to_equal("missing")
+match host.dispatch_command("failure.run", "hi"):
+    case Err(reason):
+        expect(reason).to_equal("extension not active: hook-fail-demo")
+    case Ok(_):
+        fail("refused extension ran its command")
 expect(host.activation_diagnostic_count()).to_equal(before_diag + 1)
-expect(host.last_activation_diagnostic().contains("hook-fail-demo")).to_equal(true)
+expect(host.last_activation_diagnostic().contains("boom:hook-fail-demo")).to_equal(true)
+
+step("Replace the hook and verify lazy activation publishes the command")
+_hook_calls = 0
+host.register_activation_hook("hook-fail-demo", _counting_hook)
+expect(host.activate_command("failure.run")).to_equal(1)
+expect(host.is_active("hook-fail-demo")).to_equal(true)
+expect(host.find_command("failure.run").extension_name).to_equal("hook-fail-demo")
+match host.dispatch_command("failure.run", "hi"):
+    case Ok(out):
+        expect(out).to_equal("pong:hi")
+    case Err(reason):
+        fail(reason)
+expect(_hook_calls).to_equal(1)
 ```
 
 </details>

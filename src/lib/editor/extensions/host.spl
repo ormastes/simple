@@ -113,14 +113,12 @@ struct ExtensionLifetimeEntry:
     owner: text
     disposables: [Disposable]
 
-# Activation entrypoint wiring (L6b). One optional hook per extension name,
-# run exactly once the first time that extension transitions to active
-# (guarded against re-activation across deactivate/activate cycles). Struct,
-# not a class, for the same array-field mutation reason as
-# ExtensionLifetimeEntry above: the host mutates `ran` by index reassignment.
+# One optional hook per extension. Record the attempt before calling it so
+# nested activation or repeated input cannot retry an unprepared generation.
 struct ExtensionActivationHookEntry:
     owner: text
     hook: fn(text) -> Result<text, text>
+    attempted: bool
     ran: bool
 
 struct ExtensionDebugAdapterEntry:
@@ -337,27 +335,27 @@ impl ExtensionHost:
         while i < me.activation_hooks.len():
             if me.activation_hooks[i].owner == name:
                 me.activation_hooks[i] = ExtensionActivationHookEntry(
-                    owner: name, hook: hook, ran: false)
+                    owner: name, hook: hook, attempted: false, ran: false)
                 return
             i = i + 1
         me.activation_hooks.push(ExtensionActivationHookEntry(
-            owner: name, hook: hook, ran: false))
+            owner: name, hook: hook, attempted: false, ran: false))
 
-    # Runs `name`'s activation hook for the current generation (returns true if
-    # no hook is registered, it already ran, or it returned Ok). On Err, records
-    # a diagnostic and crash-state failure and returns false so activate() rolls
-    # back cleanly without publishing context or contributions.
+    # Prepare the current generation once. A failed hook records one diagnostic
+    # and stays refused until a replacement hook is registered.
     me _run_activation_hook(name: text) -> bool:
         var i = 0
         while i < me.activation_hooks.len():
             if me.activation_hooks[i].owner == name:
-                if me.activation_hooks[i].ran:
-                    return true
-                val callback = me.activation_hooks[i].hook
+                var entry = me.activation_hooks[i]
+                if entry.attempted:
+                    return entry.ran
+                entry.attempted = true
+                me.activation_hooks[i] = entry
+                val callback = entry.hook
                 val result = callback(name)
                 match result:
                     case Ok(_):
-                        var entry = me.activation_hooks[i]
                         entry.ran = true
                         me.activation_hooks[i] = entry
                         return true
@@ -653,6 +651,7 @@ impl ExtensionHost:
                 while hi < me.activation_hooks.len():
                     if me.activation_hooks[hi].owner == entry.manifest.name:
                         var hentry = me.activation_hooks[hi]
+                        hentry.attempted = false
                         hentry.ran = false
                         me.activation_hooks[hi] = hentry
                     hi = hi + 1
