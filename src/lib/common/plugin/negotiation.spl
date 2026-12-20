@@ -103,3 +103,78 @@ pub fn negotiate(host: HostOfferV1, answer: PluginAnswerV1) -> NegotiateVerdict:
     if host.simple_abi_version != answer.simple_abi_version:
         return NegotiateVerdict.AbiVersion(host.simple_abi_version, answer.simple_abi_version)
     NegotiateVerdict.Ok
+
+@allow(primitive_api) # ABI version fields are explicit integer protocol numbers
+pub struct IfaceDigestPinV1:
+    iface_name: text
+    major: i64
+    minor: i64
+    abi_digest: text
+
+fn _scoped_digest_pinned(
+    pins: [IfaceDigestPinV1],
+    iface_name: text,
+    major: i64,
+    minor: i64,
+    abi_digest: text
+) -> bool:
+    for pin in pins:
+        if (pin.iface_name == iface_name and pin.major == major and
+                pin.minor == minor and pin.abi_digest == abi_digest):
+            return true
+    false
+
+pub fn negotiate_scoped(
+    host: HostOfferV1,
+    answer: PluginAnswerV1,
+    scoped_pins: [IfaceDigestPinV1]
+) -> NegotiateVerdict:
+    if not host_offer_v1_schema_valid(host):
+        return NegotiateVerdict.SchemaMismatch("host-offer")
+    if not _plugin_header_v1_valid(answer.hdr, PLUGIN_ANSWER_SCHEMA_V1):
+        return NegotiateVerdict.SchemaMismatch("plugin-answer")
+    if answer.plugin_digest == "":
+        return NegotiateVerdict.DigestUnaccepted("missing-plugin-digest")
+    var named: IfaceId? = None
+    for iface in host.ifaces:
+        if iface.name == answer.implements.name:
+            named = Some(iface)
+            break
+    if named.is_none():
+        return NegotiateVerdict.NameMismatch(answer.implements.name)
+    val host_iface = named.unwrap()
+    if host_iface.major != answer.implements.major:
+        return NegotiateVerdict.MajorMismatch(host_iface.major, answer.implements.major)
+    if answer.implements.minor > host_iface.minor:
+        return NegotiateVerdict.MinorTooNew(host_iface.minor, answer.implements.minor)
+    if (answer.implements.abi_digest != host_iface.abi_digest and
+            not _scoped_digest_pinned(
+                scoped_pins,
+                answer.implements.name,
+                answer.implements.major,
+                answer.implements.minor,
+                answer.implements.abi_digest
+            )):
+        return NegotiateVerdict.DigestUnaccepted(answer.implements.abi_digest)
+    for capability in answer.requires_caps:
+        if not _plugin_text_present(host.capabilities, capability):
+            return NegotiateVerdict.MissingCapability(capability)
+    if host.simple_abi_deferred != answer.simple_abi_deferred:
+        return NegotiateVerdict.AbiDeferralMismatch
+    if host.simple_abi_deferred:
+        if host.simple_abi_version != 0 or answer.simple_abi_version != 0:
+            return NegotiateVerdict.AbiDeferralMismatch
+        return NegotiateVerdict.OkAbiDeferred
+    if host.simple_abi_version <= 0 or answer.simple_abi_version <= 0:
+        return NegotiateVerdict.AbiDeferralMismatch
+    if host.simple_abi_version != answer.simple_abi_version:
+        return NegotiateVerdict.AbiVersion(host.simple_abi_version, answer.simple_abi_version)
+    NegotiateVerdict.Ok
+
+@allow(primitive_api) # boolean gate predicate for native execution admission
+pub fn verdict_admits_native_execution(verdict: NegotiateVerdict) -> bool:
+    match verdict:
+        case Ok: true
+        case _: false
+
+export IfaceDigestPinV1, negotiate_scoped, verdict_admits_native_execution
