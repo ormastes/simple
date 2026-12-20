@@ -2,6 +2,7 @@
 """Linux PH-09 TUI baseline. Pass the installed ide or simple_ide executable."""
 
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -15,8 +16,8 @@ import termios
 import time
 
 
-def exercise(binary, directory, expected_line, edit):
-    profile = ["--profile", "studio"] if edit else []
+def exercise(binary, directory, expected_line, edited_line=None):
+    profile = ["--profile", "studio"] if edited_line is not None else []
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 132))
     try:
@@ -31,7 +32,15 @@ def exercise(binary, directory, expected_line, edit):
     finally:
         os.close(slave)
 
-    def observe(marker, keys=b""):
+    def read_output():
+        try:
+            return os.read(master, 16384)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            return b""
+
+    def observe(*markers, keys=b""):
         if keys:
             os.write(master, keys)
         deadline = time.monotonic() + 10
@@ -39,28 +48,30 @@ def exercise(binary, directory, expected_line, edit):
         while time.monotonic() < deadline:
             if not select.select([master], [], [], 0.25)[0]:
                 continue
-            try:
-                block = os.read(master, 16384)
-            except OSError:
-                break
+            block = read_output()
             if not block:
                 break
             data = (data + block)[-65536:]
-            if marker in re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", data):
+            visible = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]", b"", data)
+            if all(marker in visible for marker in markers):
                 return
-        raise RuntimeError(f"missing {marker!r}, terminal tail {data[-300:]!r}")
+        raise RuntimeError(f"missing {markers!r}, terminal tail {data[-300:]!r}")
 
     try:
         observe(expected_line)
-        if edit:
-            observe(b"markdown-language inactive", b":ext markdown-language\r")
-            observe(b"markdown: toggle bold", b":bold\r")
-            observe(b"markdown-language active", b":ext markdown-language\r")
-            observe(b"saved", b":w\r")
+        if edited_line is not None:
+            observe(b"markdown-language inactive", keys=b":ext markdown-language\r")
+            observe(edited_line, b"markdown: toggle bold", keys=b":bold\r")
+            observe(b"markdown-language active", keys=b":ext markdown-language\r")
+            observe(b"saved", keys=b":w\r")
         else:
-            observe(b"markdown-language active", b":ext markdown-language\r")
+            observe(b"markdown-language active", keys=b":ext markdown-language\r")
         os.write(master, b":q!\r")
-        if proc.wait(timeout=5) != 0:
+        deadline = time.monotonic() + 5
+        while proc.poll() is None and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.25)[0] and not read_output():
+                break
+        if proc.wait(timeout=max(0, deadline - time.monotonic())) != 0:
             raise RuntimeError(f"IDE exit {proc.returncode}")
     finally:
         os.close(master)
@@ -85,10 +96,10 @@ def main():
         initial = b"sample" + suffix
         edited = b"**sample**" + suffix
         note.write_bytes(initial + b"\n")
-        exercise(binary, directory, initial, True)
+        exercise(binary, directory, initial, edited)
         if note.read_bytes() != edited + b"\n":
             raise RuntimeError("saved bytes differ from expected Markdown edit")
-        exercise(binary, directory, edited, False)
+        exercise(binary, directory, edited)
     print(f"PASS installed IDE TUI open, lazy bold, save and reopen {binary} sha256={digest}")
 
 

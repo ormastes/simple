@@ -27,7 +27,8 @@ verification session. The spec invokes the Python checker once.
 2. Enter `:ext markdown-language`. Expect `markdown-language inactive`.
    The command reads the extension state without loading it.
 3. With the cursor on the first word, enter `:bold`. Expect
-   `markdown: toggle bold`. Repeat the status command and expect
+   the edited line and `markdown: toggle bold` in the same session.
+   Repeat the status command and expect
    `markdown-language active`.
 4. Save with `:w` and quit with `:q!`. The checker compares the entire
    file with `**sample** note` followed by the original suffix and newline.
